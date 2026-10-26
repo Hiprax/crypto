@@ -108,6 +108,7 @@ const FORBIDDEN = [
   [/~$/, 'editor backup file'],
   [/(^|\/)\.env(\.|$)/, 'environment file'],
   [/(^|\/)CLAUDE\.md$/i, 'local working file'],
+  [/(^|\/)CLAUDE_INTERNALS\.md$/i, 'local working file'],
   [/(^|\/)PLAN\.md$/i, 'local working file'],
   [/(^|\/)phases\.json$/, 'local working file'],
   [/orchestrator/i, 'local working file'],

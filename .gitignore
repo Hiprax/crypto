@@ -45,6 +45,7 @@ logs/
 .claude/
 claude/
 CLAUDE.md
+CLAUDE_INTERNALS.md
 
 # Runtime data
 pids/

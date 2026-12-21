@@ -113,3 +113,5 @@ orchestrator.env
 phases.json
 PLAN.md
 plan.md
+# Security audit scratchpad (never committed)
+SECURITY-AUDIT.md

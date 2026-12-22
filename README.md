@@ -41,7 +41,7 @@
 - ✅ **Strong password** validation with detailed feedback
 - 🔄 **Cross-platform** compatibility
 - 📝 **Full TypeScript** support with strict typing
-- 🧪 **Comprehensive testing** — 1,261 tests: 1,224 in the Node suite (28 files, Jest) plus 37 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (97% statements / 91% branches / 98% functions / 98% lines)
+- 🧪 **Comprehensive testing** — 1,261 tests: 1,224 in the Node suite (28 files, Jest) plus 37 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 92% branches / 98% functions / 98% lines)
 - 🚀 **Modern ES modules** with tree-shaking support
 - 🔒 **Security-focused** with constant-time comparisons
 - 🔑 **Default passphrase** support for simplified usage
@@ -581,7 +581,7 @@ const container = await crypto.encryptContainer(data, 'MySecureP@ssw0rd123!', {
 
 ##### `decryptContainer(container: Uint8Array, password?: string): Promise<DecryptedContainer>`
 
-**Isomorphic** counterpart of `encryptContainer`. Returns `{ data, meta }` where `meta` is the authenticated `{ filename?, mime?, size }`. The embedded SHA-256 is re-verified before returning; a mismatch throws `CryptoError` with code `CONTAINER_INTEGRITY_FAILED`. A v0/v1 blob (no `HPCR` magic, or a version byte other than `0x02`) is rejected before any key derivation runs, so `decryptContainer` never accepts a non-container.
+**Isomorphic** counterpart of `encryptContainer`. Returns `{ data, meta }` where `meta` is the authenticated `{ filename?, mime?, size }`. Whoever sealed the container chose `filename` and `mime`, and they come back unchanged, so [do not use them in a path as they are](#the-sender-chooses-the-file-name-and-the-mime-type). The embedded SHA-256 is re-verified before returning; a mismatch throws `CryptoError` with code `CONTAINER_INTEGRITY_FAILED`. A v0/v1 blob (no `HPCR` magic, or a version byte other than `0x02`) is rejected before any key derivation runs, so `decryptContainer` never accepts a non-container.
 
 ```typescript
 const { data, meta } = await crypto.decryptContainer(
@@ -806,6 +806,9 @@ const fileValidation = await validateFile('path/to/file.txt');
 // (codepoints `< 0x20` or `0x7F`), Windows-illegal characters
 // (`<`, `>`, `:`, `"`, `|`, `?`, `*` — drive-letter prefix excluded),
 // and literal `..` traversal segments after `path.normalize`.
+// On Windows it also rejects a path in which a file or directory name is
+// reserved for a device (`CON`, `nul.txt`, `COM1`, ...) or ends with a dot or a
+// space, because Windows can open something else than the path says.
 const pathValidation = validatePath('path/to/output.txt');
 
 // Optional: enforce that the input path resolves inside an allowed root.
@@ -865,10 +868,14 @@ const ext = getFileExtension('photo.JPG'); // ".jpg"
 // Check if file is text file
 const isText = isTextFile('document.txt');
 
-// Sanitize filename
+// Turn a string somebody else chose into one safe file name. The rules are in
+// the note below this block.
 const safeName = sanitizeFilename('file<name>.txt'); // "file_name_.txt"
+sanitizeFilename('../../etc/passwd'); // "______etc_passwd"
+sanitizeFilename('nul.txt'); // "_nul.txt" (reserved on Windows)
 
-// Create backup path
+// Create backup path. A very long name is shortened; the timestamp and the random
+// part always stay.
 const backupPath = createBackupPath('file.txt'); // "file_2026-06-30T12-00-00_a1b2c3.backup.txt"
 
 // Validate base64
@@ -903,6 +910,13 @@ console.log('Size:', fileInfo.size);
 console.log('Extension:', fileInfo.extension);
 console.log('Is Text:', fileInfo.isTextFile);
 ```
+
+> **What `sanitizeFilename` does.** It replaces `<>:"/\|?*`, white space, control characters and Unicode format characters (zero-width and bidirectional ones, for example) with `_`, and `..` with `__`. It cuts the name to 255 characters (UTF-16 units, as `string.length` counts them) before the extension, drops a dot at the end, and puts `_` before a name that is reserved on Windows, on every platform. An empty result becomes `'file'`.
+>
+> - Two inputs can give the same name, and the name can already exist. Write with `flag: 'wx'`, or add something unique to it.
+> - Many file systems on Linux limit a name to 255 bytes. A long name outside ASCII can exceed that, and writing it then fails with `ENAMETOOLONG`.
+> - Some real names change, because Persian and other scripts, and combined emoji, use zero-width characters. If you want to show the original name, keep it separately.
+> - A few characters that look blank but are not format characters stay, such as U+2800 and U+3164. So a long name can still push its extension out of view. Decide by the extension, not by how the name looks.
 
 > **What `retryWithBackoff` retries.** Every error that is not a `CryptoError`, and these `CryptoError`s: `ARGON2_NOT_AVAILABLE`, and any whose [`cause`](#the-original-error-cause) has the code `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT` (a file in use, no free file descriptor, an interrupted call, a timeout). Every other `CryptoError` is re-thrown after the first call, whatever its type, for example after a wrong password (which costs a full key derivation each time), damaged data or a full disk. The system error code alone cannot show that a failure is permanent: an output path that is itself a [mount point](#output-files) also gives `EBUSY`, so that call is repeated until the retries are used up. A lock that Windows reports as `EPERM` is not retried. To decide yourself, pass `shouldRetry: (error, attempt) => boolean`; it replaces this policy completely, so `() => true` also repeats a wrong password. If your function throws something that is not an `Error`, that counts as an error too: it becomes the `cause` of a new `Error`.
 >
@@ -1166,6 +1180,27 @@ const blob = new Blob([await cm.encryptContainer(bytes, pw, { filename })]);
 ```
 
 > The container is memory-bounded (the whole payload is held in memory to hash and encrypt it); it is intended for small-to-medium payloads. For arbitrarily large files in Node, prefer the streaming `encryptFile` / `decryptFile` (v1) methods.
+
+### The sender chooses the file name and the MIME type
+
+`meta.filename` and `meta.mime` are exactly what the person who sealed the container wrote. That they are authenticated means that nobody changed them on the way. It does not mean that they are harmless: `filename` can be `../../etc/cron.d/job`, `CON`, or a name that is displayed as `reportexe.txt` but ends in `.exe`. If you accept containers from people you do not trust, treat both as untrusted input.
+
+**Pass a value through `sanitizeFilename` before it becomes a file name, or part of one:**
+
+```ts
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { sanitizeFilename } from '@hiprax/crypto';
+
+const { data, meta } = await cm.decryptContainer(container, pw);
+const name = sanitizeFilename(meta.filename ?? ''); // 'file' if there is none
+// 'wx' fails instead of replacing a file that already has this name.
+await writeFile(path.join(inboxDir, name), data, { flag: 'wx', mode: 0o600 });
+```
+
+- **Use a directory that holds nothing else**, and not one that a web server serves. A sanitized name stays inside the directory, but it can still be `.htaccess` or `index.html`.
+- **Do not trust `mime` as a content type.** Compare it with a list of the types you expect before you send it as a `Content-Type` header or give it to a `Blob`. A page that opens a `text/html` blob URL runs the scripts in it with the rights of your site.
+- **In a browser, `sanitizeFilename` is not available**, because the `utils` helpers are Node-only. A browser replaces path separators in the name of an `<a download>` link itself, but the sender still chooses the extension, such as `.exe`. Put the name on the page as text (`textContent`), never as HTML. If you send it to a server, sanitize it there.
 
 ### Version isolation
 
@@ -2298,7 +2333,7 @@ A cryptography library is only as useful as its honesty about what it does and d
 - **Authenticity and integrity of ciphertext (including the v1 header).** AES-256-GCM produces a 128-bit authentication tag covering the salt, IV, ciphertext body, and AAD. As of v1.1.0 the AAD bound to v1 ciphertexts includes the configured AAD context string (`"secure-crypto-tool-v2"` by default) **concatenated with the verbatim 22 bytes of the v1 header** — so any single-bit modification to the ciphertext, salt, IV, header (including the reserved-byte regions inside the KDF parameter block), or AAD context causes `decrypt*` to fail with `DECRYPTION_FAILED` rather than return wrong plaintext. v0 (legacy) ciphertexts use just the AAD context string for AAD, since they have no header to bind. v1 ciphertexts produced by v1.0.0 (which pre-dates the header binding) can be decrypted by setting the constructor option `legacyHeaderAad: true` — see [Migration: v1.0.0 → v1.1.0](#migration-v100--v110) below. Authenticity is relative to the key that verifies: AES-GCM is not key-committing, so a ciphertext an attacker _builds_, rather than modifies from a genuine one, can authenticate under several candidate passwords at once. That matters to a service that decrypts attacker-supplied input with a passphrase it holds; see [AES-GCM is not key-committing](#aes-gcm-is-not-key-committing) and the deployment rule after it.
 - **DoS protection against attacker-controlled KDF cost, in two layers.** The header of a ciphertext carries the KDF parameters that produced it, and those bytes are unauthenticated at the moment they are read — the GCM tag covering them cannot be checked until a key has been derived, which is the expensive step they control. **Layer one, the wire-format caps:** `parseHeader` refuses `memoryCost > 2^22` (4 GiB), `timeCost > 100`, `parallelism > 64`, or PBKDF2 `iterations > 10_000_000` with `CryptoError(INVALID_INPUT, 'KDF_PARAMS_OUT_OF_BOUNDS')`. These bound what the format can _express_, and they apply to `inspectHeader` too, so tooling sees the same bounded values as decrypt. **Layer two, the per-instance decrypt budget** (`decryptKdfLimits`, added in 1.8.0): what _this process_ is willing to spend before it knows the ciphertext is genuine, defaulting to 512 MiB / `2^22` KiB-passes on Node and tighter in the browser. Both layers reject before any key derivation, so a malicious ~100-byte ciphertext cannot pin gigabytes of RAM or burn minutes of CPU. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext) for what the second layer does and does not buy — in particular, the synchronous PBKDF2 paths remain unsuitable for untrusted input.
 - **Format integrity.** The v1 ciphertext header (`HPCR` magic + version + KDF id + KDF params) is parsed with explicit length checks and bounded numeric ranges; malformed input surfaces as `CryptoError` with a specific code (`TRUNCATED_HEADER`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`, `UNSUPPORTED_VERSION`, etc.) rather than a crash, infinite loop, or out-of-bounds read. See [Ciphertext Format (v1)](#ciphertext-format-v1).
-- **Path traversal in the file APIs (syntactic).** `validatePath` rejects null bytes, ASCII control characters (`< 0x20` or `0x7F`), Windows-illegal characters, and literal `..` segments after `path.normalize`. The optional `allowedRoot` option performs a segment-aware resolved-prefix containment check so within-drive cross-traversal (e.g. `C:\\Users\\..\\Windows` against `allowedRoot: 'C:\\Users'`) is caught even though `path.normalize` collapses the `..` to a clean string. `sanitizeFilename` neutralises literal `..` sequences and preserves the file extension when truncating to 255 chars.
+- **Path traversal in the file APIs (syntactic).** `validatePath` rejects null bytes, ASCII control characters (`< 0x20` or `0x7F`), Windows-illegal characters, and literal `..` segments after `path.normalize`. The optional `allowedRoot` option performs a segment-aware resolved-prefix containment check so within-drive cross-traversal (e.g. `C:\\Users\\..\\Windows` against `allowedRoot: 'C:\\Users'`) is caught even though `path.normalize` collapses the `..` to a clean string. On Windows it also rejects reserved device names (`CON`, `nul.txt`) and names that end with a dot or a space. `sanitizeFilename` turns an untrusted string into a single file name: it replaces separators, control characters, Unicode format characters (such as the bidirectional ones) and `..`, and disarms reserved device names. The [file name in a container](#the-sender-chooses-the-file-name-and-the-mime-type) is such a string.
 - **Constant-time comparison primitives.** `secureStringCompare` uses `crypto.timingSafeEqual` so equal-length string compares do not leak bytewise differences via timing. (Length itself is leaked — see Out of Scope.)
 - **Memory hygiene for buffer-resident secrets.** The library zeroes the byte arrays in which it held key material and plaintext, on a best-effort basis. [Memory Security](#memory-security) lists what is cleared, what is left to you and what cannot be reached (see also Out of Scope for the V8 caveat).
 

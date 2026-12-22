@@ -462,11 +462,16 @@ export interface ContainerMetadataInput {
  * {@link ContainerMetadataInput} the producer supplied, plus the authenticated
  * `size` (the original plaintext byte length embedded in the container and
  * cross-checked against the decrypted payload during the integrity verify).
+ *
+ * Whoever sealed the container chose `filename` and `mime`, and both are returned
+ * unchanged. Authenticated means that nobody altered them since, not that they are
+ * safe to use: `filename` can be `../../x`, `CON` or hold control characters. Pass
+ * a value through `sanitizeFilename` (Node build) before it names a file.
  */
 export interface ContainerMetadata {
-  /** Original filename, if the producer supplied one. */
+  /** Filename as the producer wrote it, if any. Not safe to use as a path. */
   filename?: string;
-  /** MIME type, if the producer supplied one. */
+  /** MIME type as the producer wrote it, if any. Not checked against the data. */
   mime?: string;
   /** Original plaintext length in bytes (authenticated; equals `data.length`). */
   size: number;

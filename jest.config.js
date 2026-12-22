@@ -42,8 +42,8 @@ export default {
   coverageDirectory: 'coverage',
   coverageReporters: ['text', 'lcov', 'html'],
   // One-way ratchet. These are the measured `All files` values floored to
-  // integers (2026-12-22: statements 97.99, branches 91.51, functions 98.42,
-  // lines 98.02 over 35 suites / 1970 tests).
+  // integers (2026-12-22: statements 98.22, branches 92.50, functions 98.46,
+  // lines 98.25 over 37 suites / 2261 tests).
   // The same run on Node v22.23.2
   // produced byte-identical numbers, which matters because CI measures
   // coverage on its ubuntu / Node 22 leg: the Argon2id provider that only
@@ -56,10 +56,10 @@ export default {
   // exclusion to make a number look better.
   coverageThreshold: {
     global: {
-      branches: 91,
+      branches: 92,
       functions: 98,
       lines: 98,
-      statements: 97,
+      statements: 98,
     },
   },
   // Exclude the real-browser Vitest suite from the Jest run. The specs under

@@ -77,7 +77,18 @@
   files on Windows, where it remains.
   **To migrate:** an output path that is itself a mount point, such as a single file mounted into a container, cannot
   be renamed over. Mount its directory instead.
-- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 97 / 91 / 98 / 98** for statements, branches,
+- **`sanitizeFilename` returns a different name for some inputs** (`src/utils.ts`, `README.md`,
+  `src/__tests__/utils.test.ts`). Control characters and Unicode format characters (zero-width and bidirectional ones, for
+  example) become `_`, a dot at the end is dropped, `.` becomes `file`, and a name that Windows reserves for a device, such as `CON` or `nul.txt`, gets a `_`
+  in front on every platform. This also changes some real names: the zero-width characters used in Persian and in combined
+  emoji are replaced. A cut at 255 characters no longer leaves half of a surrogate pair. The names `createBackupPath`
+  returns change in the same way.
+  **To migrate:** if you look files up by the sanitized form of a name, rename the affected files or store the name you
+  wrote.
+- **On Windows, `validatePath` rejects a path that contains a reserved device name, or a file or directory name that ends
+  with a dot or a space** (`src/utils.ts`, `README.md`, `src/__tests__/utils.test.ts`). Windows can open a device, or
+  a file with another name, for such a path. `.` and `..` are treated as before, and nothing changes on other platforms.
+- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 98 / 92 / 98 / 98** for statements, branches,
   functions and lines (`jest.config.js`, `src/__tests__/gate-surface.test.ts`, `codecov.yml`,
   `.github/workflows/ci.yml`, `README.md`). Measured on Node 22 and Node 24 with the same result.
 
@@ -103,6 +114,13 @@
   `src/types.ts`, `src/__tests__/retry-policy.test.ts`, `README.md`), such as `Object.create(null)`. It gave up after the
   first call with an unrelated `TypeError`. The `Error` made from a thrown value that is not an `Error` now carries that
   value as its `cause`, which some loggers print.
+- **`createBackupPath` keeps the timestamp and the random part when the extension is very long** (`src/utils.ts`,
+  `src/__tests__/utils.test.ts`). Everything after the last dot of a name counts as its extension. If that was longer than
+  about 230 characters, the random part was cut, and two backups could get the same path. The same happened with such a
+  long suffix on a name without an extension. If the two do not fit together, the longer one is cut now,
+  and the other as well if it is too long by itself. A suffix that ends in a dot no longer spoils the extension.
+- **`sanitizeFilename` no longer creates a `..` when it shortens a name** (`src/utils.ts`,
+  `src/__tests__/utils.test.ts`). The cut could leave a dot directly before the extension.
 - **The documentation no longer says that a `progress` callback that throws always leaves the output path as it was**
   (`README.md`, `src/crypto-manager.ts`). Its last call comes after the rename, when the new output is already in place.
 
@@ -201,6 +219,14 @@
   told apart from an omitted argument and still selects the default. Do not pass caller-supplied passwords
   to a manager that holds a `defaultPassphrase`; use a second manager without one (README, "Using Default
   Passphrase").
+- **`sanitizeFilename` now disarms the names it used to let through, and the documentation says that container metadata
+  is untrusted** (`src/utils.ts`, `src/types.ts`, `src/core.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/container-metadata-names.test.ts`). `decryptContainer` returns the file name and the MIME type exactly as
+  the sender wrote them, and still does. The README showed them only as confidential and authenticated. It now says to pass
+  such a value through `sanitizeFilename` before it names a file, and what to do in a browser, where that function is not
+  available. Null bytes, terminal escape sequences, characters that reverse the displayed text, Windows device names and
+  `.` passed through `sanitizeFilename` unchanged until now. The changes to `src/types.ts` and `src/core.ts` are
+  documentation comments.
 - **Copies of keys and decrypted data that stayed in memory are now zeroed, and every AES-GCM call requires a
   16-byte tag** (`src/engine.node.ts`, `src/crypto-manager.ts`, `src/core.ts`, `README.md`, `SECURITY.md`,
   `src/__tests__/secret-hygiene.test.ts`, `src/__tests__/option-pollution.test.ts`,

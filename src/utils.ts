@@ -28,6 +28,61 @@ function readOption<T extends object, K extends keyof T>(
 }
 
 /**
+ * A name that Windows gives to a device in every directory, alone or followed by
+ * spaces and an extension. `\u00b9`, `\u00b2` and `\u00b3` are the superscript
+ * digits, which Windows accepts in place of 1, 2 and 3.
+ */
+const WINDOWS_DEVICE_NAME =
+  /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3]) *(?:\.|$)/i;
+
+/**
+ * Would Windows open something other than a file of exactly this name? True for a
+ * device name, and for a name that ends in a dot or a space, which Windows drops.
+ */
+function isUnsafeWindowsName(name: string): boolean {
+  return (
+    name.endsWith('.') || name.endsWith(' ') || WINDOWS_DEVICE_NAME.test(name)
+  );
+}
+
+/** The longest file name NTFS stores, in UTF-16 units (`string.length`). */
+const MAX_FILENAME_LENGTH = 255;
+
+/** The start of `text`, at most `limit` UTF-16 units, without half a character. */
+function cutText(text: string, limit: number): string {
+  if (text.length <= limit) {
+    return text;
+  }
+  const last = text.charCodeAt(limit - 1);
+  const splitsPair = last >= 0xd800 && last <= 0xdbff;
+  return text.slice(0, splitsPair ? limit - 1 : limit);
+}
+
+/** Without the dots at the end, if there are any. */
+function dropFinalDots(text: string): string {
+  let end = text.length;
+  while (text.charAt(end - 1) === '.') {
+    end--;
+  }
+  return text.slice(0, end);
+}
+
+/**
+ * Shorten a file name to `limit` units, taking them from the part before the
+ * extension, and drop a dot at the end of what is kept. The name must not contain
+ * `..`, so there is never more than one dot to drop.
+ */
+function fitFilename(name: string, limit: number): string {
+  const ext = path.extname(name);
+  if (name.length <= limit || ext.length >= limit) {
+    return dropFinalDots(cutText(name, limit));
+  }
+  const base = name.slice(0, name.length - ext.length);
+  // The cut can leave a dot right before the extension, which would be `..`.
+  return dropFinalDots(dropFinalDots(cutText(base, limit - ext.length)) + ext);
+}
+
+/**
  * Validate if a file exists and is accessible (read).
  *
  * Calls `fs.promises.access(filePath, fs.constants.R_OK)` under the
@@ -113,6 +168,11 @@ export interface ValidatePathOptions {
  *   `path.normalize`, including Windows drive-relative variants such as
  *   `C:..` — the `C:` prefix is stripped from the first segment before the
  *   `..` scan so e.g. `validatePath('C:..\\Windows')` is correctly rejected
+ * - on Windows only, rejects a path with a segment that Windows may not treat
+ *   as the name it spells: a reserved device name (`CON`, `PRN`, `AUX`, `NUL`,
+ *   `CONIN$`, `CONOUT$`, `COM0` to `COM9`, `LPT0` to `LPT9` and the superscript
+ *   digits 1 to 3, in any case and with any extension), or a name that ends in a
+ *   dot or a space. `.` and `..` are not affected
  * - if `options.allowedRoot` is provided, additionally requires that
  *   `path.resolve(filePath)` is contained within
  *   `path.resolve(options.allowedRoot)`. Containment is decided by a
@@ -128,6 +188,10 @@ export interface ValidatePathOptions {
  * that need symlink-aware containment checks must additionally call
  * `fs.realpath`/`fs.realpathSync` on the resolved path and re-verify
  * the result against their allowed root.
+ *
+ * It does not reject invisible or bidirectional Unicode characters either. They
+ * do not change which file is opened, only how the path looks. To make a file
+ * name out of a string somebody else chose, use {@link sanitizeFilename}.
  *
  * @param filePath - Path to validate
  * @param options - Optional validation options. If omitted the
@@ -206,6 +270,25 @@ export function validatePath(
     return {
       isValid: false,
       error: 'Path traversal is not allowed',
+    };
+  }
+
+  // Windows opens a device for a segment such as `CON` or `nul.txt`, and can
+  // drop dots and spaces at the end of one, so the file may not be the one the path
+  // names. Both separators are split here because Windows accepts both.
+  if (
+    process.platform === 'win32' &&
+    pathToCheck
+      .split(/[\\/]/)
+      .some(
+        segment =>
+          segment !== '.' && segment !== '..' && isUnsafeWindowsName(segment)
+      )
+  ) {
+    return {
+      isValid: false,
+      error:
+        'File path contains a name that is reserved on Windows or ends with a dot or a space',
     };
   }
 
@@ -451,19 +534,28 @@ export function isTextFile(filePath: string): boolean {
 }
 
 /**
- * Sanitize filename for security.
+ * Turn a string that somebody else chose into a single, safe file name.
  *
- * Replaces filesystem-invalid / dangerous characters and collapses
- * whitespace runs to single underscores, then neutralizes any literal
- * `..` sequences that survived (so the result cannot be naively
- * `path.join`'d into a parent directory). The sanitized name is then
- * truncated to 255 characters while preserving the file extension —
- * the truncation removes characters from the **base name**, not the
- * extension, so `'a'.repeat(300) + '.txt'` becomes 251 `a`s + `.txt`
- * rather than losing the extension entirely.
+ * Use it on a name before it becomes part of a path, above all on the `filename`
+ * and `mime` that `decryptContainer` returns: whoever sealed the container chose
+ * them, and they are returned unchanged. In this order, it:
  *
- * If the result would otherwise be empty (e.g. the input was nothing
- * but invalid characters), `'file'` is returned as a safe fallback.
+ * 1. replaces the characters `<>:"/\|?*` and each run of white space with `_`,
+ *    then every other control character (`\p{Cc}`) and format character
+ *    (`\p{Cf}`: zero-width, bidirectional and similar). They are replaced and not
+ *    removed, because removing one could join two dots into `..`;
+ * 2. replaces `..` with `__`;
+ * 3. shortens the name to 255 UTF-16 units (`string.length`) by cutting the part
+ *    before the extension, never between the two halves of a surrogate pair;
+ * 4. drops a dot at the end, as Windows would;
+ * 5. puts `_` before a name that is reserved on Windows, such as `CON` or
+ *    `nul.txt`, on every platform, because the file may be moved to one;
+ * 6. returns `'file'` if nothing is left, and for an argument that is not a string.
+ *
+ * The result can still start with a dot (`.htaccess`), be the name of a file that
+ * exists, or equal the result for another input. So write it to a directory that
+ * holds nothing else, and refuse to overwrite (`flag: 'wx'`). Many file systems on
+ * Linux limit a name to 255 bytes, which a long name outside ASCII can exceed.
  *
  * @param filename - Original filename
  * @returns Sanitized filename
@@ -473,8 +565,12 @@ export function sanitizeFilename(filename: string): string {
     return 'file';
   }
 
-  // Remove or replace dangerous characters, then collapse whitespace.
-  let result = filename.replace(/[<>:"/\\|?*]/g, '_').replace(/\s+/g, '_');
+  // White space comes before the control characters so that a run of tabs or line
+  // breaks still becomes a single `_`.
+  let cleaned = filename
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/[\p{Cc}\p{Cf}]/gu, '_');
 
   // Neutralize any `..` sequences that survived the previous
   // replacements. This prevents a sanitized name from being naively
@@ -482,33 +578,19 @@ export function sanitizeFilename(filename: string): string {
   // Loop until convergence so that overlapping sequences like `....`
   // are fully scrubbed (`....` → `__..` → `____`).
   let prev = '';
-  while (prev !== result) {
-    prev = result;
-    result = result.replace(/\.\./g, '__');
+  while (prev !== cleaned) {
+    prev = cleaned;
+    cleaned = cleaned.replace(/\.\./g, '__');
   }
 
-  // Truncate to 255 chars while preserving the extension. We use
-  // `path.extname` so the same definition of "extension" is applied
-  // consistently across the library.
-  if (result.length > 255) {
-    const ext = path.extname(result);
-    if (ext.length > 0 && ext.length < 255) {
-      const baseLen = 255 - ext.length;
-      const baseName = result.slice(0, result.length - ext.length);
-      result = baseName.slice(0, baseLen) + ext;
-    } else {
-      result = result.slice(0, 255);
-    }
+  // The device check comes last: cutting `conX.<long extension>` can expose `con`.
+  // The prefix needs one unit, so a name that gets it is cut one unit shorter.
+  let result = fitFilename(cleaned, MAX_FILENAME_LENGTH);
+  if (isUnsafeWindowsName(result)) {
+    result = `_${fitFilename(cleaned, MAX_FILENAME_LENGTH - 1)}`;
   }
 
-  // Final safety: if sanitization produced an empty string (e.g. input
-  // was entirely invalid characters that got stripped to nothing),
-  // fall back to a known-safe placeholder.
-  if (result.length === 0) {
-    return 'file';
-  }
-
-  return result;
+  return result === '' ? 'file' : result;
 }
 
 /**
@@ -528,19 +610,21 @@ export function sanitizeFilename(filename: string): string {
  *   truncate to s precision, so two same-second invocations would
  *   otherwise produce identical paths).
  *
- * The original file extension is preserved at the end of the result so
- * the backup remains recognisable to extension-based tooling.
+ * The original file extension stays at the end of the result, unless it is
+ * extremely long (see below), so the backup remains recognisable to
+ * extension-based tooling.
  *
  * The constructed basename is also passed through {@link sanitizeFilename}
  * before being re-joined with the directory, so the result is
- * guaranteed to be at most 255 characters with the extension preserved.
- * For very long input names (e.g. `'a'.repeat(300) + '.txt'`) the
- * `name` portion is intelligently shortened FIRST so the meaningful
- * tail of the basename — `_${timestamp}_${rand}${suffix}${ext}` — is
- * always retained intact; without that pre-shortening,
- * `sanitizeFilename`'s naive head-keep / tail-drop truncation would
- * eat the timestamp + random discriminator and break the
- * uniqueness/sortability guarantees. The directory portion is
+ * guaranteed to be at most 255 characters. For very long input names
+ * (e.g. `'a'.repeat(300) + '.txt'`) the `name` portion is shortened
+ * FIRST so the meaningful tail of the basename —
+ * `_${timestamp}_${rand}${suffix}${ext}` — is retained; without that,
+ * `sanitizeFilename` would cut the timestamp + random discriminator and
+ * break the uniqueness/sortability guarantees. If the suffix and the
+ * extension do not fit together, the longer of the two is cut (and the
+ * other as well if it is too long by itself), never the timestamp or the
+ * random part. The directory portion is
  * unaffected — only the constructed basename is sanitised, so a
  * legitimate caller-supplied directory path containing characters that
  * `sanitizeFilename` would replace (`/`, `\`, etc.) is preserved
@@ -563,30 +647,25 @@ export function createBackupPath(
   // realistic backup-creation rate.
   const rand = crypto.randomBytes(3).toString('hex');
 
-  // Compute the meaningful tail (timestamp + random + suffix + ext)
-  // and pre-shorten the user-supplied `name` so that the assembled
-  // basename fits within the 255-char cap that `sanitizeFilename`
-  // enforces. `sanitizeFilename`'s built-in truncation keeps the head
-  // and drops the tail (preserving extension), which would discard
-  // the timestamp + random discriminator and break uniqueness — so we
-  // do the smart truncation here, then route through
-  // `sanitizeFilename` as a final safety net.
-  const tail = `_${timestamp}_${rand}${suffix}${ext}`;
-  const MAX_BASENAME = 255;
-  let shortenedName = name;
-  if (shortenedName.length + tail.length > MAX_BASENAME) {
-    const allowedNameLen = Math.max(0, MAX_BASENAME - tail.length);
-    shortenedName = shortenedName.slice(0, allowedNameLen);
-  }
+  // Shorten here, so that `sanitizeFilename` never has to: it cuts the part
+  // before the extension, which ends in the timestamp and the random part. One
+  // unit stays free for the `_` it puts before a reserved name such as `CON.a`.
+  const limit = MAX_FILENAME_LENGTH - 1;
+  const stamp = `_${timestamp}_${rand}`;
+  // If the suffix and the extension do not both fit, the longer one is cut. A dot
+  // at the end of the suffix would form `..` with the extension.
+  const room = limit - stamp.length;
+  const ending =
+    suffix.length >= ext.length
+      ? dropFinalDots(cutText(suffix, Math.max(0, room - ext.length))) + ext
+      : dropFinalDots(suffix) + cutText(ext, Math.max(0, room - suffix.length));
+  const tail = `${stamp}${ending}`;
+  const shortenedName = cutText(name, Math.max(0, limit - tail.length));
 
-  // Run the constructed basename through sanitizeFilename so the
-  // 255-char cap is enforced even when the original `name` is very
-  // long, AND any other dangerous-character sanitisation
-  // (`<>:"/\\|?*`, whitespace runs, literal `..`) is applied
-  // consistently with the rest of the library. We sanitise the
+  // The outer cut only matters when suffix and ext are each too long. We sanitise the
   // basename ONLY — the directory keeps its original separators
   // (sanitizeFilename would replace `/` and `\` with `_`).
-  const rawBasename = `${shortenedName}${tail}`;
+  const rawBasename = cutText(`${shortenedName}${tail}`, limit);
   const sanitisedBasename = sanitizeFilename(rawBasename);
 
   return path.join(dir, sanitisedBasename);

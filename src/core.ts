@@ -2643,7 +2643,9 @@ export abstract class CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @returns `{ data, meta }` — the plaintext bytes and their
-   *   `{ filename?, mime?, size }` metadata
+   *   `{ filename?, mime?, size }` metadata. Whoever sealed the container chose
+   *   `filename` and `mime`; they are returned unchanged, so do not use them in a
+   *   path as they are (see {@link ContainerMetadata})
    * @throws CryptoError on a non-container / foreign-version input (see
    *   {@link parseV2Container}), a wrong password or any tamper
    *   (`DECRYPTION_FAILED`), a malformed metadata block

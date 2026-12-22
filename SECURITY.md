@@ -129,7 +129,10 @@ treated as security incidents:
   harmless. A key-committing ciphertext format is under consideration.
 - **Path traversal in the file APIs.** Any path that lets an attacker-supplied
   string write outside the intended directory tree, beyond the documented
-  syntactic guarantees of `validatePath`.
+  syntactic guarantees of `validatePath`. That `decryptContainer` returns the
+  file name and MIME type exactly as the sender wrote them is documented
+  behaviour; a string that `sanitizeFilename` turns into a name that leaves the
+  directory it is joined to is in scope.
 - **Vulnerabilities in `argon2` or other runtime dependencies that materially
   weaken the library's guarantees.** These will be fixed by bumping the
   affected dep; please report them privately the same way. Note that as of

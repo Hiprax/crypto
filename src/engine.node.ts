@@ -13,7 +13,7 @@
  *     {@link Argon2Provider}/{@link Argon2Hasher} so existing test imports from
  *     `./crypto-manager` continue to resolve unchanged.
  *  2. **`nodeEngine`** — the concrete {@link CryptoEngine} backed by
- *     `node:crypto` (AES-256-GCM, SHA-256, CSPRNG) and the Argon2id loader.
+ *     `node:crypto` (AES-256-GCM, SHA-256, HMAC, CSPRNG) and the Argon2id loader.
  *  3. **The AES-256-GCM helpers** — {@link createGcmCipher},
  *     {@link createGcmDecipher} and {@link openGcm}, which `crypto-manager.ts`
  *     uses too.
@@ -845,9 +845,34 @@ async function nodeSha256(data: Uint8Array): Promise<Uint8Array> {
   return crypto.createHash('sha256').update(data).digest();
 }
 
+/** {@link CryptoEngine.hmacSha256} — HMAC-SHA-256 via `crypto.createHmac`. */
+async function nodeHmacSha256(
+  key: Uint8Array,
+  data: Uint8Array
+): Promise<Uint8Array> {
+  return crypto.createHmac('sha256', key).update(data).digest();
+}
+
+/**
+ * {@link CryptoEngine.hmacSha256Verify} — recompute the MAC and compare it with
+ * `crypto.timingSafeEqual`. That function throws when the lengths differ, so the
+ * length is checked first; it is not a secret.
+ */
+async function nodeHmacSha256Verify(
+  key: Uint8Array,
+  data: Uint8Array,
+  expected: Uint8Array
+): Promise<boolean> {
+  const actual = await nodeHmacSha256(key, data);
+  return (
+    actual.length === expected.length &&
+    crypto.timingSafeEqual(actual, expected)
+  );
+}
+
 /**
  * The Node {@link CryptoEngine}, backed by `node:crypto` for AES-256-GCM,
- * SHA-256, and the CSPRNG, and by the native → Node built-in → WASM Argon2id
+ * SHA-256, HMAC, and the CSPRNG, and by the native → Node built-in → WASM Argon2id
  * loader above.
  */
 export const nodeEngine: CryptoEngine = {
@@ -856,4 +881,6 @@ export const nodeEngine: CryptoEngine = {
   aeadEncrypt: nodeAeadEncrypt,
   aeadDecrypt: nodeAeadDecrypt,
   sha256: nodeSha256,
+  hmacSha256: nodeHmacSha256,
+  hmacSha256Verify: nodeHmacSha256Verify,
 };

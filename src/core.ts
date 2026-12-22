@@ -51,6 +51,7 @@ import {
   KDF_ID_ARGON2ID,
   KDF_ID_PBKDF2_SHA256,
   hasMagic,
+  FORMAT_VERSION,
   packHeader,
   parseHeader,
   MAX_ARGON2_MEMORY_COST,
@@ -1412,6 +1413,30 @@ export abstract class CryptoCore {
   }
 
   /**
+   * Refuse a header whose version the calling decrypt method does not implement.
+   *
+   * `parseHeader` also reads {@link FORMAT_VERSION_COMMITTED} (0x03), whose body is
+   * laid out and authenticated differently. A method that read such a blob with the
+   * v1 layout would skip the key commitment, so every decrypt method that handles
+   * only v1 calls this first thing after parsing. It names the one version it
+   * accepts, so that a version added to the parser later is refused as well.
+   *
+   * Call it inside the header-parse `try`: `legacyMode: 'auto'` then retries the
+   * blob as v0, as it does for every version the parser itself refuses.
+   */
+  protected assertV1Header(parsed: ParsedHeader): void {
+    if (parsed.version !== FORMAT_VERSION) {
+      throw new CryptoError(
+        `Unsupported ciphertext format version: 0x${parsed.version
+          .toString(16)
+          .padStart(2, '0')} (this method decrypts 0x01)`,
+        CryptoErrorType.DECRYPTION_FAILED,
+        'UNSUPPORTED_VERSION'
+      );
+    }
+  }
+
+  /**
    * Validate that a parsed v1 header matches the KDF expected by the calling
    * decryption path (async expects Argon2id, sync expects PBKDF2-SHA256).
    */
@@ -1818,6 +1843,7 @@ export abstract class CryptoCore {
         // password or tampering, not misclassification).
         try {
           const parsed = parseHeader(combined);
+          this.assertV1Header(parsed);
           this.assertKdfMatches(parsed, KDF_ID_ARGON2ID);
           headerKdfParams = parsed.params;
           if (parsed.params.kind === 'argon2id') {
@@ -2103,11 +2129,14 @@ export abstract class CryptoCore {
   }
 
   /**
-   * Inspect the format header on a v1 ciphertext (text or file) without
-   * decrypting. Returns `null` for legacy v0 ciphertexts that do not carry a
-   * header. Useful for tooling and tests.
+   * Inspect the format header on a v1 or v3 ciphertext (text or file) without
+   * decrypting; the returned `version` says which. Returns `null` for legacy v0
+   * ciphertexts that do not carry a header. Useful for tooling and tests.
    *
-   * **This is a v1 inspector, not a format sniffer.** A v2 container
+   * A header that can be inspected is not one that can be decrypted: no method of
+   * this version decrypts v3 (0x03, the key-committing format).
+   *
+   * **This is not a format sniffer.** A v2 container
    * ({@link encryptContainer}) reuses the same 22-byte header SHAPE and the
    * same "HPCR" magic, so it passes {@link hasMagic} and reaches
    * {@link parseHeader}, which rejects its `0x02` version byte: inspecting a
@@ -2115,10 +2144,9 @@ export abstract class CryptoCore {
    * 'UNSUPPORTED_VERSION')` — it does not return `null`, and there is no
    * input for which this method reports "v2". Classify first when the input
    * may be either format: the byte at offset {@link MAGIC_LENGTH} is
-   * `FORMAT_VERSION` (0x01) for v1 and {@link CONTAINER_VERSION} (0x02) for a
-   * container. Both constants are re-exported from the package's Node and
-   * browser entry points; `FORMAT_VERSION` lives in `./format-core.js`, which
-   * this module does not import, hence the plain reference.
+   * {@link FORMAT_VERSION} (0x01) for v1 and {@link CONTAINER_VERSION} (0x02) for
+   * a container. Both constants are re-exported from the package's Node and
+   * browser entry points.
    *
    * String inputs are validated as well-formed base64url BEFORE decoding —
    * a base64url decode silently coerces invalid characters, which would make
@@ -2134,7 +2162,7 @@ export abstract class CryptoCore {
    * wire-format caps, via {@link parseHeader}, and those are inclusive — on
    * their own they still admit `memoryCost = 2 ** 22` (4 GiB). To pre-screen
    * against this manager's actual budget, apply the exported helper yourself,
-   * classifying the format first because this is a v1 inspector and a v2
+   * classifying the format first because a v2
    * container throws `UNSUPPORTED_VERSION` here:
    *
    * ```ts
@@ -2166,16 +2194,16 @@ export abstract class CryptoCore {
    * @param input - either a base64url string (text format) or byte array
    *   (file contents). Strings are validated as base64url and decoded; byte
    *   arrays are read as-is.
-   * @returns the parsed header, or `null` when the input lacks the v1 magic
+   * @returns the parsed header, or `null` when the input lacks the magic
    * @throws CryptoError (`INVALID_INPUT` / `INVALID_INPUT`) if the input is an
    *   empty string, or is neither a string nor a `Uint8Array`.
    * @throws CryptoError (`INVALID_INPUT` / `INVALID_BASE64URL`) if the input
    *   string is not well-formed base64url.
    * @throws CryptoError (`DECRYPTION_FAILED` / `UNSUPPORTED_VERSION`) if the
-   *   input carries the "HPCR" magic but a version byte other than 0x01 —
+   *   input carries the "HPCR" magic but a version byte other than 0x01 or 0x03 —
    *   most commonly a v2 container, whose version byte is
    *   {@link CONTAINER_VERSION}.
-   * @throws CryptoError if the input begins with the v1 magic but is
+   * @throws CryptoError if the input begins with the magic but is
    *   otherwise malformed (`TRUNCATED_HEADER`, `UNSUPPORTED_KDF`,
    *   `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`).
    */

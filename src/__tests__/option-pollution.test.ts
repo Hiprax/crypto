@@ -1406,6 +1406,49 @@ describe('Node stream options inherited from Object.prototype', () => {
   );
 });
 
+describe('the HMAC key the Web engine imports', () => {
+  // `length` is an optional setting of this import, in bits. Inherited, 249 drops
+  // the last 7 bits of a 32-byte key: every MAC comes out different, and data
+  // sealed during the pollution could not be opened after it. 8 and 512 make the
+  // import fail. Web Crypto belongs to Node here, so this needs a real process.
+  it('ignores a `length` inherited from Object.prototype', () => {
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '--eval',
+        `const { webEngine } = await import(process.argv[1]);
+         const key = new Uint8Array(32).fill(0xff);
+         const data = new Uint8Array(3);
+         const run = async () => {
+           const mac = await webEngine.hmacSha256(key, data);
+           return [
+             Buffer.from(mac).toString('hex'),
+             await webEngine.hmacSha256Verify(key, data, mac),
+           ].join();
+         };
+         const clean = await run();
+         const same = [];
+         for (const length of [249, 8, 512]) {
+           Object.prototype.length = length;
+           let polluted;
+           try { polluted = await run(); } catch (e) { polluted = e.name; }
+           delete Object.prototype.length;
+           same.push(polluted === clean);
+         }
+         console.log(same.join() + ' ' + clean.endsWith(',true'));`,
+        pathToFileURL(join(process.cwd(), 'dist', 'engine.web.js')).href,
+      ],
+      { encoding: 'utf8', timeout: 30_000 }
+    );
+    expect({ status, stdout: stdout.trim(), stderr }).toEqual({
+      status: 0,
+      stdout: 'true,true,true true',
+      stderr: '',
+    });
+  });
+});
+
 describe('the text decoder built when the library loads', () => {
   it('ignores a `fatal` setting inherited from Object.prototype', () => {
     // The decoder is created once, at import, so the pollution has to come

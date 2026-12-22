@@ -21,6 +21,22 @@
   refuse such a string with `INVALID_BASE64URL` before deriving a key. A value that is not a boolean is refused with the
   new code `INVALID_STRICT_ENCODING` (type `INVALID_INPUT`). Text encrypted by version 0.9.0 or older is standard
   base64: convert it once before you turn the option on. `README.md` says how, and lists the other limits.
+- **The header helpers know version `0x03`, a key-committing format** (`src/format-core.ts`, `src/format.ts`,
+  `src/core.ts`, `src/crypto-manager.ts`, `README.md`, `SECURITY.md`, `src/__tests__/format-core.test.ts`,
+  `src/__tests__/format-fuzz.test.ts`, `src/__tests__/format-v3-snapshot.test.ts` and its snapshot,
+  `src/__tests__/format-version-dispatch.test.ts`, `src/__tests__/esm-smoke.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). `parseHeader` and `inspectHeader` return such a header with
+  `version: 3` instead of throwing `UNSUPPORTED_VERSION`, `packHeader` takes the version as an optional third argument
+  (anything but `0x01` and `0x03` is refused with `UNSUPPORTED_VERSION`, type `INVALID_INPUT`), and both entry points
+  export the new constant `FORMAT_VERSION_COMMITTED`. **No method encrypts or decrypts this format yet**; what the
+  methods write does not change. The decrypt methods refuse a `0x03` ciphertext as before, with two differences: a header
+  that asks for more work than the format allows now gives `KDF_PARAMS_OUT_OF_BOUNDS`, and in `strict` and `reject`
+  mode a header that is also malformed reports what is wrong with it. If your code calls `parseHeader` or
+  `inspectHeader` and takes every result for v1, check `version`.
+- **HMAC-SHA-256 in both engines** (`src/engine.ts`, `src/engine.node.ts`, `src/engine.web.ts`,
+  `src/__tests__/engine-hmac.test.ts`, `src/__tests__/option-pollution.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). Internal groundwork for that format, checked against the values of
+  RFC 4231 and RFC 5869 in Node and in Chromium. Nothing public uses it yet.
 
 ### Changed
 

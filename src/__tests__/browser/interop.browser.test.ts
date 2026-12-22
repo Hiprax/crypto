@@ -35,6 +35,10 @@
  *      password instead of silently using the held one, on all six methods.
  *   8. With `strictEncoding`, `decryptText` opens the exact string that encrypting
  *      produced and refuses the same ciphertext written in another way.
+ *   9. A header of version 0x03 (the key-committing format) is parsed and reported,
+ *      and no method decrypts such a blob.
+ *  10. The HMAC-SHA-256 of the web engine gives the published values in a real
+ *      browser. The engine is not exported, so it is imported from its own file.
  *
  * Unlike the Node suite, this one does NOT gate on Argon2id availability: the
  * browser IS the target runtime, so if hash-wasm cannot derive here that is a
@@ -59,9 +63,12 @@ import {
   bytesToBase64url,
   base64urlToBytes,
   packHeader,
+  parseHeader,
+  FORMAT_VERSION_COMMITTED,
   KDF_ID_ARGON2ID,
   DEFAULT_DECRYPT_KDF_LIMITS,
 } from '../../../dist/index.browser.js';
+import { webEngine } from '../../../dist/engine.web.js';
 // Committed Node-produced golden vectors. Bundled by Vite as a JSON module.
 import nodeVectors from '../fixtures/node-vectors.json';
 
@@ -503,6 +510,90 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
 
       // A buffer with no HPCR magic is treated as a legacy (v0) ciphertext.
       expect(cm.inspectHeader(new Uint8Array(64))).toBeNull();
+    });
+  });
+
+  describe('header version 0x03', () => {
+    it('is parsed and inspected, and a blob that carries it is not decrypted', async () => {
+      const params = { kind: 'argon2id', ...LOW_COST } as const;
+      const header = packHeader(
+        KDF_ID_ARGON2ID,
+        params,
+        FORMAT_VERSION_COMMITTED
+      );
+      const expected = { version: 3, kdfId: 0, params, headerLen: 22 };
+      expect(parseHeader(header)).toEqual(expected);
+      expect(cm.inspectHeader(header)).toEqual(expected);
+
+      // Without an authenticated header the version byte can be replaced, and a
+      // method that ignored it would open the result.
+      const unbound = { ...LOW_COST, legacyHeaderAad: true };
+      const blob = await new CryptoManager(unbound).encryptBytes(
+        utf8Encode('labelled v3'),
+        PASSWORD
+      );
+      const strict = new CryptoManager({ ...unbound, legacyMode: 'strict' });
+      expect(utf8Decode(await strict.decryptBytes(blob, PASSWORD))).toBe(
+        'labelled v3'
+      );
+      blob[4] = FORMAT_VERSION_COMMITTED;
+      for (const run of [
+        (): Promise<unknown> => strict.decryptBytes(blob, PASSWORD),
+        (): Promise<unknown> =>
+          strict.decryptText(bytesToBase64url(blob), PASSWORD),
+      ]) {
+        await expect(run()).rejects.toMatchObject({
+          type: CryptoErrorType.DECRYPTION_FAILED,
+          code: 'UNSUPPORTED_VERSION',
+        });
+      }
+    });
+  });
+
+  describe('HMAC-SHA-256 of the web engine', () => {
+    const fromHex = (hex: string): Uint8Array =>
+      Uint8Array.from(hex.match(/../g) ?? [], byte => parseInt(byte, 16));
+
+    // RFC 4231 test cases 1 and 4, and RFC 5869 A.1 (first block of the Expand step).
+    const VECTORS = [
+      {
+        key: '0b'.repeat(20),
+        data: '4869205468657265',
+        mac: 'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7',
+      },
+      {
+        key: '0102030405060708090a0b0c0d0e0f10111213141516171819',
+        data: 'cd'.repeat(50),
+        mac: '82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b',
+      },
+      {
+        key: '077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5',
+        data: 'f0f1f2f3f4f5f6f7f8f901',
+        mac: '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf',
+      },
+    ];
+
+    it('computes and accepts the published values, and nothing else', async () => {
+      for (const vector of VECTORS) {
+        const key = fromHex(vector.key);
+        const data = fromHex(vector.data);
+        const mac = fromHex(vector.mac);
+        expect(await webEngine.hmacSha256(key, data)).toEqual(mac);
+        expect(await webEngine.hmacSha256Verify(key, data, mac)).toBe(true);
+
+        const wrong = Uint8Array.from(mac);
+        wrong[31] = (wrong[31] ?? 0) ^ 1;
+        const longer = new Uint8Array(33);
+        longer.set(mac);
+        for (const bad of [
+          wrong,
+          mac.subarray(0, 31),
+          longer,
+          mac.subarray(32),
+        ]) {
+          expect(await webEngine.hmacSha256Verify(key, data, bad)).toBe(false);
+        }
+      }
     });
   });
 

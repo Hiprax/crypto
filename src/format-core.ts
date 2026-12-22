@@ -9,7 +9,7 @@
  * primitives back to Node byte buffers so its long-standing public API is
  * preserved.
  *
- * Layout (v1):
+ * Layout (v1; the header of version 0x03 differs in the version byte only):
  *   [magic:    4 bytes — ASCII "HPCR"]
  *   [version:  1 byte  — 0x01]
  *   [kdfId:    1 byte  — 0 = Argon2id, 1 = PBKDF2-SHA256]
@@ -44,7 +44,7 @@ import type { DecryptKdfLimits, ResolvedDecryptKdfLimits } from './types.js';
 const MAGIC = new Uint8Array([0x48, 0x50, 0x43, 0x52]);
 
 /**
- * ASCII "HPCR" — magic bytes that identify v1 ciphertext.
+ * ASCII "HPCR" — magic bytes that identify a ciphertext with a header.
  *
  * Held as a raw `Uint8Array` (the bytes `0x48 0x50 0x43 0x52`) so this module
  * stays free of any Node global. `./format.js` re-exports a Node byte-buffer
@@ -67,12 +67,22 @@ export const KDF_ID_LENGTH = 1;
 /** Length of the KDF parameter block (16 bytes — symmetrical regardless of KDF). */
 export const KDF_PARAMS_LENGTH = 16;
 
-/** Total v1 header size in bytes (6 fixed + 16 params = 22). */
+/** Total header size in bytes (6 fixed + 16 params = 22). */
 export const HEADER_LENGTH =
   MAGIC_LENGTH + VERSION_LENGTH + KDF_ID_LENGTH + KDF_PARAMS_LENGTH;
 
-/** Currently supported ciphertext format version. */
+/** Version byte of the v1 ciphertext format, which text, byte and file methods write. */
 export const FORMAT_VERSION = 0x01;
+
+/**
+ * Version byte of the key-committing ciphertext format (v3). `0x02` is the v2
+ * container, which has a parser of its own.
+ *
+ * A v3 header is a v1 header with this byte in place of {@link FORMAT_VERSION}.
+ * What follows the header differs, so a caller that dispatches on it must not read
+ * the rest with the v1 layout.
+ */
+export const FORMAT_VERSION_COMMITTED = 0x03;
 
 /** Identifier for the Argon2id KDF in the on-disk format. */
 export const KDF_ID_ARGON2ID = 0x00;
@@ -624,12 +634,12 @@ export function assertGcmPlaintextLimit(
 }
 
 /**
- * KDF identifier as it appears in the v1 header.
+ * KDF identifier as it appears in the header.
  */
 export type KdfId = typeof KDF_ID_ARGON2ID | typeof KDF_ID_PBKDF2_SHA256;
 
 /**
- * Parsed Argon2id parameters from a v1 header.
+ * Parsed Argon2id parameters from a header.
  */
 export interface Argon2idHeaderParams {
   kind: 'argon2id';
@@ -639,7 +649,7 @@ export interface Argon2idHeaderParams {
 }
 
 /**
- * Parsed PBKDF2-SHA256 parameters from a v1 header.
+ * Parsed PBKDF2-SHA256 parameters from a header.
  */
 export interface Pbkdf2HeaderParams {
   kind: 'pbkdf2-sha256';
@@ -652,16 +662,16 @@ export interface Pbkdf2HeaderParams {
 export type KdfHeaderParams = Argon2idHeaderParams | Pbkdf2HeaderParams;
 
 /**
- * Result of parsing a v1 header.
+ * Result of parsing a v1 or v3 header.
  */
 export interface ParsedHeader {
-  /** Format version (currently always 0x01). */
+  /** Format version: {@link FORMAT_VERSION} or {@link FORMAT_VERSION_COMMITTED}. */
   version: number;
   /** KDF identifier. */
   kdfId: KdfId;
   /** Decoded KDF parameters. */
   params: KdfHeaderParams;
-  /** Total bytes consumed by the header (always HEADER_LENGTH for v1). */
+  /** Total bytes consumed by the header (always HEADER_LENGTH). */
   headerLen: number;
 }
 
@@ -682,13 +692,13 @@ function viewOf(bytes: Uint8Array): DataView {
 }
 
 /**
- * Detect whether a byte array begins with the v1 magic bytes ("HPCR").
+ * Detect whether a byte array begins with the magic bytes ("HPCR").
  *
  * Performs a bounds-checked, O(MAGIC_LENGTH) compare and never reads past
  * the end of the input, so it is safe to call on arbitrarily small inputs.
  *
  * @param buf - candidate ciphertext bytes
- * @returns true if `buf` starts with the v1 magic, false otherwise
+ * @returns true if `buf` starts with the magic, false otherwise
  */
 export function hasMagic(buf: Uint8Array): boolean {
   if (!(buf instanceof Uint8Array) || buf.length < MAGIC_LENGTH) {
@@ -700,6 +710,11 @@ export function hasMagic(buf: Uint8Array): boolean {
     }
   }
   return true;
+}
+
+/** Whether {@link parseHeader} reads headers of this version. */
+function isReadableVersion(version: number): boolean {
+  return version === FORMAT_VERSION || version === FORMAT_VERSION_COMMITTED;
 }
 
 function validateU32(value: number, field: string): number {
@@ -733,14 +748,30 @@ function validateU16(value: number, field: string): number {
  *
  * @param kdfId - 0 (Argon2id) or 1 (PBKDF2-SHA256)
  * @param params - KDF parameters; must match the `kdfId`
+ * @param version - format version to write; {@link FORMAT_VERSION} when omitted
  * @returns 22-byte header bytes
- * @throws CryptoError if `kdfId` is unknown or params are out of range
+ * @throws CryptoError if `kdfId` or `version` is unknown or params are out of
+ *   range
  */
-export function packHeader(kdfId: KdfId, params: KdfHeaderParams): Uint8Array {
+export function packHeader(
+  kdfId: KdfId,
+  params: KdfHeaderParams,
+  version:
+    typeof FORMAT_VERSION | typeof FORMAT_VERSION_COMMITTED = FORMAT_VERSION
+): Uint8Array {
+  // Checked before it is written, because `setUint8` keeps only the low byte and
+  // would turn 0x103 into 0x03.
+  if (!isReadableVersion(version)) {
+    throw new CryptoError(
+      `Unknown ciphertext format version: ${String(version)}`,
+      CryptoErrorType.INVALID_INPUT,
+      'UNSUPPORTED_VERSION'
+    );
+  }
   const buf = new Uint8Array(HEADER_LENGTH);
   const view = viewOf(buf);
   buf.set(MAGIC, 0);
-  view.setUint8(MAGIC_LENGTH, FORMAT_VERSION);
+  view.setUint8(MAGIC_LENGTH, version);
   view.setUint8(MAGIC_LENGTH + VERSION_LENGTH, kdfId);
 
   const paramsOffset = MAGIC_LENGTH + VERSION_LENGTH + KDF_ID_LENGTH;
@@ -795,7 +826,11 @@ export function packHeader(kdfId: KdfId, params: KdfHeaderParams): Uint8Array {
 }
 
 /**
- * Parse a v1 header from the start of a byte array.
+ * Parse a v1 or v3 header from the start of a byte array.
+ *
+ * The two differ only in the version byte, and every check below applies to both.
+ * What follows the header does differ, so look at the returned `version` before
+ * reading on.
  *
  * The array is read through a bounds-checked {@link DataView} so any
  * truncated input fails fast with a CryptoError rather than producing
@@ -829,7 +864,7 @@ export function packHeader(kdfId: KdfId, params: KdfHeaderParams): Uint8Array {
  * zero/negative-param check) so `legacyMode: 'auto'` falls through to the
  * v0 recovery path identically to other malformed-param cases.
  *
- * @param buf - byte array that begins with the v1 header (must contain the magic)
+ * @param buf - byte array that begins with the header (must contain the magic)
  * @returns parsed header (version, kdfId, params, total bytes consumed)
  * @throws CryptoError on missing/short header, unknown version, unknown KDF,
  *   KDF parameters that exceed the documented upper bounds, or an Argon2id
@@ -860,11 +895,11 @@ export function parseHeader(buf: Uint8Array): ParsedHeader {
 
   const view = viewOf(buf);
   const version = view.getUint8(MAGIC_LENGTH);
-  if (version !== FORMAT_VERSION) {
+  if (!isReadableVersion(version)) {
     throw new CryptoError(
       `Unsupported ciphertext format version: 0x${version
         .toString(16)
-        .padStart(2, '0')} (this build supports 0x01)`,
+        .padStart(2, '0')} (this build reads headers of version 0x01 and 0x03)`,
       CryptoErrorType.DECRYPTION_FAILED,
       'UNSUPPORTED_VERSION'
     );

@@ -26,6 +26,7 @@ import {
   HEADER_LENGTH,
   MAGIC_LENGTH,
   FORMAT_VERSION,
+  FORMAT_VERSION_COMMITTED,
   KDF_ID_ARGON2ID,
   KDF_ID_PBKDF2_SHA256,
   DEFAULT_DECRYPT_KDF_LIMITS,
@@ -42,6 +43,7 @@ import {
   hasMagic as hasMagicBuf,
   MAGIC_BYTES as MAGIC_BYTES_BUF,
   HEADER_LENGTH as HEADER_LENGTH_BUF,
+  FORMAT_VERSION_COMMITTED as FORMAT_VERSION_COMMITTED_BUF,
 } from '../format';
 
 /** A representative spread of Argon2id header params. */
@@ -74,6 +76,8 @@ describe('format-core: constant parity with format.ts', () => {
     expect(HEADER_LENGTH).toBe(22);
     expect(MAGIC_LENGTH).toBe(4);
     expect(FORMAT_VERSION).toBe(0x01);
+    expect(FORMAT_VERSION_COMMITTED).toBe(0x03);
+    expect(FORMAT_VERSION_COMMITTED_BUF).toBe(FORMAT_VERSION_COMMITTED);
     expect(KDF_ID_ARGON2ID).toBe(0x00);
     expect(KDF_ID_PBKDF2_SHA256).toBe(0x01);
     expect(MAX_ARGON2_MEMORY_COST).toBe(2 ** 22);
@@ -474,6 +478,263 @@ describe('format-core: preserved error codes and types', () => {
       CryptoErrorType.INVALID_INPUT
     );
   });
+});
+
+/**
+ * Header version 0x03, the key-committing format.
+ *
+ * It is the v1 header with another version byte: same length, same KDF ids, same
+ * parameter blocks. So every check the parser makes on a v1 header has to hold for
+ * this one too. The headers here are v1 headers with byte 4 overwritten, so that
+ * they do not depend on `packHeader` knowing the version.
+ */
+describe('format-core: header version 0x03', () => {
+  const V3 = 0x03;
+
+  const ARGON2_PARAMS = {
+    kind: 'argon2id',
+    memoryCost: 2 ** 14,
+    timeCost: 3,
+    parallelism: 2,
+  } as const;
+  const PBKDF2_PARAMS = { kind: 'pbkdf2-sha256', iterations: 1000 } as const;
+
+  function relabel(header: Uint8Array, version: number): Buffer {
+    const buf = Buffer.from(header);
+    buf.writeUInt8(version, MAGIC_LENGTH);
+    return buf;
+  }
+
+  function argon2V3(edit: (buf: Buffer) => void = () => undefined): Buffer {
+    const buf = relabel(packHeaderCore(KDF_ID_ARGON2ID, ARGON2_PARAMS), V3);
+    edit(buf);
+    return buf;
+  }
+
+  function pbkdf2V3(edit: (buf: Buffer) => void = () => undefined): Buffer {
+    const buf = relabel(
+      packHeaderCore(KDF_ID_PBKDF2_SHA256, PBKDF2_PARAMS),
+      V3
+    );
+    edit(buf);
+    return buf;
+  }
+
+  /** What a call did, as plain data: the value, or the error's type and code. */
+  function outcomeOf(fn: () => unknown): unknown {
+    try {
+      return fn();
+    } catch (error) {
+      if (!(error instanceof CryptoError)) {
+        throw error;
+      }
+      return { type: error.type, code: error.code };
+    }
+  }
+
+  const PARSERS = [
+    ['format-core', parseHeaderCore],
+    ['format', parseHeaderBuf as (buf: Uint8Array) => unknown],
+  ] as const;
+
+  it.each(PARSERS)(
+    '%s parses it for both KDFs and reports version 3',
+    (_name, parse) => {
+      expect(parse(argon2V3())).toEqual({
+        version: V3,
+        kdfId: KDF_ID_ARGON2ID,
+        params: ARGON2_PARAMS,
+        headerLen: HEADER_LENGTH,
+      });
+      expect(parse(pbkdf2V3())).toEqual({
+        version: V3,
+        kdfId: KDF_ID_PBKDF2_SHA256,
+        params: PBKDF2_PARAMS,
+        headerLen: HEADER_LENGTH,
+      });
+    }
+  );
+
+  it('accepts versions 0x01 and 0x03 and refuses the other 254', () => {
+    const accepted: number[] = [];
+    const refusals = new Set<string>();
+    for (let version = 0; version <= 0xff; version += 1) {
+      const header = relabel(
+        packHeaderCore(KDF_ID_ARGON2ID, ARGON2_PARAMS),
+        version
+      );
+      const outcome = outcomeOf(() => parseHeaderCore(header)) as {
+        version?: number;
+      };
+      if (outcome.version === undefined) {
+        refusals.add(JSON.stringify(outcome));
+      } else {
+        expect(outcome.version).toBe(version);
+        accepted.push(version);
+      }
+    }
+    expect(accepted).toEqual([0x01, V3]);
+    expect([...refusals]).toEqual([
+      JSON.stringify({
+        type: CryptoErrorType.DECRYPTION_FAILED,
+        code: 'UNSUPPORTED_VERSION',
+      }),
+    ]);
+  });
+
+  // Bytes 6..9 memoryCost or iterations, 10..13 timeCost, 14..15 parallelism.
+  const TOO_COSTLY = {
+    type: CryptoErrorType.INVALID_INPUT,
+    code: 'KDF_PARAMS_OUT_OF_BOUNDS',
+  };
+  const BAD_PARAM = {
+    type: CryptoErrorType.DECRYPTION_FAILED,
+    code: 'INVALID_HEADER_PARAM',
+  };
+
+  it.each([
+    [
+      'memoryCost one above the cap',
+      argon2V3(b => b.writeUInt32BE(MAX_ARGON2_MEMORY_COST + 1, 6)),
+      TOO_COSTLY,
+    ],
+    [
+      'timeCost one above the cap',
+      argon2V3(b => b.writeUInt32BE(MAX_ARGON2_TIME_COST + 1, 10)),
+      TOO_COSTLY,
+    ],
+    [
+      'parallelism one above the cap',
+      argon2V3(b => b.writeUInt16BE(MAX_ARGON2_PARALLELISM + 1, 14)),
+      TOO_COSTLY,
+    ],
+    [
+      'iterations one above the cap',
+      pbkdf2V3(b => b.writeUInt32BE(MAX_PBKDF2_ITERATIONS + 1, 6)),
+      TOO_COSTLY,
+    ],
+    ['memoryCost 0', argon2V3(b => b.writeUInt32BE(0, 6)), BAD_PARAM],
+    ['timeCost 0', argon2V3(b => b.writeUInt32BE(0, 10)), BAD_PARAM],
+    ['parallelism 0', argon2V3(b => b.writeUInt16BE(0, 14)), BAD_PARAM],
+    ['iterations 0', pbkdf2V3(b => b.writeUInt32BE(0, 6)), BAD_PARAM],
+    [
+      'memoryCost one below 8 * parallelism',
+      argon2V3(b => b.writeUInt32BE(8 * ARGON2_PARAMS.parallelism - 1, 6)),
+      BAD_PARAM,
+    ],
+    [
+      'an unknown KDF id',
+      argon2V3(b => b.writeUInt8(0x02, MAGIC_LENGTH + 1)),
+      { type: CryptoErrorType.DECRYPTION_FAILED, code: 'UNSUPPORTED_KDF' },
+    ],
+    [
+      'one byte missing',
+      argon2V3().subarray(0, HEADER_LENGTH - 1),
+      { type: CryptoErrorType.INVALID_INPUT, code: 'TRUNCATED_HEADER' },
+    ],
+  ])('refuses %s, as in a v1 header', (_name, header, expected) => {
+    expect(outcomeOf(() => parseHeaderCore(header))).toEqual(expected);
+    if (header.length === HEADER_LENGTH) {
+      const v1 = relabel(header, FORMAT_VERSION);
+      expect(outcomeOf(() => parseHeaderCore(v1))).toEqual(expected);
+    }
+  });
+
+  it('accepts costs exactly at the caps and exactly at the memory floor', () => {
+    const atCaps = argon2V3(b => {
+      b.writeUInt32BE(MAX_ARGON2_MEMORY_COST, 6);
+      b.writeUInt32BE(MAX_ARGON2_TIME_COST, 10);
+      b.writeUInt16BE(MAX_ARGON2_PARALLELISM, 14);
+    });
+    expect(parseHeaderCore(atCaps)).toMatchObject({
+      version: V3,
+      params: {
+        memoryCost: MAX_ARGON2_MEMORY_COST,
+        timeCost: MAX_ARGON2_TIME_COST,
+        parallelism: MAX_ARGON2_PARALLELISM,
+      },
+    });
+    const atFloor = argon2V3(b => b.writeUInt32BE(16, 6));
+    expect(parseHeaderCore(atFloor)).toMatchObject({
+      version: V3,
+      params: { memoryCost: 16, parallelism: 2 },
+    });
+    const iterations = pbkdf2V3(b => b.writeUInt32BE(MAX_PBKDF2_ITERATIONS, 6));
+    expect(parseHeaderCore(iterations)).toMatchObject({
+      version: V3,
+      params: { iterations: MAX_PBKDF2_ITERATIONS },
+    });
+  });
+
+  it('ignores the reserved bytes, which the parser leaves to authentication', () => {
+    expect(parseHeaderCore(argon2V3(b => b.fill(0xff, 16)))).toEqual(
+      parseHeaderCore(argon2V3())
+    );
+    expect(parseHeaderCore(pbkdf2V3(b => b.fill(0xff, 10)))).toEqual(
+      parseHeaderCore(pbkdf2V3())
+    );
+  });
+
+  // `packHeader` with a version. The casts keep these compiling, and failing for
+  // the right reason, against a `packHeader` that takes two arguments.
+  type PackWithVersion = (
+    kdfId: number,
+    params: unknown,
+    version?: unknown
+  ) => Uint8Array;
+  const PACKERS = [
+    ['format-core', packHeaderCore as unknown as PackWithVersion],
+    ['format', packHeaderBuf as unknown as PackWithVersion],
+  ] as const;
+
+  it.each(PACKERS)(
+    '%s.packHeader writes the version it is given and nothing else differs',
+    (_name, pack) => {
+      for (const [kdfId, params] of [
+        [KDF_ID_ARGON2ID, ARGON2_PARAMS],
+        [KDF_ID_PBKDF2_SHA256, PBKDF2_PARAMS],
+      ] as const) {
+        const v3 = pack(kdfId, params, V3);
+        expect(v3[MAGIC_LENGTH]).toBe(V3);
+        const v1 = pack(kdfId, params);
+        expect(v1[MAGIC_LENGTH]).toBe(FORMAT_VERSION);
+        expect(bytesEqual(relabel(v3, FORMAT_VERSION), v1)).toBe(true);
+        expect(bytesEqual(pack(kdfId, params, FORMAT_VERSION), v1)).toBe(true);
+        expect(bytesEqual(pack(kdfId, params, undefined), v1)).toBe(true);
+        expect(parseHeaderCore(v3)).toMatchObject({
+          version: V3,
+          kdfId,
+          params,
+        });
+      }
+    }
+  );
+
+  it.each(PACKERS)(
+    '%s.packHeader refuses a version it could not read back',
+    (_name, pack) => {
+      // 0x02 is the container, 0x101 and 0x103 would be written as 0x01 and 0x03.
+      for (const version of [
+        0,
+        2,
+        4,
+        0x101,
+        0x103,
+        1.5,
+        NaN,
+        null,
+        '3',
+        true,
+      ]) {
+        expect(
+          outcomeOf(() => pack(KDF_ID_ARGON2ID, ARGON2_PARAMS, version))
+        ).toEqual({
+          type: CryptoErrorType.INVALID_INPUT,
+          code: 'UNSUPPORTED_VERSION',
+        });
+      }
+    }
+  );
 });
 
 describe('format.ts wrapper: preserves the Buffer-only input contract', () => {

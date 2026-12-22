@@ -724,11 +724,11 @@ const mode = crypto.getLegacyMode();
 
 ##### `inspectHeader(input: string | Uint8Array): ParsedHeader | null`
 
-Parses the v1 ciphertext header **without decrypting**. Returns a `ParsedHeader` (`{ version, kdfId, params, headerLen }`) for a v1 ciphertext, or `null` when the input lacks the v1 magic bytes (i.e. a legacy v0 ciphertext). Accepts either a base64url string (text-format output) or a `Uint8Array` (file contents — a Node `Buffer` is a `Uint8Array`, so `Buffer` inputs keep working). String inputs are validated as well-formed base64url **before** decoding and throw `CryptoError` with code `INVALID_BASE64URL` on malformed input — so an invalid string fails fast instead of being mistaken for a v0 ciphertext; byte inputs are read as-is. An empty string, or an argument that is neither a string nor a `Uint8Array`, throws code `INVALID_INPUT` instead. A buffer that begins with the v1 magic but is otherwise malformed throws a specific parser `CryptoError` (e.g. `TRUNCATED_HEADER`, `UNSUPPORTED_KDF`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`). See the worked example under [Ciphertext Format (v1)](#ciphertext-format-v1).
+Parses the v1 ciphertext header **without decrypting**. Returns a `ParsedHeader` (`{ version, kdfId, params, headerLen }`) for a v1 ciphertext (and for a header of version `0x03`, which no method decrypts), or `null` when the input lacks the magic bytes (i.e. a legacy v0 ciphertext). Accepts either a base64url string (text-format output) or a `Uint8Array` (file contents — a Node `Buffer` is a `Uint8Array`, so `Buffer` inputs keep working). String inputs are validated as well-formed base64url **before** decoding and throw `CryptoError` with code `INVALID_BASE64URL` on malformed input — so an invalid string fails fast instead of being mistaken for a v0 ciphertext; byte inputs are read as-is. An empty string, or an argument that is neither a string nor a `Uint8Array`, throws code `INVALID_INPUT` instead. A buffer that begins with the magic but is otherwise malformed throws a specific parser `CryptoError` (e.g. `TRUNCATED_HEADER`, `UNSUPPORTED_KDF`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`). See the worked example under [Ciphertext Format (v1)](#ciphertext-format-v1).
 
 Inspecting a large ciphertext is cheap: since v1.6.0 only the first 32 base64url characters of a string input are decoded — enough for the 22-byte header with two bytes to spare — so the call allocates 24 bytes rather than a copy of the whole payload, whatever its size. The well-formedness check still scans the entire string (narrowing it would stop rejecting a malformed tail), but it does so in one allocation-free pass.
 
-> **This is a v1 inspector, not a format sniffer.** A [v2 container](#container-format-v2) reuses the same `HPCR` magic and the same 22-byte header shape, so it passes the magic check and is then rejected on its version byte: `inspectHeader` on a container **throws** `CryptoError` with type `DECRYPTION_FAILED` and code `UNSUPPORTED_VERSION`. It never returns `null` for a container, and there is no input for which it reports "v2". If the input may be either format, classify it first — see [Telling the formats apart](#telling-the-formats-apart).
+> **This is not a format sniffer.** A [v2 container](#container-format-v2) reuses the same `HPCR` magic and the same 22-byte header shape, so it passes the magic check and is then rejected on its version byte: `inspectHeader` on a container **throws** `CryptoError` with type `DECRYPTION_FAILED` and code `UNSUPPORTED_VERSION`. It never returns `null` for a container, and there is no input for which it reports "v2". If the input may be either format, classify it first — see [Telling the formats apart](#telling-the-formats-apart).
 
 ### Types and Enums
 
@@ -946,6 +946,7 @@ import {
   HEADER_LENGTH, // 22
   FORMAT_VERSION, // 0x01 — v1 text/file ciphertext
   CONTAINER_VERSION, // 0x02 — v2 container
+  FORMAT_VERSION_COMMITTED, // 0x03 — v3, header only: see the last note below
   KDF_ID_ARGON2ID, // 0x00
   KDF_ID_PBKDF2_SHA256, // 0x01
 
@@ -975,7 +976,7 @@ import {
 } from '@hiprax/crypto';
 ```
 
-Three notes that decide whether code written against these behaves the same in both runtimes:
+Four notes to read before you write code against these. The first three decide whether it behaves the same in both runtimes:
 
 - **`MAGIC_BYTES` and the header helpers are typed per runtime**, and on the Node entry two
   of them are **`Buffer`-only by contract**. `hasMagic` returns `false` for a plain
@@ -1008,12 +1009,17 @@ Three notes that decide whether code written against these behaves the same in b
 - **`packHeader` / `parseHeader` run the same logic the library runs on itself**, DoS caps
   and RFC 9106 floor included, so a header `parseHeader` rejects is one no decrypt path
   would have honoured.
+- **Version `0x03` is read and written as a header only.** `FORMAT_VERSION_COMMITTED` marks a
+  key-committing format. `parseHeader` and `inspectHeader` report it as `version: 3`, and
+  `packHeader` writes it when you pass it as the third argument, but no method encrypts or
+  decrypts it: they all refuse such a ciphertext. So check `version` before you take a parsed
+  header for one of a v1 ciphertext.
 
 ### Full export surface at a glance
 
 |                                                                                                              | Node entry                    | Browser entry                        |
 | ------------------------------------------------------------------------------------------------------------ | ----------------------------- | ------------------------------------ |
-| Runtime bindings                                                                                             | **56** (55 named + `default`) | **37** (36 named + `default`)        |
+| Runtime bindings                                                                                             | **57** (56 named + `default`) | **38** (37 named + `default`)        |
 | `CryptoManager`, `SECURITY_THRESHOLDS`, `isValidPassword`, `CONTAINER_VERSION`                               | ✅                            | ✅                                   |
 | `CryptoError`, `CryptoErrorType`, `SecurityLevel`, `EncryptionAlgorithm`                                     | ✅                            | ✅                                   |
 | Wire-format constants + `hasMagic`/`packHeader`/`parseHeader`                                                | ✅ (`Buffer`-typed)           | ✅ (`Uint8Array`-typed)              |
@@ -1485,7 +1491,7 @@ console.log(header); // { version: 1, kdfId: 0, params: { kind: 'argon2id', ... 
 
 **Decryption error codes specific to the format header**
 
-- `UNSUPPORTED_VERSION`: header magic matches but the version byte is not `0x01` — most often a [v2 container](#container-format-v2) (version `0x02`) fed to a v1 path. `inspectHeader` reports it unconditionally; the decrypt methods do not always (see the note below).
+- `UNSUPPORTED_VERSION`: header magic matches but the version byte is not one the method reads — most often a [v2 container](#container-format-v2) (version `0x02`) fed to a v1 path. The decrypt methods read `0x01`; `inspectHeader` also reads `0x03`, and reports the code unconditionally for the rest; the decrypt methods do not always (see the note below).
 - `UNSUPPORTED_KDF`: header KDF identifier is unknown.
 - `KDF_MISMATCH`: ciphertext was produced by the sync path but is being decrypted by the async path (or vice-versa).
 - `INVALID_MAGIC`: only emitted by the low-level `parseHeader` helper when the magic check fails (the high-level decrypt methods treat that case as v0 and apply `legacyMode`).
@@ -1535,12 +1541,13 @@ if (isHpcr && bytes[4] === CONTAINER_VERSION) {
   // v2 container: metadata and the integrity check come back with the payload.
   const { data, meta } = await cm.decryptContainer(bytes, password);
 } else if (isHpcr && bytes[4] === FORMAT_VERSION) {
-  // v1: the only branch on which `inspectHeader` is safe to call.
+  // v1. On a container `inspectHeader` would throw, so call it here.
   const header = cm.inspectHeader(bytes); // { version: 1, kdfId, params, headerLen }
   const plaintext = await cm.decryptBytes(bytes, password);
 } else {
-  // Legacy v0, or not this library's output at all. `decryptBytes` applies the
-  // configured `legacyMode` here; `'strict'`/`'reject'` refuse it outright.
+  // Legacy v0, a version no method decrypts, or not this library's output at all.
+  // `decryptBytes` refuses the last two. For v0 it applies the configured
+  // `legacyMode`: `'strict'`/`'reject'` refuse it outright.
   const plaintext = await cm.decryptBytes(bytes, password);
 }
 ```
@@ -1550,7 +1557,7 @@ Two details make this correct rather than merely plausible:
 - **Check the magic before reading byte 4.** A legacy v0 ciphertext opens with a 32-byte random salt, so roughly one in `2 ** 32` of them begins with the four `HPCR` bytes by chance (the library's `legacyMode: 'auto'` recovery exists for exactly that case). Reading `bytes[4]` on its own would misclassify any v0 blob whose fifth byte happens to be `0x02`.
 - **Use `MAGIC_BYTES`, not the exported `hasMagic()`, on a `Uint8Array`.** The Node entry's `hasMagic` keeps its original contract of accepting only a real `Buffer` and returns `false` for anything else, while `encryptBytes` / `encryptContainer` return a plain `Uint8Array` in both runtimes. The browser entry's `hasMagic` accepts any `Uint8Array`. The byte comparison above behaves identically on both entries; `hasMagic` does not. Wrap the value (`hasMagic(Buffer.from(bytes))`) if you want the Node helper specifically. The same `Buffer`-only contract applies to the exported **`parseHeader`**, which throws `INVALID_HEADER_INPUT` on a plain `Uint8Array` from the Node entry — the `inspectHeader` _method_ used above takes `Uint8Array` and works on both entries, which is why the example calls that instead.
 
-Note that `inspectHeader` is deliberately **not** part of this decision: it parses v1 headers only and throws `UNSUPPORTED_VERSION` on a container. Classify first, then call it on the v1 branch.
+Note that `inspectHeader` is deliberately **not** part of this decision: it throws `UNSUPPORTED_VERSION` on a container. Classify first, then call it on the v1 branch.
 
 #### One ciphertext, many strings
 
@@ -1726,7 +1733,7 @@ both entry points.
 applies the wire-format caps only, and those are inclusive: on their own they
 still admit `memoryCost = 2 ** 22` (4 GiB). Apply the budget yourself.
 
-**Classify the format before calling it.** `inspectHeader` is a v1 inspector, not
+**Classify the format before calling it.** `inspectHeader` is not
 a format sniffer: a v2 container shares the `HPCR` magic and makes it **throw**
 `UNSUPPORTED_VERSION`, so a gateway that handles both formats must branch on the
 version byte first.
@@ -1750,7 +1757,7 @@ if (isHpcr && blob[MAGIC_LENGTH] === FORMAT_VERSION) {
 } else if (isHpcr && blob[MAGIC_LENGTH] === CONTAINER_VERSION) {
   // v2 container: decryptContainer applies the budget itself.
 } else {
-  // Legacy v0, or not ours at all.
+  // Legacy v0, a version no method decrypts, or not ours at all.
 }
 ```
 
@@ -2127,7 +2134,7 @@ Because it would be security theater. ML-KEM (Kyber) protects **key exchange**; 
 
 ### Crypto-agility, just in case
 
-Every v1 ciphertext embeds its own KDF identifier and full KDF parameters in the [versioned header](#ciphertext-format-v1), so stronger defaults or an additional KDF can ship in a **minor release** while every old ciphertext remains decryptable forever — they are self-describing. The header's version byte reserves a clean, well-defined escape hatch for a cipher change if cryptographic guidance ever demands one — `0x01` is this v1 ciphertext format and `0x02` is the additive [v2 container](#container-format-v2), so `0x03` onward remain unallocated; none is needed or foreseen. One layer is deliberately out of this library's hands: the distribution channel (npm provenance signatures, registry TLS) relies on the ecosystem's classical public-key infrastructure. That layer is npm's and Sigstore's to migrate, is a real-time integrity check rather than harvestable ciphertext, and has no bearing on the confidentiality of anything you encrypt.
+Every v1 ciphertext embeds its own KDF identifier and full KDF parameters in the [versioned header](#ciphertext-format-v1), so stronger defaults or an additional KDF can ship in a **minor release** while every old ciphertext remains decryptable forever — they are self-describing. The header's version byte reserves a clean, well-defined escape hatch for a cipher change if cryptographic guidance ever demands one — `0x01` is this v1 ciphertext format, `0x02` is the additive [v2 container](#container-format-v2) and `0x03` marks a key-committing format that no method encrypts or decrypts yet, so `0x04` onward remain unallocated; no change of cipher is needed or foreseen. One layer is deliberately out of this library's hands: the distribution channel (npm provenance signatures, registry TLS) relies on the ecosystem's classical public-key infrastructure. That layer is npm's and Sigstore's to migrate, is a real-time integrity check rather than harvestable ciphertext, and has no bearing on the confidentiality of anything you encrypt.
 
 The formal, audit-facing version of this posture lives in [SECURITY.md](SECURITY.md#post-quantum-posture).
 
@@ -2232,7 +2239,7 @@ try {
 
 Two consequences worth knowing when writing handlers:
 
-- **A code is not pinned to one type.** `INVALID_HEADER_PARAM` is `INVALID_INPUT` when `packHeader` rejects an out-of-width value and `DECRYPTION_FAILED` when `parseHeader` rejects a non-positive parameter; `UNSUPPORTED_KDF` splits the same way. Matching on `code` alone is correct in both.
+- **A code is not pinned to one type.** `INVALID_HEADER_PARAM` is `INVALID_INPUT` when `packHeader` rejects an out-of-width value and `DECRYPTION_FAILED` when `parseHeader` rejects a non-positive parameter; `UNSUPPORTED_KDF` and `UNSUPPORTED_VERSION` split the same way. Matching on `code` alone is correct in both.
 - **A key-derivation failure is re-typed on decrypt paths.** `KEY_DERIVATION_FAILED` / `SYNC_KEY_DERIVATION_FAILED` carry `ENCRYPTION_FAILED` when raised by a direct `deriveKey` / `deriveKeySync` call (a derivation is neither direction), and are re-typed to `DECRYPTION_FAILED` when they surface inside a decrypt. The `code` is preserved either way.
 
 Notable codes beyond the format/parser codes above: `UNSUPPORTED_IN_BROWSER` (type `INVALID_INPUT`) — a Node-only method was called on the [browser build](#-isomorphic-api--browser-support); `ARGON2_NOT_AVAILABLE` (type `MEMORY_ERROR`) — no Argon2id provider is available (in Node, run on 24.7.0+ for the built-in, or install native build tools or `hash-wasm` — see [Argon2 providers](#argon2-providers-native-node-built-in-wasm); in the browser, install `hash-wasm`); `DATA_TOO_LARGE_FOR_GCM` (type `INVALID_INPUT`) — see below; `INPUT_FILE_NOT_FOUND`, `INPUT_FILE_NOT_REGULAR` and `INPUT_FILE_CHANGED` (type `FILE_ERROR`) — a file method cannot use its input, see [Input files](#input-files); and the [container-mode codes](#container-error-codes) such as `CONTAINER_INTEGRITY_FAILED`.

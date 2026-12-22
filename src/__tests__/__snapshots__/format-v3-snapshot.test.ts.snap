@@ -1,0 +1,5 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`v3 header layout Argon2id 1`] = `"48504352030000020304000000050006000000000000"`;
+
+exports[`v3 header layout PBKDF2-SHA256 1`] = `"485043520301000927c0000000000000000000000000"`;

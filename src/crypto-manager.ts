@@ -1406,6 +1406,7 @@ export class CryptoManager extends CryptoCore {
         // needed in the catch block.
         try {
           const parsed = parseHeader(combined);
+          this.assertV1Header(parsed);
           this.assertKdfMatches(parsed, KDF_ID_PBKDF2_SHA256);
           headerKdfParams = parsed.params;
           if (parsed.params.kind === 'pbkdf2-sha256') {
@@ -2121,6 +2122,7 @@ export class CryptoManager extends CryptoCore {
               );
             }
             const parsed = parseHeader(front);
+            this.assertV1Header(parsed);
             this.assertKdfMatches(parsed, KDF_ID_ARGON2ID);
             headerKdfParams = parsed.params;
             if (parsed.params.kind === 'argon2id') {
@@ -2891,6 +2893,7 @@ export class CryptoManager extends CryptoCore {
             );
           }
           const parsed = parseHeader(front);
+          this.assertV1Header(parsed);
           this.assertKdfMatches(parsed, KDF_ID_PBKDF2_SHA256);
           headerKdfParams = parsed.params;
           if (parsed.params.kind === 'pbkdf2-sha256') {

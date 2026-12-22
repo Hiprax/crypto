@@ -825,6 +825,11 @@ for (const [label, mod] of [['node', node], ['browser', browser]]) {
   if (mod.FORMAT_VERSION !== 0x01) {
     problems.push(label + '.FORMAT_VERSION=' + String(mod.FORMAT_VERSION));
   }
+  if (mod.FORMAT_VERSION_COMMITTED !== 0x03) {
+    problems.push(
+      label + '.FORMAT_VERSION_COMMITTED=' + String(mod.FORMAT_VERSION_COMMITTED)
+    );
+  }
   if (mod.CONTAINER_VERSION === mod.FORMAT_VERSION) {
     problems.push(label + ': the two version constants are indistinguishable');
   }

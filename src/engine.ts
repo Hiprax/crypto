@@ -124,4 +124,36 @@ export interface CryptoEngine {
    * @returns the 32-byte digest
    */
   sha256(data: Uint8Array): Promise<Uint8Array>;
+
+  /**
+   * Compute HMAC-SHA-256 (RFC 2104) of `data` under `key`.
+   *
+   * The result may itself be a key (HKDF-Expand, RFC 5869, is built from this
+   * call), so its owner is the caller, who clears it. `key` is not modified.
+   *
+   * @param key - the MAC key; at least one byte, because Web Crypto refuses an
+   *   empty one
+   * @param data - the message
+   * @returns a fresh 32-byte MAC
+   */
+  hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array>;
+
+  /**
+   * Check that `expected` is the HMAC-SHA-256 of `data` under `key`.
+   *
+   * The comparison is the platform's own constant-time one. Use this method to
+   * check a MAC, never {@link CryptoEngine.hmacSha256} and a comparison of your
+   * own: that would reveal, through its timing, how much of a guess is right.
+   *
+   * @param key - the MAC key; at least one byte. It is not modified
+   * @param data - the message
+   * @param expected - the MAC to check
+   * @returns `true` only for the full 32-byte MAC; `false` for any other value or
+   *   length, without throwing
+   */
+  hmacSha256Verify(
+    key: Uint8Array,
+    data: Uint8Array,
+    expected: Uint8Array
+  ): Promise<boolean>;
 }

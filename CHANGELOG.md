@@ -16,6 +16,30 @@
   still decrypts when the argument is omitted. The order in which errors are reported does not change.
   The error message for an explicit unusable password now says how to select the default; its `type` and
   `code` are the same as before.
+- **The file methods accept only regular files, and encrypting refuses a file that does not have the size it was
+  opened with**
+  (`src/crypto-manager.ts`, `README.md`, `src/__tests__/file-input-validation.test.ts`,
+  `src/__tests__/streaming-cleanup.test.ts`, `src/__tests__/option-pollution.test.ts`). Two new error codes, both
+  of type `FILE_ERROR`. `INPUT_FILE_NOT_REGULAR`: the input of `encryptFile`, `encryptFileSync`, `decryptFile` or
+  `decryptFileSync` is a device, a named pipe or a directory; it is refused before any key derivation and before
+  anything is written. `INPUT_FILE_CHANGED`: `encryptFile` or `encryptFileSync` read more or fewer bytes than the
+  file had when it was opened. **`INPUT_FILE_READ_FAILED` no longer exists**: `encryptFileSync` used it for a file
+  that became shorter, which is now `INPUT_FILE_CHANGED`.
+  **To migrate:** copy an input that is not a regular file, or that others may write to, to a private regular file
+  and encrypt that. A change that keeps the size is not detected.
+- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 97 / 89 / 98 / 97** for statements, branches,
+  functions and lines (`jest.config.js`, `src/__tests__/gate-surface.test.ts`, `codecov.yml`,
+  `.github/workflows/ci.yml`, `README.md`). Measured on Node 22 and Node 24 with the same result.
+
+### Fixed
+
+- **`encryptFile` no longer encrypts past the size it checked, and `encryptFileSync` no longer drops data silently**
+  (`src/crypto-manager.ts`). `encryptFile` read a device such as `/dev/zero` without end, and encrypted whatever a
+  growing file gained although the AES-GCM size limit had been checked against the smaller size.
+  `encryptFileSync` reported success for a file that grew, or that reports size 0 and has content (as files under
+  `/proc` do), and the encrypted file lacked the rest. All of these are now refused.
+- **A named pipe as input no longer blocks** (`src/crypto-manager.ts`). Opening one waited until another process
+  opened it for writing, and the synchronous methods blocked the whole process meanwhile.
 
 ### Security
 

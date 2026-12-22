@@ -1234,8 +1234,11 @@ describe('Node stream options inherited from Object.prototype', () => {
       jest.unstable_mockModule('node:stream/promises', () => ({
         pipeline: async (
           input: AsyncIterable<Buffer>,
-          cipher: Duplex
+          ...stages: Duplex[]
         ): Promise<void> => {
+          // The last three arguments are the cipher, the output and the
+          // options; `encryptFile` has its size guard in front of them.
+          const cipher = stages.at(-3) as Duplex;
           for await (const chunk of input) cipher.write(chunk);
           await new Promise<void>(resolve => {
             cipher.end(resolve);

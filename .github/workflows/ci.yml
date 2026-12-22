@@ -197,8 +197,8 @@ jobs:
           flags: unittests
           # `fail_ci_if_error: false` means a transient Codecov outage cannot
           # fail an otherwise-green CI run. The local Jest thresholds in
-          # `jest.config.js` (a one-way ratchet, currently statements 96,
-          # branches 88, functions 98, lines 96) already enforce the floor;
+          # `jest.config.js` (a one-way ratchet, currently statements 97,
+          # branches 89, functions 98, lines 97) already enforce the floor;
           # Codecov is the visualization layer, not the gate. Those four
           # numbers only ever move up, so read `jest.config.js` rather than
           # trusting this restatement of it.

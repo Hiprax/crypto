@@ -377,7 +377,8 @@ describe('in-memory AES-GCM entry points refuse an oversized payload', () => {
  * and the case would go green-then-red for the wrong reason. Every other read
  * returns the REAL `bytesRead`, which matters for the red side: if a guard is
  * deleted, the body loop hits a short read almost immediately and fails with
- * `Unexpected EOF while reading ...` instead of grinding through ~10^6
+ * `INPUT_FILE_CHANGED` (encrypt) or `Unexpected EOF while reading ...`
+ * (decrypt) instead of grinding through ~10^6
  * synthetic 64 KiB chunks and dying on Jest's default timeout — a timeout
  * names no defect.
  *

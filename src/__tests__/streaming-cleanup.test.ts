@@ -48,6 +48,7 @@ import os from 'node:os';
 import nodeCrypto from 'node:crypto';
 import { Writable } from 'node:stream';
 import {
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -949,7 +950,12 @@ describe('decryptFile short front-matter read (Phase 5)', () => {
     jest.unstable_mockModule('node:fs/promises', () => ({
       ...realFsPromises,
       open: jest.fn(async () => ({
-        stat: jest.fn(async () => ({ size: 1000 })),
+        // A regular file: decryptFile reads the type from `mode` and refuses
+        // anything else before it reads a byte.
+        stat: jest.fn(async () => ({
+          size: 1000,
+          mode: fsConstants.S_IFREG | 0o644,
+        })),
         read: jest.fn(async () => ({ bytesRead: 0 })),
         close: jest.fn(async () => {}),
       })),

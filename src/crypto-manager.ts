@@ -8,6 +8,7 @@ import {
 } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import {
+  constants as fsConstants,
   existsSync,
   writeFileSync,
   mkdirSync,
@@ -20,6 +21,8 @@ import {
   copyFileSync,
 } from 'node:fs';
 import { createWriteStream } from 'node:fs';
+import { Transform } from 'node:stream';
+import type { TransformOptions } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirname } from 'node:path';
 import type { CryptoManagerOptions, ProgressCallback } from './types.js';
@@ -113,8 +116,10 @@ function assertStreamDrained(stream: {
  * inherited `encoding` makes `encryptFile` seal the wrong bytes and report
  * success (it later decrypts to other content), and an inherited `fd` sends
  * decrypted plaintext to another open file. An own key ends the lookup. Spread
- * this FIRST into the options of every stream opened here, and give `mkdir` its
- * `mode` and `pipeline` its `signal` the same way. Several names are missing
+ * this FIRST into the options of every file stream opened here, and give `mkdir`
+ * its `mode` and `pipeline` its `signal` the same way. It does not cover a
+ * `Transform`, which reads more names than these: give one an options object
+ * without a prototype instead, as `sizeGuard` does. Several names are missing
  * from Node's type declarations; the list was measured, not read from them. Two
  * are left out: `flags`, which the write streams set and a stream on an open
  * handle ignores, and `decodeStrings`, which Node sets itself.
@@ -143,6 +148,91 @@ const NO_INHERITED_STREAM_OPTIONS = Object.freeze({
   write: undefined,
   writev: undefined,
 });
+
+/**
+ * How an input file is opened: read-only and, where the platform has the flag,
+ * non-blocking. Opening a named pipe otherwise waits until something opens it
+ * for writing, which may be never, and the check that would refuse the pipe
+ * needs the open descriptor. The flag has no effect on reading a regular file.
+ * Windows has neither the flag nor the wait.
+ */
+function inputOpenFlags(): number {
+  return fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+}
+
+/**
+ * Give a failed open of the input its public form: a missing file becomes
+ * `INPUT_FILE_NOT_FOUND`, and everything else (`EACCES`, `ELOOP`, ...) stays as
+ * it is for the calling method to wrap as `FILE_*_FAILED`.
+ */
+function inputOpenError(error: unknown, inputPath: string): unknown {
+  return (error as Error & { code?: string }).code === 'ENOENT'
+    ? new CryptoError(
+        `Input file does not exist: ${inputPath}`,
+        CryptoErrorType.FILE_ERROR,
+        'INPUT_FILE_NOT_FOUND'
+      )
+    : error;
+}
+
+/**
+ * Refuse an input that is not a regular file: a device, a named pipe, a
+ * directory. The size of such an input says nothing about how much can be read
+ * from it (`/dev/zero` reports 0 and never ends), and the AES-GCM bound is
+ * checked against that size.
+ */
+function assertRegularFile(
+  stats: { readonly mode: number },
+  inputPath: string
+): void {
+  if ((stats.mode & fsConstants.S_IFMT) !== fsConstants.S_IFREG) {
+    throw new CryptoError(
+      `Input is not a regular file: ${inputPath}`,
+      CryptoErrorType.FILE_ERROR,
+      'INPUT_FILE_NOT_REGULAR'
+    );
+  }
+}
+
+/**
+ * The error for an encrypt input that holds more or fewer bytes than its size
+ * said when it was opened. Usually another process is writing to it; a file
+ * under `/proc` reports size 0 whatever it holds.
+ */
+function inputFileChanged(inputPath: string): CryptoError {
+  return new CryptoError(
+    `Input file size changed or was reported incorrectly: ${inputPath}`,
+    CryptoErrorType.FILE_ERROR,
+    'INPUT_FILE_CHANGED'
+  );
+}
+
+/**
+ * A pass-through stage that fails unless exactly `size` bytes go through it.
+ *
+ * It belongs BEFORE the cipher: `size` is what was checked against the AES-GCM
+ * bound, so a chunk that goes past it must not be encrypted. The options object
+ * has no prototype because Node would also take settings from there (see
+ * {@link NO_INHERITED_STREAM_OPTIONS}).
+ */
+function sizeGuard(size: number, inputPath: string): Transform {
+  let seen = 0;
+  return new Transform(
+    Object.assign(Object.create(null) as TransformOptions, {
+      transform(chunk, _encoding, callback): void {
+        seen += (chunk as Buffer).length;
+        if (seen > size) {
+          callback(inputFileChanged(inputPath));
+        } else {
+          callback(null, chunk);
+        }
+      },
+      flush(callback): void {
+        callback(seen === size ? null : inputFileChanged(inputPath));
+      },
+    } satisfies TransformOptions)
+  );
+}
 
 /**
  * Tag a thrown value as originating from a user-supplied
@@ -772,16 +862,15 @@ export class CryptoManager extends CryptoCore {
   }
 
   /**
-   * Open `inputPath` for reading, mapping a missing file to the historical
-   * `CryptoError(FILE_ERROR, 'INPUT_FILE_NOT_FOUND')` contract.
-   *
-   * This is the async counterpart of the open-first pattern `encryptFileSync`
-   * and `decryptFileSync` already use, and it exists for two reasons:
+   * Open `inputPath` for reading, require a regular file, and return the handle
+   * with the file's size. `encryptFile` and `decryptFile` open their input only
+   * here; {@link openInputSync} does the same for the synchronous methods.
    *
    * 1. **No TOCTOU window.** An `existsSync` pre-check followed by a later
    *    open answers a question about a *name* at time T and then acts on
    *    whatever that name resolves to at time T+1. Opening directly asks the
-   *    kernel once and keeps the answer.
+   *    kernel once and keeps the answer; type and size are then read from the
+   *    open handle, so they describe the file that will be read.
    * 2. **One descriptor for the whole operation.** The returned handle serves
    *    every subsequent read — the small positional front-matter/tag reads
    *    AND the body stream, via {@link FileHandle.createReadStream} — so an
@@ -789,9 +878,10 @@ export class CryptoManager extends CryptoCore {
    *    Previously the body was streamed by re-resolving `inputPath`, which
    *    could land on a different file than the one whose header was parsed.
    *
-   * Any error other than `ENOENT` propagates unchanged (`EACCES`, `EISDIR`,
-   * `ELOOP`, …) so the caller's outer catch wraps it as `FILE_*_FAILED`,
-   * exactly as before.
+   * A missing file is reported as `INPUT_FILE_NOT_FOUND`, one that opens but is
+   * not a regular file as `INPUT_FILE_NOT_REGULAR`. Other errors (`EACCES`,
+   * `ELOOP`, `ENXIO` for a UNIX socket, …) propagate unchanged so the caller's outer catch wraps them as
+   * `FILE_*_FAILED`. Whenever this throws, it has closed what it opened.
    *
    * **Lifecycle contract for callers:** close the returned handle
    * unconditionally in a `finally`. `FileHandle.close()` is idempotent (a
@@ -808,18 +898,51 @@ export class CryptoManager extends CryptoCore {
    * close failure costs nothing, whereas letting it escape a `finally` would
    * discard already-completed output and mask the exception in flight.
    */
-  private async openInputHandle(inputPath: string): Promise<FileHandle> {
+  private async openInputHandle(
+    inputPath: string
+  ): Promise<{ fileHandle: FileHandle; size: number }> {
+    let fileHandle: FileHandle;
     try {
-      return await fsOpen(inputPath, 'r');
+      fileHandle = await fsOpen(inputPath, inputOpenFlags());
     } catch (openErr) {
-      if ((openErr as Error & { code?: string }).code === 'ENOENT') {
-        throw new CryptoError(
-          `Input file does not exist: ${inputPath}`,
-          CryptoErrorType.FILE_ERROR,
-          'INPUT_FILE_NOT_FOUND'
-        );
+      throw inputOpenError(openErr, inputPath);
+    }
+    try {
+      const stats = await fileHandle.stat();
+      assertRegularFile(stats, inputPath);
+      return { fileHandle, size: stats.size };
+    } catch (error) {
+      try {
+        await fileHandle.close();
+      } catch {
+        // ignore — the reason for the refusal matters, not this
       }
-      throw openErr;
+      throw error;
+    }
+  }
+
+  /**
+   * Synchronous companion to {@link openInputHandle}. The caller closes the
+   * returned descriptor.
+   */
+  private openInputSync(inputPath: string): { fd: number; size: number } {
+    let fd: number;
+    try {
+      fd = openSync(inputPath, inputOpenFlags());
+    } catch (openErr) {
+      throw inputOpenError(openErr, inputPath);
+    }
+    try {
+      const stats = fstatSync(fd);
+      assertRegularFile(stats, inputPath);
+      return { fd, size: stats.size };
+    } catch (error) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore — see openInputHandle
+      }
+      throw error;
     }
   }
 
@@ -1255,6 +1378,13 @@ export class CryptoManager extends CryptoCore {
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. Throws propagate and abort.
    * @throws CryptoError if encryption fails
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
+   *   can be opened but is not a regular file: a device, a named pipe, a
+   *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_CHANGED` if the file turns
+   *   out longer or shorter than it was when it was opened, or its size was
+   *   reported incorrectly. A change that keeps the size is not noticed: to
+   *   encrypt a file that others may write to, encrypt a private copy.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   plaintext exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D section
    *   5.2.1.1). There is no opt-out; past that bound AES-GCM's block counter
@@ -1298,17 +1428,17 @@ export class CryptoManager extends CryptoCore {
     let totalBytes: number;
 
     try {
-      // Open the input exactly once. ENOENT becomes the historical
-      // INPUT_FILE_NOT_FOUND error; anything else falls through to the outer
-      // catch. This replaces the old `existsSync` pre-check (a TOCTOU window)
-      // and is the same descriptor the body stream reads from below.
-      const fileHandle = await this.openInputHandle(inputPath);
+      // Open the input exactly once; this is the same descriptor the body
+      // stream reads from below. A missing file and anything that is not a
+      // regular file are refused here, before any other work.
+      const { fileHandle, size } = await this.openInputHandle(inputPath);
 
       try {
-        // Size comes from the OPEN handle, not a second name lookup: same
-        // inode, no intervening rename/replace. The progress callback then
-        // receives a stable `totalBytes` for every event.
-        totalBytes = (await fileHandle.stat()).size;
+        // Taken from the OPEN handle, not a second name lookup: same inode, no
+        // intervening rename/replace. The progress callback then receives a
+        // stable `totalBytes` for every event, and `sizeGuard` below holds the
+        // body to it.
+        totalBytes = size;
 
         // Refuse an oversized input the moment its size is known — before the
         // output directory is created, before the temp path is built, before
@@ -1450,9 +1580,15 @@ export class CryptoManager extends CryptoCore {
           // Header: [v1 header][salt][iv]
           await writeChunk(Buffer.concat([versionHeader, salt, iv]));
 
-          // Body: stream input -> cipher -> output. The cipher is a Transform,
-          // so pipeline() handles backpressure and will reject if any stage
-          // errors out, leaving the temp file truncated (we delete it below).
+          // Body: stream input -> size guard -> cipher -> output. Guard and
+          // cipher are Transforms, so pipeline() handles backpressure and will
+          // reject if any stage errors out, leaving the temp file truncated (we
+          // delete it below).
+          //
+          // The read stream has no end: it reads until the file does. The guard
+          // is what keeps a file that grew, or whose size was wrong, from going
+          // past the size checked against the AES-GCM bound, and what notices
+          // one that shrank.
           //
           // The stream reads from the handle we already opened, so the bytes
           // encrypted are the bytes of the inode we stat'd — a second
@@ -1488,6 +1624,11 @@ export class CryptoManager extends CryptoCore {
                   ? Buffer.byteLength(chunk)
                   : chunk.length;
               bytesProcessed += len;
+              // A chunk past the measured size is about to be refused by the
+              // guard, so it is not progress.
+              if (bytesProcessed > totalBytes) {
+                return;
+              }
               // If the callback throws, capture the error and destroy the
               // input stream. pipeline() then rejects with the destroy
               // reason, the cipher and output stream are torn down, and the
@@ -1507,10 +1648,13 @@ export class CryptoManager extends CryptoCore {
           }
 
           try {
-            await pipeline(inputStream, cipher, outputStream, {
-              end: false,
-              signal: undefined,
-            });
+            await pipeline(
+              inputStream,
+              sizeGuard(totalBytes, inputPath),
+              cipher,
+              outputStream,
+              { end: false, signal: undefined }
+            );
           } catch (pipelineError) {
             // If the pipeline rejection was triggered by our destroy() call
             // above, surface the original callback throw rather than the
@@ -1558,8 +1702,8 @@ export class CryptoManager extends CryptoCore {
         // would instead LEAK the descriptor in the case where a stream is
         // constructed but never consumed or destroyed: `autoClose` only fires
         // on `end`/`error`, and neither happens then. Every early throw above
-        // — a failed `stat()`, OUTPUT_DIR_CREATION_FAILED, a KDF failure, a
-        // throwing progress callback — lands here too.
+        // — DATA_TOO_LARGE_FOR_GCM, OUTPUT_DIR_CREATION_FAILED, a KDF failure,
+        // a throwing progress callback — lands here too.
         //
         // Best-effort, exactly like `closeSync(inputFd)` in `encryptFileSync`:
         // the input is read-only and, on the success path, every byte has
@@ -1659,6 +1803,9 @@ export class CryptoManager extends CryptoCore {
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. Throws propagate and abort.
    * @throws CryptoError if decryption fails
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
+   *   can be opened but is not a regular file: a device, a named pipe, a
+   *   directory. Checked before any key derivation.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   ciphertext body exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1) — such a body could only come from a counter-wrapped,
@@ -1696,19 +1843,15 @@ export class CryptoManager extends CryptoCore {
     let tag: Buffer;
 
     try {
-      // Open the input exactly once, up front. ENOENT becomes the historical
-      // INPUT_FILE_NOT_FOUND error; anything else falls through to the outer
-      // catch. This replaces the old `existsSync` pre-check (a TOCTOU window)
-      // AND the second `createReadStream(inputPath)` that used to re-resolve
-      // the name for the body: every read below — the front matter, the
-      // trailing tag, and the ciphertext body — is served from THIS handle,
-      // so the bytes authenticated are the bytes of the inode whose header
-      // was parsed.
+      // Open the input exactly once, up front. Every read below — the front
+      // matter, the trailing tag, and the ciphertext body — is served from
+      // THIS handle, so the bytes authenticated are the bytes of the inode
+      // whose header was parsed.
       //
-      // Opening before the output directory is created preserves the previous
-      // failure ordering: a missing input still aborts without creating any
-      // directory.
-      const fileHandle = await this.openInputHandle(inputPath);
+      // This comes before the output directory is created, so an input that is
+      // missing or not a regular file aborts without creating any directory.
+      const { fileHandle, size } = await this.openInputHandle(inputPath);
+      totalSize = size;
 
       let formatHeaderLen: number;
       // Non-null exactly when the KDF parameters came from a header, which is
@@ -1740,8 +1883,6 @@ export class CryptoManager extends CryptoCore {
 
         // Read just the metadata regions of the file (header + salt + iv at
         // the front, auth tag at the back) without loading the body.
-        const stat = await fileHandle.stat();
-        totalSize = stat.size;
 
         // Step 1: peek at the first MAGIC_LENGTH bytes to determine format.
         // We then read whatever else we need based on format version. To
@@ -2150,6 +2291,13 @@ export class CryptoManager extends CryptoCore {
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. Throws propagate and abort.
    * @throws CryptoError if encryption fails
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
+   *   can be opened but is not a regular file: a device, a named pipe, a
+   *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_CHANGED` if the file turns
+   *   out longer or shorter than it was when it was opened, or its size was
+   *   reported incorrectly. A change that keeps the size is not noticed: to
+   *   encrypt a file that others may write to, encrypt a private copy.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   plaintext exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D section
    *   5.2.1.1). There is no opt-out; past that bound AES-GCM's block counter
@@ -2195,24 +2343,12 @@ export class CryptoManager extends CryptoCore {
     let chunk: Buffer | null = null;
 
     try {
-      // Open the input first to eliminate the TOCTOU race between an
-      // existsSync check and the later openSync call. ENOENT is re-thrown
-      // as INPUT_FILE_NOT_FOUND; other errors propagate to the outer catch.
-      try {
-        inputFd = openSync(inputPath, 'r');
-      } catch (openErr) {
-        if ((openErr as Error & { code?: string }).code === 'ENOENT') {
-          throw new CryptoError(
-            `Input file does not exist: ${inputPath}`,
-            CryptoErrorType.FILE_ERROR,
-            'INPUT_FILE_NOT_FOUND'
-          );
-        }
-        throw openErr;
-      }
-
-      // Use the open fd for size — same inode, no intervening name lookup.
-      const totalBytes = fstatSync(inputFd as number).size;
+      // Open the input first: a missing file and anything that is not a
+      // regular file are refused here, before any other work. The size is that
+      // of the open descriptor — same inode, no intervening name lookup.
+      const input = this.openInputSync(inputPath);
+      inputFd = input.fd;
+      const totalBytes = input.size;
 
       // Refuse an oversized input the moment its size is known — before the
       // output directory is created, before the temp path is built, before the
@@ -2277,13 +2413,8 @@ export class CryptoManager extends CryptoCore {
         );
         const bytesRead = readSync(inputFd, chunk, 0, bytesToRead, inputOffset);
         if (bytesRead <= 0) {
-          // Should never happen given the bounds checks above; treat as a
-          // concurrently truncated or corrupted input file.
-          throw new CryptoError(
-            'Unexpected EOF while reading plaintext body',
-            CryptoErrorType.FILE_ERROR,
-            'INPUT_FILE_READ_FAILED'
-          );
+          // The file ended before the size it had when it was opened.
+          throw inputFileChanged(inputPath);
         }
         const inSlice =
           bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
@@ -2292,6 +2423,14 @@ export class CryptoManager extends CryptoCore {
           writeFileSync(outputFd, outSlice);
         }
         inputOffset += bytesRead;
+      }
+
+      // The loop stops at the size taken at the start, so ask for one byte more:
+      // getting it means the file grew or its size was wrong, and the
+      // ciphertext would silently lack the rest. It is read into `chunk`, which
+      // is cleared on every way out, and never reaches the cipher.
+      if (readSync(inputFd, chunk, 0, 1, totalBytes) > 0) {
+        throw inputFileChanged(inputPath);
       }
 
       // Finalize the cipher — for AES-GCM this returns an empty Buffer
@@ -2438,6 +2577,9 @@ export class CryptoManager extends CryptoCore {
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. Throws propagate and abort.
    * @throws CryptoError if decryption fails
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
+   *   can be opened but is not a regular file: a device, a named pipe, a
+   *   directory. Checked before any key derivation.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   ciphertext body exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1) — such a body could only come from a counter-wrapped,
@@ -2473,21 +2615,12 @@ export class CryptoManager extends CryptoCore {
     let chunk: Buffer | null = null;
 
     try {
-      // Open the input first to eliminate the TOCTOU race between an
-      // existsSync check and the later openSync call. ENOENT is re-thrown
-      // as INPUT_FILE_NOT_FOUND; other errors propagate to the outer catch.
-      try {
-        inputFd = openSync(inputPath, 'r');
-      } catch (openErr) {
-        if ((openErr as Error & { code?: string }).code === 'ENOENT') {
-          throw new CryptoError(
-            `Input file does not exist: ${inputPath}`,
-            CryptoErrorType.FILE_ERROR,
-            'INPUT_FILE_NOT_FOUND'
-          );
-        }
-        throw openErr;
-      }
+      // Open the input first, so that one that is missing or not a regular file
+      // aborts without creating any directory. The size is that of the open
+      // descriptor (no second name lookup).
+      const input = this.openInputSync(inputPath);
+      inputFd = input.fd;
+      const totalSize = input.size;
 
       // Ensure output directory exists
       const outputDir = dirname(outputPath);
@@ -2502,10 +2635,6 @@ export class CryptoManager extends CryptoCore {
           );
         }
       }
-
-      // Stat the already-open fd to get the total size (no second name lookup).
-      const stat = fstatSync(inputFd as number);
-      const totalSize = stat.size;
 
       // Read the front of the file (up to v1 header + salt + iv) so we can
       // determine the format version and extract crypto metadata. Reading

@@ -1,230 +1,356 @@
 name: Release
 
-# Tag-driven release pipeline. Pushing an annotated `vX.Y.Z` tag triggers the
-# full pipeline: gates → tarball check → npm publish (with provenance) →
-# GitHub Release (notes pulled from the matching CHANGELOG.md section).
+# Tag-driven release pipeline: pushing an annotated `vX.Y.Z` tag starts it.
 #
-# `workflow_dispatch` provides a manual fallback to re-run a previously
-# pushed tag without having to delete + re-push it (e.g. if a prior run
-# failed before the publish step succeeded).
+#   build           runs the full gate and packs the tarball
+#   rebuild-check   builds the same tag again, without install scripts, and
+#                   requires an identical tarball
+#   publish         waits for the owner's approval, then sends that exact
+#                   tarball to npm through trusted publishing (OIDC)
+#   github-release  creates the GitHub Release from the CHANGELOG section
+#
+# The jobs are separate for one reason: `publish` is the only one that can
+# obtain the npm publish identity, and it runs no dependency code at all. The
+# jobs that do run dependency code (`npm ci`, the test suite) can only read
+# the repository. SECURITY.md "Release integrity" describes the model and the
+# repository and npm settings it relies on;
+# `src/__tests__/workflow-hardening.test.ts` pins it.
+#
+# The real-browser suite is not repeated here. ci.yml runs it on every push
+# and pull request to the default branch, before a tag exists.
 on:
   push:
     tags:
       - "v*.*.*"
+  # A manual run must be started on the tag itself, because every job requires
+  # a tag ref: `gh workflow run release.yml --ref vX.Y.Z -f dry_run=true`.
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing tag to publish (e.g. v1.3.2). Required for manual runs."
-        required: true
-        type: string
+      dry_run:
+        description: "Rehearse only: run every job up to `npm publish --dry-run` and publish nothing."
+        type: boolean
+        default: true
 
-# `id-token: write` is required for npm trusted publishing (OIDC): it mints
-# both the short-lived publish credential and the provenance attestation.
-# `contents: write` is required for `softprops/action-gh-release` to create
-# the GitHub Release object. Both are kept at the workflow level (not job
-# level) so any future job added to this workflow inherits the minimum it
-# needs — there is no other job here that should run with fewer rights.
-permissions:
-  contents: write
-  id-token: write
+# Nothing by default. Each job declares exactly what it needs.
+permissions: {}
 
-# Tag refs are immutable, so the practical effect of this group is to
-# serialize manual re-runs against the same tag. `cancel-in-progress: false`
-# means a second dispatch waits rather than killing an in-flight publish.
+# Two real runs of one tag are serialized. A rehearsal has its own group, so it
+# never waits behind, or replaces, the real run that is waiting for approval.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ inputs.dry_run && 'dry-run' || 'publish' }}
   cancel-in-progress: false
 
-jobs:
-  publish:
-    name: Publish to npm
-    runs-on: ubuntu-latest
+# Naming bash explicitly is what turns `pipefail` on. The runner's implicit
+# default does not.
+defaults:
+  run:
+    shell: bash
 
+jobs:
+  build:
+    name: Build and verify
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha512: ${{ steps.pack.outputs.sha512 }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          # On push-tag the ref is already the tag; on manual dispatch we
-          # check out the user-supplied tag explicitly so the workflow run
-          # operates on the tagged commit, not the latest main.
-          ref: ${{ inputs.tag || github.ref }}
-          # Full history so the CHANGELOG extraction step has access to the
-          # complete file regardless of how shallow the default fetch is.
+          persist-credentials: false
           fetch-depth: 0
 
+      # Runs before any dependency is installed, so nothing but the tagged
+      # source and the runner image can influence the answer.
+      - name: Verify the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$TAG is not a vX.Y.Z version tag. Refusing to build."
+            exit 1
+          fi
+          tagged="$(git rev-parse "$TAG^{commit}")"
+          checked_out="$(git rev-parse HEAD)"
+          if [ "$tagged" != "$checked_out" ]; then
+            echo "::error::$TAG ($tagged) is not the commit that is checked out ($checked_out). Refusing to build."
+            exit 1
+          fi
+          version="$(node -p "require('./package.json').version")"
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::Tag $TAG does not match package.json version $version. Refusing to build."
+            exit 1
+          fi
+
+      # The `engines.node` floor: what builds and tests on the oldest supported
+      # runtime works above it. ci.yml covers the newer lines before the tag
+      # exists. No dependency cache, here or in any job below: a cache is
+      # writable by other workflows.
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          # Pinned to the `engines.node` FLOOR (>=22.0.0), which is what a
-          # publish job wants: if the package builds and tests on the oldest
-          # runtime it claims to support, it builds everywhere above it. Note
-          # 22 is Maintenance LTS (since 2025-10-21, EOL 2027-04-30), NOT
-          # Active LTS — that is 24. A publish job has no value running on
-          # multiple Node versions since the artifact is identical.
-          #
-          # One consequence worth stating, because v1.7.0 made it matter:
-          # Node 22 has no built-in `crypto.argon2`, so this job never
-          # exercises that provider's REAL primitive. Be precise about the
-          # word "real": the adapter around it IS still covered here, through
-          # the stubbed `crypto.argon2` in `argon2-lazy-load.test.ts`, which
-          # is what keeps the coverage ratchet satisfiable on Node 22 — do not
-          # read this note as licence to delete that stub. Only the genuine
-          # runtime primitive goes unexercised, and that is deliberate: it
-          # mirrors the browser-suite carve-out below, being gated BEFORE the
-          # tag exists by ci.yml's Node 24 and 26 legs, and releases are cut
-          # from green default-branch commits.
           node-version: 22
-          # Must be set explicitly so the npm auth handshake targets the
-          # public npm registry rather than any internal/proxy registry
-          # the runner may default to.
-          registry-url: "https://registry.npmjs.org"
-          cache: "npm"
+          package-manager-cache: false
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Lint
-        run: npm run lint
+      - name: Run every local gate
+        run: npm run verify
 
-      - name: Type-check
-        run: npm run type-check
-
-      - name: Build
-        run: npm run build
-
-      - name: Test
-        run: npm test
-
-      # Note: the real-browser interop suite (`npm run test:browser`, Vitest +
-      # headless Chromium) is deliberately NOT run here. Downloading a browser
-      # would slow every publish and add a flaky failure mode to the release
-      # path. The Node<->browser wire-format guarantee is instead gated BEFORE
-      # the tag exists: the `browser-tests` job in ci.yml runs it on every push
-      # and PR to the default branch, and releases are cut from green default-
-      # branch commits. The static browser-isolation gate (`check:browser`) and
-      # the exports check DO run at publish, via `prepublishOnly`.
-
-      - name: Verify tag matches package.json version
-        # Run on both tag pushes AND manual dispatches. The shell guard below
-        # validates that `git push origin v1.3.2` only ever publishes the
-        # version recorded in package.json — protects against the
-        # "forgot to bump package.json before tagging" foot-gun.
+      # The file name comes from the directory, not from npm's output, which
+      # also carries the output of the `prepare` script.
+      - name: Pack the tarball
+        id: pack
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          REF="${{ inputs.tag || github.ref_name }}"
-          TAG_VERSION="${REF#v}"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          echo "Tag version:     $TAG_VERSION"
-          echo "Package version: $PKG_VERSION"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "::error::Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION). Refusing to publish."
+          mkdir out
+          npm pack --pack-destination out
+          tarball="$(ls -A out)"
+          if [ "$tarball" != "hiprax-crypto-${TAG#v}.tgz" ]; then
+            echo "::error::Expected only hiprax-crypto-${TAG#v}.tgz in out/, found: $tarball"
+            exit 1
+          fi
+          sha512="$(sha512sum < "out/$tarball" | cut -d ' ' -f 1)"
+          {
+            echo "tarball=$tarball"
+            echo "sha512=$sha512"
+          } >> "$GITHUB_OUTPUT"
+
+      # Kept for 30 days, the longest a deployment may wait for its approval.
+      - name: Upload the tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarball
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Detects a tarball that was altered inside `build` by an install script or
+  # by code that ran during the tests. The compiler is the one dependency that
+  # runs in both jobs, so a compromised `typescript` is not detected here.
+  rebuild-check:
+    name: Rebuild and compare
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      # `--no` makes npx fail rather than download a package called `tsc`.
+      - name: Rebuild the tarball without install scripts
+        run: |
+          npm ci --ignore-scripts
+          npx --no -- tsc
+          mkdir rebuilt
+          npm pack --ignore-scripts --pack-destination rebuilt
+
+      # Downloaded only now, so nothing in it can influence the rebuild.
+      - name: Download the built tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarball
+          path: built
+
+      # The hash is checked here as well as in `publish`: it ties the bytes
+      # compared to the bytes published, so replacing the artifact between the
+      # two jobs is caught. The raw archives are compared before anything from
+      # `build` is unpacked, and that covers what unpacking hides: repeated
+      # entries, links and file modes. The per-file comparison names what differs.
+      - name: Compare the two tarballs
+        env:
+          TAG: ${{ github.ref_name }}
+          EXPECTED_SHA512: ${{ needs.build.outputs.sha512 }}
+        run: |
+          tarball="hiprax-crypto-${TAG#v}.tgz"
+          for side in built rebuilt; do
+            found="$(ls -A "$side")"
+            if [ "$found" != "$tarball" ]; then
+              echo "::error::Expected only $tarball in $side/, found: $found"
+              exit 1
+            fi
+          done
+          actual="$(sha512sum < "built/$tarball" | cut -d ' ' -f 1)"
+          if [ "$actual" != "$EXPECTED_SHA512" ]; then
+            echo "::error::The SHA-512 of the downloaded tarball is not the one the build job reported."
+            exit 1
+          fi
+          mkdir -p compare/rebuilt compare/built
+          gzip -dc "rebuilt/$tarball" > compare/rebuilt.tar
+          gzip -dc "built/$tarball" > compare/built.tar
+          same_archive=yes
+          cmp compare/rebuilt.tar compare/built.tar || same_archive=no
+          for side in rebuilt built; do
+            tar -xf "compare/$side.tar" -C "compare/$side"
+            (cd "compare/$side" && find . ! -type d -print0 | sort -z | xargs -0 sha256sum) > "compare/$side.sha256"
+          done
+          if ! diff -u compare/rebuilt.sha256 compare/built.sha256; then
+            echo "::error::The built tarball does not have the same files and contents as an independent rebuild."
+            exit 1
+          fi
+          if [ "$same_archive" != "yes" ]; then
+            echo "::error::The files match an independent rebuild, but the archives themselves differ."
+            exit 1
+          fi
+          echo "Identical to an independent rebuild: $(wc -l < compare/built.sha256) files."
+
+  # The only job that can obtain the npm publish identity. It checks nothing
+  # out and installs nothing. Everything it receives from `build` is untrusted
+  # until the verification step below has passed.
+  publish:
+    name: Publish to npm
+    needs: [build, rebuild-check]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm-publish
+    permissions:
+      id-token: write # npm trusted publishing and the provenance attestation
+    steps:
+      # Into a subdirectory: npm reads `.npmrc` and `package.json` from the
+      # directory it runs in, which therefore stays empty.
+      - name: Download the built tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarball
+          path: verified
+
+      # The hashes are compared as strings. `sha512sum --check` would accept a
+      # crafted value: it skips lines that start with `#` and checks whichever
+      # file the value names.
+      - name: Verify the tarball
+        env:
+          TAG: ${{ github.ref_name }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          EXPECTED_SHA512: ${{ needs.build.outputs.sha512 }}
+        run: |
+          if [ "$TARBALL" != "hiprax-crypto-${TAG#v}.tgz" ]; then
+            echo "::error::The build job named an unexpected tarball for $TAG. Refusing to publish."
+            exit 1
+          fi
+          if [ "$(ls -A verified)" != "$TARBALL" ]; then
+            echo "::error::The artifact must contain $TARBALL and nothing else. Refusing to publish."
+            exit 1
+          fi
+          actual="$(sha512sum < "verified/$TARBALL" | cut -d ' ' -f 1)"
+          if [ "$actual" != "$EXPECTED_SHA512" ]; then
+            echo "::error::The SHA-512 of the tarball is not the one the build job reported. Refusing to publish."
             exit 1
           fi
 
-      - name: Verify tarball contents
-        # `npm pack --dry-run` on its own asserts NOTHING — it exits 0 for any
-        # contents and fails only if packing itself errors, so as a gate it
-        # checked that npm works rather than that the artifact is right.
-        # `check:tarball` turns that same listing into a real gate in both
-        # directions: every path the `exports` map resolves to (plus the docs
-        # named in `files`) must be present, and sources, tests, benchmarks,
-        # source maps, env files, lockfiles, credential material and
-        # scratch/backup files must be absent. It deliberately does NOT pin a
-        # file count, which would go red on every legitimate new dist/ module.
-        #
-        # The same command is part of `npm run verify`, so this is a re-check
-        # at release time rather than the only place the rule lives.
-        run: npm run check:tarball
+      # An exact release, chosen for the npm it bundles: 24.24.0 ships npm
+      # 11.21.3. Moving this pin means checking the bundled npm of the new
+      # release (https://nodejs.org/dist/index.json) and rehearsing.
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
 
-      # Trusted publishing (OIDC) requires npm >= 11.5.1 to understand the
-      # credential-exchange flow; Node 22 ships npm 10, so upgrade first. No
-      # NPM_TOKEN is used — short-lived publish credentials are minted
-      # automatically from the `id-token: write` grant when the package's
-      # trusted-publisher config on npmjs.com matches this repo + workflow.
-      #
-      # The range is caret-bounded to the current major rather than `latest`,
-      # for exactly the reason the `overrides` block in package.json is: an
-      # unbounded floor pulls in an untested major, and here that lands on the
-      # critical path one step before publish. An npm major that drops this
-      # workflow's Node line would break every release with no change on our
-      # side, so the bump is made deliberately rather than by npm's release
-      # schedule.
-      #
-      # The check afterwards is not ceremony. If the global install resolves
-      # somewhere off PATH the runner's original npm 10 stays active, and that
-      # failure would otherwise surface as an opaque OIDC error from
-      # `npm publish`, after every gate has already passed.
-      #
-      # It asserts the 11.5.1 floor itself rather than the pinned major, so it
-      # keeps testing the property that actually matters and needs no edit when
-      # the pin above is bumped. `sort -V` does the version comparison: if the
-      # lower of {11.5.1, installed} is not 11.5.1, the installed npm is older.
-      - name: Upgrade npm to an OIDC-capable version
+      # Fails closed. Upgrading npm here would download and run code beside the
+      # publish identity, which is what this job exists to prevent.
+      - name: Require an npm that supports trusted publishing
         run: |
-          npm install -g "npm@^12"
           installed="$(npm --version)"
           echo "npm $installed"
-          if [ "$(printf '%s\n%s\n' "11.5.1" "$installed" | sort -V | head -n1)" != "11.5.1" ]; then
-            echo "::error::npm $installed is older than the 11.5.1 that trusted publishing requires - the global npm upgrade did not take effect."
+          if [ "$(printf '%s\n%s\n' "11.5.1" "$installed" | sort -V | head -n 1)" != "11.5.1" ]; then
+            echo "::error::npm $installed is older than the 11.5.1 that trusted publishing requires. Pin a Node.js release that bundles a newer npm."
             exit 1
           fi
 
-      - name: Publish to npm with provenance
-        run: npm publish --provenance --access public
-
-      - name: Extract changelog notes for this release
-        id: changelog
+      # `--provenance` is explicit although trusted publishing turns it on by
+      # itself: the automatic form is skipped silently when a lookup fails, the
+      # flag makes provenance a condition of the publish.
+      #
+      # A dry run exits 0 even when the registry refused this workflow's
+      # identity, so the rehearsal looks for the token exchange in npm's log.
+      # The wording belongs to the npm pinned above.
+      - name: Publish
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          REF="${{ inputs.tag || github.ref_name }}"
-          VERSION="${REF#v}"
-          # CHANGELOG entries are written either as `## [X.Y.Z] - DATE` (the
-          # Keep-a-Changelog convention assumed by softprops/action-gh-release
-          # tooling) OR as `## DATE (vX.Y.Z — title)` (this project's older
-          # style). The awk script accepts both shapes so notes are populated
-          # regardless of which heading style a release ships with.
-          #
-          # BOTH alternatives are anchored to a heading. The legacy one used
-          # to match `(vX.Y.Z ` anywhere in any line, so an ordinary prose
-          # mention of an old version — the kind a changelog entry about the
-          # release tooling naturally contains — started a capture mid-file and
-          # truncated that version's notes to nothing. Requiring `^## ` first
-          # makes the pattern structural rather than textual.
-          #
-          # In the legacy shape the version is followed by a space or by the
-          # closing paren, which covers both title and bare forms. An earlier
-          # revision also listed a `\u2014` alternative: awk has no such
-          # escape, so it collapsed to the literal text `u2014` and matched
-          # nothing. It was redundant as well as dead, since the plain-space
-          # alternative already covers an em-dashed title.
-          notes="$(awk -v ver="$VERSION" '
+          case "$DRY_RUN" in
+            true)
+              npm publish "./verified/$TARBALL" --access public --provenance --ignore-scripts --dry-run --loglevel verbose 2>&1 | tee "$RUNNER_TEMP/dry-run.log"
+              if ! grep -qF "oidc Successfully retrieved and set token" "$RUNNER_TEMP/dry-run.log"; then
+                echo "::error::npm did not accept this workflow as a trusted publisher. Check the trusted-publisher settings of the package before approving a real release."
+                exit 1
+              fi
+              ;;
+            "" | false)
+              npm publish "./verified/$TARBALL" --access public --provenance --ignore-scripts
+              ;;
+            *)
+              echo "::error::Unexpected dry_run value: $DRY_RUN"
+              exit 1
+              ;;
+          esac
+
+  github-release:
+    name: Create the GitHub Release
+    needs: publish
+    if: github.ref_type == 'tag' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the GitHub Release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # Accepts both heading styles found in CHANGELOG.md: `## [X.Y.Z] - DATE`
+      # and the older `## DATE (vX.Y.Z ...)`. Both patterns are anchored to a
+      # heading, so a version mentioned in prose never starts a capture.
+      - name: Extract the release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          notes="$(awk -v ver="${TAG#v}" '
             $0 ~ "^## \\["ver"\\]" || $0 ~ "^## .*\\(v"ver"( |\\))" { capture = 1; next }
             capture && /^## / { exit }
             capture { print }
           ' CHANGELOG.md)"
           if [ -z "$notes" ]; then
-            notes="See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for details."
+            notes="See [CHANGELOG.md](https://github.com/$REPOSITORY/blob/main/CHANGELOG.md) for details."
           fi
-          {
-            echo "notes<<__EOF__"
-            printf "%s\n" "$notes"
-            echo "__EOF__"
-          } >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$notes" > notes.md
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: ${{ inputs.tag || github.ref_name }}
-          body: ${{ steps.changelog.outputs.notes }}
-          draft: false
-          prerelease: false
+      - name: Create the release
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
 
       - name: Summary
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          PKG_NAME="$(node -p "require('./package.json').name")"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
           {
-            echo "### Published \`$PKG_NAME@$PKG_VERSION\`"
+            echo "### Published \`@hiprax/crypto@${TAG#v}\`"
             echo ""
-            echo "- npm: <https://www.npmjs.com/package/$PKG_NAME/v/$PKG_VERSION>"
-            echo "- Release: <https://github.com/${{ github.repository }}/releases/tag/${{ inputs.tag || github.ref_name }}>"
+            echo "- npm: <https://www.npmjs.com/package/@hiprax/crypto/v/${TAG#v}>"
+            echo "- Release: <https://github.com/$REPOSITORY/releases/tag/$TAG>"
           } >> "$GITHUB_STEP_SUMMARY"

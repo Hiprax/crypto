@@ -1864,7 +1864,7 @@ Everything above is chained into a single command, which stops at the first fail
 npm run verify
 ```
 
-It runs `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball`, and takes roughly two minutes. `prepublishOnly` is defined as exactly `npm run verify`, so the gate that guards a release and the gate a contributor runs are one command and cannot drift apart. `npm run test:coverage` enforces the coverage floor separately (a one-way ratchet: currently 96% statements, 87% branches, 98% functions, 96% lines), and `npm run test:browser` covers the real-Chromium tier.
+It runs `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball`, and takes roughly two minutes. `prepublishOnly` is defined as exactly `npm run verify`, and the release workflow runs the same command before it packs, so the gate that guards a release and the gate a contributor runs cannot drift apart. `npm run test:coverage` enforces the coverage floor separately (a one-way ratchet: currently 96% statements, 88% branches, 98% functions, 96% lines), and `npm run test:browser` covers the real-Chromium tier.
 
 Those commands form three tiers, measured on **2026-09-22** on Node v24.19.0 at the current 28 suites / 1,224 tests. Read FAST and the 1 m 56 s FULL figure as one paired measurement from a single session — that pairing is what makes FULL equal FAST plus the four `check:*` gates. The Jest step dominates every tier and its run-to-run spread is wide (observed 92 s to 140 s across sessions and machine loads), so treat these as an order of magnitude rather than a budget, and re-measure when a tier's contents change:
 
@@ -1967,7 +1967,7 @@ In practice this is a bound on a _single_ call, not on how much data the library
 npm run verify
 ```
 
-The single gate. It chains `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball` and stops at the first failure (roughly two minutes). `prepublishOnly` is defined as exactly this command, so a change cannot pass a working session and then fail a release. Run it before opening a pull request; the individual steps below are for iterating.
+The single gate. It chains `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball` and stops at the first failure (roughly two minutes). `prepublishOnly` is defined as exactly this command and the release workflow runs it before packing, so a release passes the same gate as a working session. Run it before opening a pull request; the individual steps below are for iterating.
 
 ### Building
 

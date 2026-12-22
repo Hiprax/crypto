@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Security
+
+- **The npm publish identity is isolated from all dependency code** (`.github/workflows/release.yml`,
+  `SECURITY.md`, `README.md`, `src/__tests__/workflow-hardening.test.ts`, `package.json`,
+  `package-lock.json`). The release ran as one job in which install scripts, the test toolchain, an
+  in-place npm upgrade and a third-party release action could all reach the publish credential. It is now four jobs: `build`
+  verifies and packs, `rebuild-check` rebuilds the tag without install scripts and requires an identical
+  tarball, `publish` runs behind the protected `npm-publish` environment and only uploads that verified
+  tarball, and `github-release` writes the release notes. Every action in it is pinned to a commit SHA. A
+  manual run no longer takes a tag; it is started on the tag itself and rehearses by default. The new
+  "Release integrity" section of `SECURITY.md` describes the model and the settings the maintainer must
+  apply. The compiled code and the library's behaviour do not change.
+
 ## [1.9.1] - 2026-09-28
 
 Closes the two open CodeQL code-scanning alerts on the Argon2id provider cache, and pins the one branch

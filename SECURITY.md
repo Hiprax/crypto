@@ -374,6 +374,97 @@ please call that out explicitly in the report.
 
 See the [README](README.md) for the full parameter reference.
 
+## Release integrity
+
+Starting with the first release after 1.9.1, versions are published by the
+[`release.yml`](https://github.com/Hiprax/crypto/blob/main/.github/workflows/release.yml)
+workflow, which runs on a `vX.Y.Z` tag. It is split into four jobs so that the code of the development toolchain
+never runs beside the identity that can publish.
+
+| Job              | What it does                                                                                                                                 | What it may do                   |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| `build`          | Checks that the tag is the checked-out commit and matches `package.json`, runs `npm run verify`, packs the tarball and records its SHA-512   | Read the repository              |
+| `rebuild-check`  | Builds the same tag again without install scripts and requires an identical tarball: the same files, the same bytes, `package.json` included | Read the repository              |
+| `publish`        | Waits for the owner's approval, checks the SHA-512 again and publishes that tarball. It checks out no source and installs no package         | Request the npm publish identity |
+| `github-release` | Creates the GitHub Release from the matching `CHANGELOG.md` section                                                                          | Write to the repository          |
+
+- **No long-lived npm token is used.** The `publish` job exchanges a short-lived
+  GitHub identity for a publish credential
+  ([trusted publishing](https://docs.npmjs.com/trusted-publishers/)). The job
+  runs in the protected `npm-publish` environment, which needs the owner's
+  approval.
+- **Provenance is mandatory.** `npm publish` runs with `--provenance` and fails
+  if the attestation cannot be produced. You can check the registry signatures
+  and attestations of what you installed with `npm audit signatures`.
+- **Every action in this workflow is pinned to a commit SHA**, and only first-party `actions/*`
+  are used.
+- `src/__tests__/workflow-hardening.test.ts` pins these properties, so a change
+  that weakens one of them fails the test suite.
+
+**What this does not cover.** The TypeScript compiler runs in both builds, so a
+compromised `typescript` would alter both in the same way and the comparison
+would not notice. GitHub's runners, GitHub's own actions and the npm registry
+are trusted. The approval and the trusted publisher are settings outside this
+repository, so the workflow restricts nothing until the steps below are done. The
+steps close the route through GitHub Actions. A maintainer who is signed in to
+npm, or a write token if one exists, can still publish directly; the npm setting
+in step 5 closes the token route.
+
+### Maintainer setup
+
+These settings are changed by hand, in this order. Steps 1, 4 and 5 are safe at
+any time, so do not hold them back for the second part of step 3. Step 3 must
+come after step 2, and step 6 comes last.
+
+1. **Create the `npm-publish` environment** in the repository settings. Add the
+   owner as required reviewer (self-review allowed) and limit deployments to
+   tags matching `v*`. If the environment is missing when the workflow runs,
+   GitHub creates one with no protection at all.
+2. **Merge the workflow into `main`.**
+3. **Replace the npm trusted publisher**, in the package settings on npmjs.com or
+   with `npm trust`. This has two parts, at two different times.
+   - **Right after step 2, delete the existing one.** It names no environment, so
+     while it exists a workflow on any branch can publish without the approval.
+     It cannot be edited, and npm accepts several side by side, so adding a new
+     one does not replace it. No release can publish until the second part is
+     done, which is the safe state between releases.
+   - **When a release is ready, create the new one** for repository
+     `Hiprax/crypto`, workflow `release.yml`, environment `npm-publish`, with
+     direct `npm publish` allowed (`--allow-publish` with `npm trust github`).
+     Without that permission a new trusted publisher can only stage a version.
+     Do not create it in advance: it expires if it does not complete a publish
+     within 2 days.
+4. **Create a separate tag ruleset** for `refs/tags/v*` with the single rule
+   "Restrict creations" and "Repository admin" as its only bypass. Do not add
+   the rule, or any bypass, to the existing `release-tags` ruleset: a bypass
+   covers every rule of its ruleset, so it would also allow release tags to be
+   moved and deleted.
+5. **Recommended:** make `Browser tests (real Chromium)` a required check on
+   `main`, and set the default workflow token permissions to read-only. On
+   npmjs.com, set the publishing access of the package to "Require two-factor
+   authentication and disallow tokens".
+6. **Rehearse on the next tag.** Pushing the tag starts the real release, which
+   stops at the `npm-publish` approval. Do not approve it yet.
+   - Run `gh workflow run release.yml --ref vX.Y.Z -f dry_run=true` and approve
+     that run. It publishes nothing. It fails if npm does not accept the workflow
+     as a trusted publisher.
+   - When it is green, approve the real run.
+
+**If the order is wrong.** Replacing the trusted publisher before the workflow is
+merged makes npm reject the old workflow, so every release fails until the merge.
+Leaving the old trusted publisher in place keeps the unapproved route open, and a
+rehearsal can then pass through it without testing the new one. Running the new
+workflow before the environment exists removes the approval.
+Approving the real run before the rehearsal means the first test of the setup is
+a real publish. Release tags cannot be moved, so a fault in the workflow itself,
+whichever run finds it, can only be fixed under a new version. A wrong
+trusted-publisher setting does not cost the version: delete it, create it again
+and re-run the failed job.
+
+A rehearsal proves the tag, the tarball and the npm identity. It does not
+exercise the provenance attestation, the upload or the GitHub Release, and it may
+not reveal that direct `npm publish` was left out in step 3.
+
 ## Memory-retention caveats
 
 `secureClear` zeroes Buffer-backed allocations holding key material and

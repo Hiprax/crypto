@@ -23,20 +23,22 @@
   new code `INVALID_STRICT_ENCODING` (type `INVALID_INPUT`). Text encrypted by version 0.9.0 or older is standard
   base64: convert it once before you turn the option on. `README.md` says how, and lists the other limits.
 - **New options `keyCommitment` and `requireKeyCommitment`: ciphertexts that open under one password only**
-  (`src/types.ts`, `src/core.ts`, `src/format-core.ts`, `README.md`, `SECURITY.md`, `scripts/gen-node-vectors-v3.mjs`,
+  (`src/types.ts`, `src/core.ts`, `src/crypto-manager.ts`, `src/engine.node.ts`, `src/format-core.ts`, `README.md`,
+  `SECURITY.md`, `scripts/gen-node-vectors-v3.mjs`,
   `src/__tests__/key-commitment.test.ts`, `src/__tests__/fixtures/node-vectors-v3.json`,
   `src/__tests__/format-v3-snapshot.test.ts` and its snapshot, `src/__tests__/format-version-dispatch.test.ts`,
   `src/__tests__/interop.test.ts`, `src/__tests__/option-pollution.test.ts`, `src/__tests__/secret-hygiene.test.ts`,
   `src/__tests__/gcm-limit.test.ts`, `src/__tests__/browser/interop.browser.test.ts`). AES-GCM does not commit to its
   key, so someone who knows several candidate passwords can build one ciphertext that opens under all of them and test
-  several guesses with one attempt. With `keyCommitment: true`, `encryptText` and `encryptBytes` write the new format
-  v3, which is 32 bytes longer and carries a commitment to its key. With `requireKeyCommitment: true` as well,
-  `decryptText` and `decryptBytes` refuse everything else before deriving a key, normally with the new code
-  `KEY_COMMITMENT_REQUIRED`. A service that decrypts input from strangers needs both. Both are off by default, and what the methods write by
-  default does not change.
-  **Only these four methods support v3 so far.** The synchronous methods, the file methods and containers do not apply
-  either option. Every manager of this version opens v3, version 1.9.1 and older ones cannot: upgrade every reader
-  before you turn `keyCommitment` on. Two more new codes, both of type `INVALID_INPUT` like the first:
+  several guesses with one attempt. With `keyCommitment: true`, the methods for text, bytes and files, async and
+  synchronous, write the new format v3, which is 32 bytes longer and carries a commitment to its key. With
+  `requireKeyCommitment: true` as well, they refuse everything else before deriving a key, normally with the new code
+  `KEY_COMMITMENT_REQUIRED`. A service that decrypts input from strangers needs both. Both are off by default, and what
+  the methods write by default does not change. **Containers do not apply either option**; `SECURITY.md` says why.
+  Every manager of this version opens v3, version 1.9.1 and older ones cannot: upgrade every reader
+  before you turn `keyCommitment` on. A v3 ciphertext that does not authenticate gives `DECRYPTION_FAILED`, also from the
+  file methods, which give `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED` for v1. Two more new codes, both of
+  type `INVALID_INPUT` like the first:
   `INVALID_KEY_COMMITMENT` for a value that is not a boolean, and `INVALID_KEY_COMMITMENT_OPTIONS` for
   `requireKeyCommitment` without `keyCommitment`.
 - **The header helpers know version `0x03`, the key-committing format** (`src/format-core.ts`, `src/format.ts`,
@@ -46,10 +48,7 @@
   `src/__tests__/browser/interop.browser.test.ts`). `parseHeader` and `inspectHeader` return such a header with
   `version: 3` instead of throwing `UNSUPPORTED_VERSION`, `packHeader` takes the version as an optional third argument
   (anything but `0x01` and `0x03` is refused with `UNSUPPORTED_VERSION`, type `INVALID_INPUT`), and both entry points
-  export the new constant `FORMAT_VERSION_COMMITTED`. `decryptTextSync`, `decryptFile` and `decryptFileSync` refuse a
-  `0x03` ciphertext as before, with two differences: a header that asks for more work than the format allows now gives
-  `KDF_PARAMS_OUT_OF_BOUNDS`, and in `strict` and `reject` mode a header that is also malformed reports what is wrong
-  with it. If your code calls `parseHeader` or
+  export the new constant `FORMAT_VERSION_COMMITTED`. If your code calls `parseHeader` or
   `inspectHeader` and takes every result for v1, check `version`.
 - **HMAC-SHA-256 in both engines** (`src/engine.ts`, `src/engine.node.ts`, `src/engine.web.ts`,
   `src/__tests__/engine-hmac.test.ts`, `src/__tests__/option-pollution.test.ts`,
@@ -122,7 +121,7 @@
 - **On Windows, `validatePath` rejects a path that contains a reserved device name, or a file or directory name that ends
   with a dot or a space** (`src/utils.ts`, `README.md`, `src/__tests__/utils.test.ts`). Windows can open a device, or
   a file with another name, for such a path. `.` and `..` are treated as before, and nothing changes on other platforms.
-- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 98 / 92 / 98 / 98** for statements, branches,
+- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 98 / 93 / 98 / 98** for statements, branches,
   functions and lines (`jest.config.js`, `src/__tests__/gate-surface.test.ts`, `codecov.yml`,
   `.github/workflows/ci.yml`, `README.md`). Measured on Node 22 and Node 24 with the same result.
 

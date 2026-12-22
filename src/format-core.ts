@@ -72,8 +72,8 @@ export const HEADER_LENGTH =
   MAGIC_LENGTH + VERSION_LENGTH + KDF_ID_LENGTH + KDF_PARAMS_LENGTH;
 
 /**
- * Version byte of the v1 ciphertext format, which text, byte and file methods
- * write (text and byte methods write v3 with the `keyCommitment` option).
+ * Version byte of the v1 ciphertext format, which the text, byte and file methods
+ * write unless the `keyCommitment` option makes them write v3.
  */
 export const FORMAT_VERSION = 0x01;
 

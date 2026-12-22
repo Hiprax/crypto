@@ -11,10 +11,13 @@
  * mistake into the specification. The commitment, tag and ciphertext were computed
  * from that description with Python (`hmac` and `cryptography`), 2026-12-22.
  */
-import { describe, it, expect, jest } from '@jest/globals';
+import { afterAll, describe, it, expect, jest } from '@jest/globals';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
-// The key does not depend on the password here, so that the layout does not depend
-// on Argon2id. Keys that are really derived are in `fixtures/node-vectors-v3.json`.
+// An Argon2id key does not depend on the password here, so that the layout does not
+// depend on Argon2id. PBKDF2 is the real one, at 1000 iterations. Argon2id keys that are really derived are in `fixtures/node-vectors-v3.json`.
 jest.unstable_mockModule('argon2', () => ({
   argon2id: 2,
   hash: async (): Promise<Buffer> => Buffer.alloc(32, 0xcc),
@@ -114,6 +117,93 @@ describe('v3 ciphertext layout', () => {
         '1863204182fdee77f2c6ce6edc354a8b26cf15c4bb85e70fd76bce0f926bb8cf', // commitment
         '60221a4901dc10d578b1fd8fc3175ef5', // tag
         '6e24adb255537aaa11be3f302cb62544d1e4f6712377fbee', // ciphertext
+      ].join('')
+    );
+    expect(bytes).toMatchSnapshot();
+  });
+
+  const PLAINTEXT = 'snapshot-fixed-plaintext';
+  const PASSWORD = 'SnapshotTestP@ssw0rd123!';
+  const TEST_DIR = mkdtempSync(path.join(tmpdir(), 'hpcr-v3-snapshot-'));
+  afterAll(() => {
+    rmSync(TEST_DIR, { recursive: true, force: true });
+  });
+
+  type Manager = InstanceType<typeof CryptoManager>;
+  /** Runs a file method; resolves to the content of the file it wrote. */
+  async function writtenBy(
+    run: (input: string, output: string) => Promise<void> | void
+  ): Promise<Buffer> {
+    const input = path.join(TEST_DIR, 'plain');
+    const output = path.join(TEST_DIR, 'sealed');
+    writeFileSync(input, PLAINTEXT);
+    await run(input, output);
+    return readFileSync(output);
+  }
+
+  const ARGON2ID = {
+    header: '48504352030000004000000000010001000000000000',
+    commitment:
+      '1863204182fdee77f2c6ce6edc354a8b26cf15c4bb85e70fd76bce0f926bb8cf',
+    tag: '60221a4901dc10d578b1fd8fc3175ef5',
+    ciphertext: '6e24adb255537aaa11be3f302cb62544d1e4f6712377fbee',
+  };
+  const PBKDF2 = {
+    header: '485043520301000003e8000000000000000000000000',
+    commitment:
+      '81125c8a405138182f627d014fa46585dcb955bc9c29d7b8a645fd9351dc0d9c',
+    tag: '7944bf9e9857d0be90417e8c849c0a06',
+    ciphertext: '5660ec90d43cf438bf5d183d2f5c96c96783c2d1235b50fb',
+  };
+
+  it.each([
+    {
+      name: 'encryptTextSync: as in memory',
+      fields: PBKDF2,
+      tagLast: false,
+      write: async (cm: Manager): Promise<Buffer> =>
+        Buffer.from(cm.encryptTextSync(PLAINTEXT, PASSWORD), 'base64url'),
+    },
+    {
+      name: 'encryptFile: header, salt, IV, commitment, ciphertext, tag',
+      fields: ARGON2ID,
+      tagLast: true,
+      write: (cm: Manager): Promise<Buffer> =>
+        writtenBy((input, output) => cm.encryptFile(input, output, PASSWORD)),
+    },
+    {
+      name: 'encryptFileSync: header, salt, IV, commitment, ciphertext, tag',
+      fields: PBKDF2,
+      tagLast: true,
+      write: (cm: Manager): Promise<Buffer> =>
+        writtenBy((input, output) =>
+          cm.encryptFileSync(input, output, PASSWORD)
+        ),
+    },
+  ])('$name', async ({ fields, tagLast, write }) => {
+    const cm = new CryptoManager({
+      memoryCost: 2 ** 14,
+      timeCost: 1,
+      parallelism: 1,
+      pbkdf2Iterations: 1000,
+      keyCommitment: true,
+    });
+    const random = jest
+      .spyOn(cm, 'generateSecureRandom')
+      .mockImplementation(length =>
+        Buffer.alloc(length, length === 32 ? 0xaa : 0xbb)
+      );
+    const bytes = (await write(cm)).toString('hex');
+    expect(random.mock.calls).toEqual([[32], [12]]);
+
+    const { header, commitment, tag, ciphertext } = fields;
+    expect(bytes).toBe(
+      [
+        header,
+        'aa'.repeat(32), // salt
+        'bb'.repeat(12), // IV
+        commitment,
+        ...(tagLast ? [ciphertext, tag] : [tag, ciphertext]),
       ].join('')
     );
     expect(bytes).toMatchSnapshot();

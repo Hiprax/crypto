@@ -19,8 +19,8 @@ export type LegacyMode = 'auto' | 'strict' | 'reject';
  * Per-instance ceilings (and optional floors) on the KDF cost this manager is
  * willing to honour from a ciphertext's own header when DECRYPTING.
  *
- * **Why this is separate from the wire-format caps.** Every v1 ciphertext and
- * v2 container carries the Argon2id / PBKDF2 parameters that produced it, and
+ * **Why this is separate from the wire-format caps.** Every v1 or v3 ciphertext
+ * and v2 container carries the Argon2id / PBKDF2 parameters that produced it, and
  * those bytes are UNAUTHENTICATED at the moment they are read: the AES-GCM tag
  * covering them cannot be verified until a key has been derived, and deriving
  * that key is precisely the expensive step the header controls. The `MAX_*`
@@ -232,7 +232,7 @@ export interface CryptoManagerOptions {
   /**
    * PBKDF2 iteration count used by all sync encrypt/derive paths (default:
    * 600000 — matches the OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256).
-   * The chosen value is embedded in every v1 ciphertext header produced by
+   * The chosen value is embedded in every ciphertext header produced by
    * the sync paths, so future decryption uses the embedded value rather than
    * the constructor default. Must be a positive integer.
    */
@@ -244,8 +244,8 @@ export interface CryptoManagerOptions {
    * value baked into every v0 sync ciphertext produced by versions of this
    * library prior to 0.11.0. Override this only if you have legacy data that
    * was produced with a non-default iteration count. Must be a positive
-   * integer. Has no effect on v1 ciphertexts (which carry the iteration
-   * count embedded in their header).
+   * integer. Has no effect on v1 and v3 ciphertexts (which carry the
+   * iteration count embedded in their header).
    */
   legacyPbkdf2Iterations?: number;
   /**
@@ -315,9 +315,9 @@ export interface CryptoManagerOptions {
    */
   strictEncoding?: boolean;
   /**
-   * If `true`, `encryptBytes` and `encryptText` write the key-committing format
-   * v3 (`FORMAT_VERSION_COMMITTED`): 32 bytes longer, and it opens under one
-   * password only. Defaults to `false`, which writes v1.
+   * If `true`, the text, byte and file methods, async and synchronous, write the
+   * key-committing format v3 (`FORMAT_VERSION_COMMITTED`): 32 bytes longer, and it
+   * opens under one password only. Defaults to `false`, which writes v1.
    *
    * AES-GCM alone does not commit to its key. Someone who knows two passwords can
    * build a v1 ciphertext that opens under both, and so test two guesses with one
@@ -327,15 +327,13 @@ export interface CryptoManagerOptions {
    * Every manager opens v3, with or without this option. Version 1.9.1 of this
    * library and older ones do not: upgrade every reader first.
    *
-   * **The synchronous methods and the file methods do not support v3 yet.** They
-   * go on writing v1 and refuse a v3 ciphertext. Containers have a format of their
-   * own, which this option does not change.
+   * Containers have a format of their own, which this option does not change.
    */
   keyCommitment?: boolean;
   /**
-   * If `true`, `decryptBytes` and `decryptText` open only v3 ciphertexts and refuse
-   * everything else before a key is derived, normally with
-   * `KEY_COMMITMENT_REQUIRED` (`legacyMode` `'strict'` and `'reject'` keep their own
+   * If `true`, the methods that decrypt text, bytes and files, async and
+   * synchronous, open only v3 ciphertexts and refuse everything else before a key
+   * is derived, normally with `KEY_COMMITMENT_REQUIRED` (`legacyMode` `'strict'` and `'reject'` keep their own
    * code for input without a readable header).
    * Defaults to `false`. Needs `keyCommitment: true`, so that the manager can open
    * what it writes; otherwise the constructor throws
@@ -345,8 +343,8 @@ export interface CryptoManagerOptions {
    * does not protect it, because a stranger can still send v1. Encrypt stored v1
    * data again before you turn it on.
    *
-   * **The synchronous methods, the file methods and `decryptContainer` do not
-   * apply it.** Do not give them such input in the belief that they do.
+   * **`decryptContainer` does not apply it**, and neither does the low-level
+   * `decryptData`. Do not give them such input in the belief that they do.
    */
   requireKeyCommitment?: boolean;
   /**

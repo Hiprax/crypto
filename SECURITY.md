@@ -100,8 +100,8 @@ treated as security incidents:
   generic `DECRYPTION_FAILED` is intentional — see the README "Error Handling"
   section).
 - **Authenticity bypass.** Any path that lets ciphertext be modified without
-  the GCM auth tag flagging it, including header tampering on v1 ciphertexts.
-- **Format / parser issues.** Bugs in the ciphertext header parsers — the v1
+  the GCM auth tag flagging it, including header tampering on v1 and v3 ciphertexts.
+- **Format / parser issues.** Bugs in the ciphertext header parsers — the v1 and v3
   header parser (`format.ts` / the pure `format-core.ts`) and the v2 container
   parser (`core.ts`) — that allow malformed input to cause crashes, infinite
   loops, out-of-bounds reads, or the wrong KDF / parameters being applied.
@@ -127,12 +127,17 @@ treated as security incidents:
   mitigated by documentation: the README sections "AES-GCM is not
   key-committing" and "Deployment rule: a held passphrase facing untrusted
   input" give the rule, whose first item, a random passphrase of at least
-  128 bits, is the one that makes the multiplier harmless. A manager created with `keyCommitment` and `requireKeyCommitment`
-  removes the multiplier from `decryptBytes` and `decryptText`: they then accept
+  128 bits, is the one that makes the multiplier harmless. A manager created with
+  `keyCommitment` and `requireKeyCommitment` removes the multiplier from every
+  method that decrypts text, bytes or files, async or synchronous: they then accept
   only the key-committing format v3. A v3 ciphertext that opens under two
-  passwords, or an input that is not v3 and that these two methods decrypt all
-  the same, is a security issue. The synchronous methods, the file methods and
-  containers are not covered by these options.
+  passwords, or an input that is not v3 and that one of these methods decrypts all
+  the same, is a security issue. The exceptions are passwords that are the same key
+  by design: Unicode spellings of one password with the same NFC form (every
+  method), and, in the synchronous methods only, passwords that PBKDF2 itself does
+  not tell apart, such as one with and without a NUL character at its end (see
+  `README.md`, "Key-committing format (v3)"). The low-level `decryptData` and containers are not covered by these
+  options; for containers see "Containers and key commitment" below.
 - **Path traversal in the file APIs.** Any path that lets an attacker-supplied
   string write outside the intended directory tree, beyond the documented
   syntactic guarantees of `validatePath`. That `decryptContainer` returns the
@@ -223,10 +228,12 @@ reports and audits can reference it directly.
    excludes the symmetric standards (block ciphers, hash functions, HMAC,
    KDFs) from the PQC transition; BSI TR-02102-1 recommends 256-bit
    symmetric keys for long-term protection, which is what the library uses.
+   HMAC-SHA-256, which the key-committing format v3 uses to make its encryption key
+   and its commitment from the KDF output, is one of the standards that stay.
    Grover's algorithm yields only a quadratic speedup that parallelizes
    poorly and is gate-depth limited — NIST's own FAQ states it will provide
    "little or no advantage in attacking AES". The browser build introduces
-   **no new primitive**: it uses the same AES-256-GCM, Argon2id, and SHA-256
+   **no new primitive**: it uses the same AES-256-GCM, Argon2id, HMAC-SHA-256, and SHA-256
    (via Web Crypto and WebAssembly `hash-wasm`) over the same wire format, so
    this posture applies unchanged across runtimes. The only cross-runtime
    difference is the Argon2id default memory cost (32 MiB in the browser vs
@@ -240,7 +247,7 @@ reports and audits can reference it directly.
    Callers with harvest-now-decrypt-later threat models should use the
    async (Argon2id) path with a high-entropy passphrase — see the README
    "Post-Quantum Security" section for caller-facing guidance.
-4. **Crypto-agility is built into the wire format.** Each v1 ciphertext
+4. **Crypto-agility is built into the wire format.** Each v1 and v3 ciphertext
    embeds its KDF identifier and full KDF parameters, so defaults can be
    raised (or a KDF added) in a minor release while old ciphertexts remain
    decryptable; the header's version byte reserves a clean escape hatch
@@ -353,20 +360,33 @@ please call that out explicitly in the report.
   ciphertext decrypts anywhere that can afford its embedded `memoryCost`.
 - **Default PBKDF2 iterations** (sync paths, Node only): `600000`. Matches the
   OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256, still current in 2026.
-- **Ciphertext format**: v1, or v3 in the text and bytes methods with
-  `keyCommitment: true` (22-byte versioned header with embedded KDF
+- **Ciphertext format**: v1, or with `keyCommitment: true` v3, in the text, bytes
+  and file methods (22-byte versioned header with embedded KDF
   parameters). Legacy v0 ciphertexts are accepted under
   `legacyMode: 'auto'` (the default) and rejected under `'strict'` /
   `'reject'`. The optional v2 **container** format (magic `HPCR`, version
   `0x02`) is a separate, additive envelope — a two-layer KEK/DEK hierarchy,
   confidential encrypted metadata, and an embedded plaintext SHA-256 that is
   re-verified on decrypt (`CONTAINER_INTEGRITY_FAILED` on mismatch). It does
-  not touch the v0/v1 paths and each format rejects the other's blobs.
+  not touch the v0, v1 and v3 paths and each format rejects the other's blobs.
+- **Containers and key commitment**: `keyCommitment` and `requireKeyCommitment` do
+  not apply to containers, by decision. The password of a container only unlocks a
+  wrapped key of fixed size, so one crafted container can test at most three
+  candidate passwords, not a number that grows with its length. That small
+  multiplier remains, and the deployment rule in `README.md` applies to it: a random
+  passphrase of at least 128 bits makes it harmless. If you need one password per
+  query, use the text, bytes or file methods of a manager with both options on;
+  without them, those methods accept v1, where the number is not even limited to
+  three. The three encrypted parts of a
+  container (the wrapped key, the metadata and the payload) also share the same
+  additional data, so none of them carries a label that says which part it is.
+  Commitment and such labels both need a new container version; they are deferred
+  until there is one.
 - **AAD**: `"secure-crypto-tool-v2"` by default, configurable per instance.
   The default is shared by every application that keeps it, so a service that
   decrypts untrusted input should set its own (README "Deployment rule: a held
   passphrase facing untrusted input"); it separates applications, but it is
-  not a secret and does not provide key commitment.
+  not a secret and does not provide key commitment (the `keyCommitment` option does).
 - **Argon2id providers** (async paths, Node build): three, tried in a fixed
   order — the optional native [`argon2`](https://www.npmjs.com/package/argon2)
   addon, then Node's own `crypto.argon2` (built into the runtime from **Node

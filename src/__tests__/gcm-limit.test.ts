@@ -633,6 +633,58 @@ describe('file AES-GCM entry points refuse an oversized file', () => {
     expect((mod.openedHandles[0] as FileHandle).fd).toBe(-1);
   });
 
+  it.each(['decryptFile', 'decryptFileSync'] as const)(
+    '%s allows for the longer front of a v3 file',
+    async method => {
+      // 22 + 32 + 12 + 32 bytes come before the ciphertext and 16 after it.
+      const committing = new CryptoManager({
+        ...LOW_COST,
+        keyCommitment: true,
+      });
+      const dir = makeCaseDir('dec-v3');
+      const sealed = path.join(dir, 'v3.enc');
+      const outputPath = path.join(dir, 'out.txt');
+      if (method === 'decryptFile') {
+        await committing.encryptFile(plaintextFile, sealed, PASSWORD);
+      } else {
+        committing.encryptFileSync(plaintextFile, sealed, PASSWORD);
+      }
+      const macSpy = jest.spyOn(nodeCrypto, 'createHmac');
+
+      const over = await importManagerWithFakedFileSize(
+        MAX_GCM_PLAINTEXT_BYTES + 1 + 114
+      );
+      const error = await captureThrow(() =>
+        new over.CryptoManager(LOW_COST)[method](sealed, outputPath, PASSWORD)
+      );
+      expectGcmRefusal(error, over.CryptoError, over.CryptoErrorType);
+      // The commitment is what the derived key is used for first.
+      expect(macSpy).not.toHaveBeenCalled();
+
+      // One byte less is the largest file there can be. This one ends long
+      // before that, so the call fails when it reads the body.
+      const atLimit = await importManagerWithFakedFileSize(
+        MAX_GCM_PLAINTEXT_BYTES + 114
+      );
+      expect(
+        await captureThrow(() =>
+          new atLimit.CryptoManager(LOW_COST)[method](
+            sealed,
+            outputPath,
+            PASSWORD
+          )
+        )
+      ).toMatchObject({
+        code:
+          method === 'decryptFile'
+            ? 'DECRYPTION_FAILED'
+            : 'INVALID_ENCRYPTED_FILE_SIZE',
+      });
+      expect(macSpy).toHaveBeenCalledTimes(2);
+      expect(realFs.readdirSync(dir)).toEqual(['v3.enc']);
+    }
+  );
+
   it('arms the same spies in the SAME mocked module generation (anti-vacuity)', async () => {
     // The four cases above rest entirely on `not.toHaveBeenCalled()`: the
     // filesystem negatives are empty whether the guard fires early or late,

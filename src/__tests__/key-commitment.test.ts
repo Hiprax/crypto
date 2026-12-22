@@ -21,8 +21,13 @@
  *    password gives is not what is tested here, only whether one is derived.
  *  - "Without decrypting" is counted as well: `createDecipheriv` in Node and
  *    `subtle.decrypt` in the browser build.
+ *  - The synchronous and the file methods exist in Node only and have a part of
+ *    their own at the end. PBKDF2 is the real one there, at one iteration. A
+ *    temporary file is counted when it is opened: afterwards the folder looks the
+ *    same whether none was made or one was deleted again.
  */
 import {
+  afterAll,
   afterEach,
   beforeEach,
   describe,
@@ -31,6 +36,12 @@ import {
   jest,
 } from '@jest/globals';
 import nodeCrypto from 'node:crypto';
+import * as realFs from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import { open as openHandle } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
 
 // ---------------------------------------------------------------------------
 // The key derivation stand-in
@@ -83,6 +94,53 @@ jest.unstable_mockModule('hash-wasm', () => ({
   },
 }));
 
+// ---------------------------------------------------------------------------
+// The file system: the real one, with a count of the temporary files opened and
+// two switches that make it fail
+// ---------------------------------------------------------------------------
+
+let tempFiles = 0;
+/** When set, writing plaintext to a temporary file fails with this. */
+let writeFailure: Error | null = null;
+/** When set, the synchronous methods fail with this when they read a body. */
+let readFailure: Error | null = null;
+
+jest.unstable_mockModule('node:fs', () => ({
+  ...realFs,
+  createWriteStream: (
+    ...args: Parameters<typeof realFs.createWriteStream>
+  ): realFs.WriteStream => {
+    tempFiles += 1;
+    const stream = realFs.createWriteStream(...args);
+    const failure = writeFailure;
+    if (failure !== null) {
+      stream._write = (_chunk, _encoding, callback): void => callback(failure);
+    }
+    return stream;
+  },
+  openSync: (...args: Parameters<typeof realFs.openSync>): number => {
+    if (args[1] === 'wx') tempFiles += 1;
+    return realFs.openSync(...args);
+  },
+  writeFileSync: (...args: Parameters<typeof realFs.writeFileSync>): void => {
+    if (writeFailure !== null) throw writeFailure;
+    realFs.writeFileSync(...args);
+  },
+  readSync: (
+    fd: number,
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number
+  ): number => {
+    // The front is read from 0 and the tag has 16 bytes.
+    if (readFailure !== null && position > 0 && length !== 16) {
+      throw readFailure;
+    }
+    return realFs.readSync(fd, buffer, offset, length, position);
+  },
+}));
+
 const { CryptoManager: NodeCryptoManager } = await import('../crypto-manager');
 const { CryptoManager: BrowserCryptoManager } =
   await import('../crypto-manager.browser');
@@ -112,6 +170,9 @@ const BUILDS: ReadonlyArray<{
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
+
+/** Kept from before the spies, so that a fixture does not count as a call. */
+const realPbkdf2Sync = nodeCrypto.pbkdf2Sync;
 
 const PASSWORD = 'correct horse battery staple';
 const SECOND = 'incorrect zebra piano lantern';
@@ -147,9 +208,43 @@ function header(version: number, costs: Costs = COSTS): Buffer {
   return bytes;
 }
 
-/** A PBKDF2 header with an iteration count of 1. */
-const pbkdf2Header = (version: number): Buffer =>
-  Buffer.from(`485043520${version}0100000001000000000000000000000000`, 'hex');
+/** A PBKDF2 header, field by field. */
+function pbkdf2Header(version: number, iterations = 1): Buffer {
+  const bytes = Buffer.from(
+    '48504352000100000000000000000000000000000000',
+    'hex'
+  );
+  bytes.writeUInt8(version, 4);
+  bytes.writeUInt32BE(iterations, 6);
+  return bytes;
+}
+
+/** A key derivation with its costs: the header it has and the key it gives. */
+interface Kdf {
+  readonly header: (version: number) => Buffer;
+  readonly key: (password: string, salt: Uint8Array) => Buffer;
+}
+const argon2id = (costs: Costs = COSTS): Kdf => ({
+  header: version => header(version, costs),
+  key: (password, salt) => keyOf(password, salt, costs),
+});
+const pbkdf2 = (iterations = 1): Kdf => ({
+  header: version => pbkdf2Header(version, iterations),
+  key: (password, salt) =>
+    realPbkdf2Sync(password, salt, iterations, 32, 'sha256'),
+});
+
+/** Where the tag goes: before the ciphertext in memory, behind it in a file. */
+type Layout = 'text' | 'file';
+const arrange = (
+  layout: Layout,
+  front: Uint8Array,
+  tag: Uint8Array,
+  ciphertext: Uint8Array
+): Buffer =>
+  Buffer.concat(
+    layout === 'text' ? [front, tag, ciphertext] : [front, ciphertext, tag]
+  );
 
 const hmac = (key: Uint8Array, ...parts: Uint8Array[]): Buffer =>
   nodeCrypto.createHmac('sha256', key).update(Buffer.concat(parts)).digest();
@@ -187,7 +282,8 @@ interface SealOptions {
   readonly password?: string;
   readonly plaintext?: Uint8Array;
   readonly aad?: string;
-  readonly costs?: Costs;
+  readonly kdf?: Kdf;
+  readonly layout?: Layout;
   readonly salt?: Uint8Array;
   readonly iv?: Uint8Array;
 }
@@ -198,42 +294,53 @@ function sealV3(options: SealOptions = {}): Buffer {
     password = PASSWORD,
     plaintext = PLAINTEXT,
     aad = DEFAULT_AAD,
-    costs = COSTS,
+    kdf = argon2id(),
+    layout = 'text',
     salt = nodeCrypto.randomBytes(32),
     iv = nodeCrypto.randomBytes(12),
   } = options;
-  const derived = keyOf(password, salt, costs);
-  const front = Buffer.concat([header(3, costs), salt, iv]);
+  const derived = kdf.key(password, salt);
+  const front = Buffer.concat([kdf.header(3), salt, iv]);
   const { ciphertext, tag } = gcm(
     encryptionKey(derived),
     iv,
     plaintext,
-    Buffer.concat([Buffer.from(aad), header(3, costs)])
+    Buffer.concat([Buffer.from(aad), kdf.header(3)])
   );
-  return Buffer.concat([
-    front,
-    commitmentFor(derived, front, aad),
+  return arrange(
+    layout,
+    Buffer.concat([front, commitmentFor(derived, front, aad)]),
     tag,
-    ciphertext,
-  ]);
+    ciphertext
+  );
 }
 
 /**
  * The v1 layout behind a header of the given version, or (`null`) behind none,
  * which is v0. The header, if there is one, is authenticated as v1 does it.
  */
-function sealWithoutCommitment(version: number | null): Buffer {
-  const front = version === null ? Buffer.alloc(0) : header(version);
-  const salt = nodeCrypto.randomBytes(32);
+function sealWithoutCommitment(
+  version: number | null,
+  kdf: Kdf = argon2id(),
+  layout: Layout = 'text',
+  salt: Buffer = nodeCrypto.randomBytes(32)
+): Buffer {
+  const front = version === null ? Buffer.alloc(0) : kdf.header(version);
   const iv = nodeCrypto.randomBytes(12);
   const { ciphertext, tag } = gcm(
-    keyOf(PASSWORD, salt, COSTS),
+    kdf.key(PASSWORD, salt),
     iv,
     PLAINTEXT,
     Buffer.concat([Buffer.from(DEFAULT_AAD), front])
   );
-  return Buffer.concat([front, salt, iv, tag, ciphertext]);
+  return arrange(layout, Buffer.concat([front, salt, iv]), tag, ciphertext);
 }
+
+/** A salt that starts like a v3 header, but with a KDF id that does not exist. */
+const UNREADABLE_SALT = Buffer.concat([
+  Buffer.from('4850435203ff', 'hex'),
+  Buffer.alloc(26, 0x5a),
+]);
 
 // ---------------------------------------------------------------------------
 // One ciphertext for two keys. GF(2^128) as in NIST SP 800-38D, section 6.3,
@@ -321,39 +428,44 @@ function collide(
 }
 
 /** A v1 ciphertext of 98 bytes that opens under PASSWORD and under SECOND. */
-function twoPasswordV1(): Buffer {
+function twoPasswordV1(kdf: Kdf = argon2id(), layout: Layout = 'text'): Buffer {
   const salt = nodeCrypto.randomBytes(32);
   const iv = nodeCrypto.randomBytes(12);
   const { ciphertext, tag } = collide(
-    [keyOf(PASSWORD, salt, COSTS), keyOf(SECOND, salt, COSTS)],
+    [kdf.key(PASSWORD, salt), kdf.key(SECOND, salt)],
     iv,
-    Buffer.concat([Buffer.from(DEFAULT_AAD), header(1)])
+    Buffer.concat([Buffer.from(DEFAULT_AAD), kdf.header(1)])
   );
-  return Buffer.concat([header(1), salt, iv, tag, ciphertext]);
+  const front = Buffer.concat([kdf.header(1), salt, iv]);
+  return arrange(layout, front, tag, ciphertext);
 }
 
 /**
  * The same attempt against v3: ciphertext and tag fit the encryption keys of both
  * passwords. The commitment can only be the one of `committedTo`.
  */
-function twoPasswordV3(committedTo: string): Buffer {
+function twoPasswordV3(
+  committedTo: string,
+  kdf: Kdf = argon2id(),
+  layout: Layout = 'text'
+): Buffer {
   const salt = nodeCrypto.randomBytes(32);
   const iv = nodeCrypto.randomBytes(12);
-  const front = Buffer.concat([header(3), salt, iv]);
+  const front = Buffer.concat([kdf.header(3), salt, iv]);
   const { ciphertext, tag } = collide(
     [
-      encryptionKey(keyOf(PASSWORD, salt, COSTS)),
-      encryptionKey(keyOf(SECOND, salt, COSTS)),
+      encryptionKey(kdf.key(PASSWORD, salt)),
+      encryptionKey(kdf.key(SECOND, salt)),
     ],
     iv,
-    Buffer.concat([Buffer.from(DEFAULT_AAD), header(3)])
+    Buffer.concat([Buffer.from(DEFAULT_AAD), kdf.header(3)])
   );
-  return Buffer.concat([
+  const commitment = commitmentFor(
+    kdf.key(committedTo, salt),
     front,
-    commitmentFor(keyOf(committedTo, salt, COSTS), front, DEFAULT_AAD),
-    tag,
-    ciphertext,
-  ]);
+    DEFAULT_AAD
+  );
+  return arrange(layout, Buffer.concat([front, commitment]), tag, ciphertext);
 }
 
 // ---------------------------------------------------------------------------
@@ -365,12 +477,15 @@ let pbkdf2Calls: () => number;
 
 beforeEach(() => {
   kdfCalls = 0;
+  tempFiles = 0;
+  writeFailure = null;
+  readFailure = null;
   const decipher = jest.spyOn(nodeCrypto, 'createDecipheriv');
   const subtle = jest.spyOn(globalThis.crypto.subtle, 'decrypt');
-  const pbkdf2 = jest.spyOn(nodeCrypto, 'pbkdf2Sync');
+  const pbkdf2Spy = jest.spyOn(nodeCrypto, 'pbkdf2Sync');
   decipherings = (): number =>
     decipher.mock.calls.length + subtle.mock.calls.length;
-  pbkdf2Calls = (): number => pbkdf2.mock.calls.length;
+  pbkdf2Calls = (): number => pbkdf2Spy.mock.calls.length;
 });
 afterEach(() => {
   jest.restoreAllMocks();
@@ -381,6 +496,8 @@ interface Observed {
   readonly outcome: string;
   readonly derivations: number;
   readonly decipherings: number;
+  /** Temporary files opened. */
+  readonly tempFiles: number;
 }
 
 async function observe(
@@ -388,6 +505,7 @@ async function observe(
 ): Promise<Observed> {
   const derivedBefore = kdfCalls + pbkdf2Calls();
   const decipheredBefore = decipherings();
+  const tempFilesBefore = tempFiles;
   let outcome: string;
   try {
     const result = await run();
@@ -400,6 +518,7 @@ async function observe(
     outcome,
     derivations: kdfCalls + pbkdf2Calls() - derivedBefore,
     decipherings: decipherings() - decipheredBefore,
+    tempFiles: tempFiles - tempFilesBefore,
   };
 }
 
@@ -407,18 +526,21 @@ const opened = (plaintext: Uint8Array): Observed => ({
   outcome: Buffer.from(plaintext).toString('hex'),
   derivations: 1,
   decipherings: 1,
+  tempFiles: 0,
 });
 /** Refused for what it is, before any work. */
 const refused = (outcome: string): Observed => ({
   outcome,
   derivations: 0,
   decipherings: 0,
+  tempFiles: 0,
 });
 /** The key was derived, did not fit the commitment, and nothing was decrypted. */
 const NOT_COMMITTED: Observed = {
   outcome: 'DECRYPTION_FAILED/DECRYPTION_FAILED',
   derivations: 1,
   decipherings: 0,
+  tempFiles: 0,
 };
 const COMMITMENT_REQUIRED = refused('INVALID_INPUT/KEY_COMMITMENT_REQUIRED');
 
@@ -471,18 +593,8 @@ describe.each(BUILDS)('the $build build', ({ make }) => {
       {
         what: 'a v0 one whose salt starts like an unreadable header',
         opens: true,
-        blob: (): Buffer => {
-          const salt = nodeCrypto.randomBytes(32);
-          salt.set(Buffer.from('4850435203ff', 'hex'));
-          const iv = nodeCrypto.randomBytes(12);
-          const { ciphertext, tag } = gcm(
-            keyOf(PASSWORD, salt, COSTS),
-            iv,
-            PLAINTEXT,
-            Buffer.from(DEFAULT_AAD)
-          );
-          return Buffer.concat([salt, iv, tag, ciphertext]);
-        },
+        blob: () =>
+          sealWithoutCommitment(null, argon2id(), 'text', UNREADABLE_SALT),
       },
       {
         what: 'a v1 one with an unknown KDF id',
@@ -589,7 +701,7 @@ describe.each(BUILDS)('the $build build', ({ make }) => {
         observe(() => cm.decryptBytes(blob, PASSWORD));
 
       expect(await run(tight, v1)).toEqual(COMMITMENT_REQUIRED);
-      expect(await run(tight, sealV3({ costs: costly }))).toEqual(
+      expect(await run(tight, sealV3({ kdf: argon2id(costly) }))).toEqual(
         refused('INVALID_INPUT/KDF_COST_EXCEEDS_DECRYPT_LIMITS')
       );
       expect(await run(floored, sealV3())).toEqual(
@@ -655,7 +767,7 @@ describe.each(BUILDS)('the $build build', ({ make }) => {
         );
         const expected = sealV3({
           aad,
-          costs,
+          kdf: argon2id(costs),
           salt: blob.subarray(SALT_AT, IV_AT),
           iv: blob.subarray(IV_AT, COMMITMENT_AT),
         });
@@ -813,6 +925,7 @@ describe.each(BUILDS)('the $build build', ({ make }) => {
           outcome: expect.stringMatching(/^[0-9a-f]{32}$/),
           derivations: 1,
           decipherings: 1,
+          tempFiles: 0,
         });
         expect(await observe(() => cm.decryptBytes(blob, other))).toEqual(
           NOT_COMMITTED
@@ -936,5 +1049,607 @@ it('a v3 ciphertext of either build opens in the other', async () => {
     );
     const text = await producer.encryptText('text', PASSWORD);
     expect(await reader.decryptText(text, PASSWORD)).toBe('text');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The methods that only the Node build has
+// ---------------------------------------------------------------------------
+
+type NodeManager = InstanceType<typeof NodeCryptoManager>;
+type Progress = (processed: number, total: number) => void;
+
+const TEST_DIR = realFs.mkdtempSync(
+  path.join(tmpdir(), 'hpcr-key-commitment-')
+);
+afterAll(() => {
+  realFs.rmSync(TEST_DIR, { recursive: true, force: true });
+});
+
+const PREVIOUS = 'the previous output';
+
+/**
+ * Runs a file method over an output that already exists. A call that fails must
+ * leave that output as it was, and no other file.
+ */
+async function throughFiles(
+  content: Uint8Array,
+  run: (input: string, output: string) => Promise<void> | void
+): Promise<Buffer> {
+  const dir = realFs.mkdtempSync(path.join(TEST_DIR, 'case-'));
+  const input = path.join(dir, 'input');
+  const output = path.join(dir, 'output');
+  realFs.writeFileSync(input, content);
+  realFs.writeFileSync(output, PREVIOUS);
+  try {
+    await run(input, output);
+  } catch (error) {
+    expect(realFs.readFileSync(output, 'utf8')).toBe(PREVIOUS);
+    expect(realFs.readdirSync(dir).sort()).toEqual(['input', 'output']);
+    throw error;
+  }
+  expect(realFs.readdirSync(dir).sort()).toEqual(['input', 'output']);
+  return realFs.readFileSync(output);
+}
+
+/** One pair of methods: what it derives its key with, and how it is called. */
+interface NodePair {
+  readonly name: string;
+  readonly kdf: Kdf;
+  /** The key derivation it does not read. */
+  readonly otherKdf: Kdf;
+  readonly layout: Layout;
+  /** Its code for an input too short to be a ciphertext. */
+  readonly tooSmall: string;
+  readonly seal: (
+    cm: NodeManager,
+    plaintext: Uint8Array,
+    progress?: Progress
+  ) => Promise<Buffer>;
+  readonly open: (
+    cm: NodeManager,
+    blob: Uint8Array,
+    password?: string,
+    progress?: Progress
+  ) => Promise<Buffer>;
+}
+
+const TEXT_SYNC: NodePair = {
+  name: 'encryptTextSync and decryptTextSync',
+  kdf: pbkdf2(),
+  otherKdf: argon2id(),
+  layout: 'text',
+  tooSmall: 'INVALID_ENCRYPTED_DATA_SIZE',
+  seal: async (cm, plaintext) =>
+    Buffer.from(
+      cm.encryptTextSync(Buffer.from(plaintext).toString('utf8'), PASSWORD),
+      'base64url'
+    ),
+  open: async (cm, blob, password = PASSWORD) =>
+    Buffer.from(
+      cm.decryptTextSync(Buffer.from(blob).toString('base64url'), password)
+    ),
+};
+const FILE_ASYNC: NodePair = {
+  name: 'encryptFile and decryptFile',
+  kdf: argon2id(),
+  otherKdf: pbkdf2(),
+  layout: 'file',
+  tooSmall: 'INVALID_ENCRYPTED_FILE_SIZE',
+  seal: (cm, plaintext, progress) =>
+    throughFiles(plaintext, (input, output) =>
+      cm.encryptFile(input, output, PASSWORD, progress)
+    ),
+  open: (cm, blob, password = PASSWORD, progress = undefined) =>
+    throughFiles(blob, (input, output) =>
+      cm.decryptFile(input, output, password, progress)
+    ),
+};
+const FILE_SYNC: NodePair = {
+  name: 'encryptFileSync and decryptFileSync',
+  kdf: pbkdf2(),
+  otherKdf: argon2id(),
+  layout: 'file',
+  tooSmall: 'INVALID_ENCRYPTED_FILE_SIZE',
+  seal: (cm, plaintext, progress) =>
+    throughFiles(plaintext, (input, output) =>
+      cm.encryptFileSync(input, output, PASSWORD, progress)
+    ),
+  open: (cm, blob, password = PASSWORD, progress = undefined) =>
+    throughFiles(blob, (input, output) =>
+      cm.decryptFileSync(input, output, password, progress)
+    ),
+};
+
+/** One PBKDF2 iteration, for v0 input too. */
+const ONCE = { pbkdf2Iterations: 1, legacyPbkdf2Iterations: 1 };
+const nodeManager = (options: object = {}): NodeManager =>
+  new NodeCryptoManager({ ...COSTS, ...ONCE, ...options } as Options);
+const COMMIT = { keyCommitment: true };
+const REQUIRE = { keyCommitment: true, requireKeyCommitment: true };
+
+describe.each([TEXT_SYNC, FILE_ASYNC, FILE_SYNC])('$name', pair => {
+  const { kdf, otherKdf, layout } = pair;
+  /** What a call that succeeds does: a file method also makes one temp file. */
+  const success = (outcome: unknown): unknown => ({
+    outcome,
+    derivations: 1,
+    decipherings: 1,
+    tempFiles: layout === 'file' ? 1 : 0,
+  });
+  const openedAs = (plaintext: Uint8Array): unknown =>
+    success(Buffer.from(plaintext).toString('hex'));
+  const open = (
+    cm: NodeManager,
+    blob: Uint8Array,
+    password?: string
+  ): Promise<Observed> => observe(() => pair.open(cm, blob, password));
+  const seal = (options: SealOptions = {}): Buffer =>
+    sealV3({ kdf, layout, ...options });
+  const uncommitted = (version: number | null): Buffer =>
+    sealWithoutCommitment(version, kdf, layout);
+
+  describe('a v1 ciphertext made to fit two passwords', () => {
+    it('opens under both, and only those, on a manager without the options', async () => {
+      const blob = twoPasswordV1(kdf, layout);
+      expect(blob).toHaveLength(98);
+      // `decryptTextSync` turns the 16 bytes into a string, so bytes that are not
+      // UTF-8 come back as replacement characters: compare the call, not them.
+      const done = success(expect.stringMatching(/^[0-9a-f]{32,}$/));
+      const cm = nodeManager();
+      const first = await open(cm, blob, PASSWORD);
+      const second = await open(cm, blob, SECOND);
+      expect([first, second]).toEqual([done, done]);
+      expect(first.outcome).not.toBe(second.outcome);
+      expect((await open(cm, blob, THIRD)).outcome).toMatch(
+        /^DECRYPTION_FAILED\//
+      );
+    });
+
+    it('is refused under both with requireKeyCommitment, before a key is derived or a file opened', async () => {
+      const blob = twoPasswordV1(kdf, layout);
+      const cm = nodeManager(REQUIRE);
+      expect([
+        await open(cm, blob, PASSWORD),
+        await open(cm, blob, SECOND),
+      ]).toEqual([COMMITMENT_REQUIRED, COMMITMENT_REQUIRED]);
+    });
+  });
+
+  describe('requireKeyCommitment', () => {
+    /** `opens`: the same input opens on a manager that does not require it. */
+    const OTHER_FORMATS: ReadonlyArray<{
+      what: string;
+      opens: boolean;
+      blob: () => Buffer | Promise<Buffer>;
+    }> = [
+      { what: 'v1', opens: true, blob: () => uncommitted(1) },
+      { what: 'v0', opens: true, blob: () => uncommitted(null) },
+      {
+        what: 'a v0 one whose salt starts like an unreadable header',
+        opens: true,
+        blob: () => sealWithoutCommitment(null, kdf, layout, UNREADABLE_SALT),
+      },
+      {
+        what: 'a v1 one with an unknown KDF id',
+        opens: false,
+        blob: (): Buffer => {
+          const blob = uncommitted(1);
+          blob[5] = 9;
+          return blob;
+        },
+      },
+      {
+        what: 'a header that breaks off',
+        opens: false,
+        blob: () => kdf.header(3).subarray(0, 21),
+      },
+      {
+        what: 'v1 with the KDF this method does not read',
+        opens: false,
+        blob: () => sealWithoutCommitment(1, otherKdf, layout),
+      },
+      {
+        what: 'v3 with the KDF this method does not read',
+        opens: false,
+        blob: () => sealV3({ kdf: otherKdf, layout }),
+      },
+      {
+        what: 'a v2 container',
+        opens: false,
+        blob: async (): Promise<Buffer> =>
+          Buffer.from(
+            await nodeManager().encryptContainer(PLAINTEXT, PASSWORD)
+          ),
+      },
+      {
+        what: 'four arbitrary bytes',
+        opens: false,
+        blob: () => Buffer.from([1, 2, 3, 4]),
+      },
+    ];
+
+    it.each(OTHER_FORMATS)(
+      'refuses $what before a key is derived or a file opened, in the default auto mode',
+      async ({ opens, blob }) => {
+        const input = await blob();
+        const plain = await open(nodeManager(), input);
+        expect(plain.outcome === PLAINTEXT.toString('hex')).toBe(opens);
+        expect(plain.outcome).not.toContain('KEY_COMMITMENT');
+
+        expect(await open(nodeManager(REQUIRE), input)).toEqual(
+          COMMITMENT_REQUIRED
+        );
+      }
+    );
+
+    it.each([
+      ['strict', 'DECRYPTION_FAILED/LEGACY_FORMAT_REJECTED'],
+      ['reject', 'DECRYPTION_FAILED/UNSUPPORTED_FORMAT'],
+    ] as const)(
+      'leaves the more specific refusals of %s mode in place',
+      async (legacyMode, headerless) => {
+        const cm = nodeManager({ ...REQUIRE, legacyMode });
+        const badKdf = uncommitted(1);
+        badKdf[5] = 9;
+        expect([
+          await open(cm, uncommitted(1)),
+          await open(cm, uncommitted(null)),
+          await open(cm, badKdf),
+          await open(cm, sealV3({ kdf: otherKdf, layout })),
+        ]).toEqual([
+          COMMITMENT_REQUIRED,
+          refused(headerless),
+          refused('DECRYPTION_FAILED/UNSUPPORTED_KDF'),
+          refused('DECRYPTION_FAILED/KDF_MISMATCH'),
+        ]);
+      }
+    );
+
+    it('is asked before the decrypt budget, which still applies to v3', async () => {
+      const costly =
+        kdf === FILE_ASYNC.kdf
+          ? argon2id({ ...COSTS, memoryCost: 4096 })
+          : pbkdf2(5000);
+      const cm = nodeManager({
+        ...REQUIRE,
+        decryptKdfLimits: { maxMemoryCost: 64, maxPbkdf2Iterations: 100 },
+      });
+      expect(await open(cm, sealWithoutCommitment(1, costly, layout))).toEqual(
+        COMMITMENT_REQUIRED
+      );
+      expect(await open(cm, seal({ kdf: costly }))).toEqual(
+        refused('INVALID_INPUT/KDF_COST_EXCEEDS_DECRYPT_LIMITS')
+      );
+    });
+
+    it('opens what the same manager and a merely committing one produce', async () => {
+      const cm = nodeManager(REQUIRE);
+      for (const producer of [cm, nodeManager(COMMIT)]) {
+        const blob = await pair.seal(producer, PLAINTEXT);
+        expect(await open(cm, blob)).toEqual(openedAs(PLAINTEXT));
+      }
+    });
+  });
+
+  describe('keyCommitment', () => {
+    // 65 536 bytes are one step of the file loops, 100 000 are two.
+    it.each([0, 1, 16, 65_535, 65_536, 65_537, 100_000])(
+      'writes %i bytes as v3, exactly as the format describes it',
+      async length => {
+        const plaintext = Buffer.alloc(
+          length,
+          'plain text, not random bytes. '
+        );
+        const blob = await pair.seal(nodeManager(COMMIT), plaintext);
+        expect(blob).toHaveLength(BODY_AT + length);
+        const expected = seal({
+          plaintext,
+          salt: blob.subarray(SALT_AT, IV_AT),
+          iv: blob.subarray(IV_AT, COMMITMENT_AT),
+        });
+        expect(blob.equals(expected)).toBe(true);
+        expect(await open(nodeManager(REQUIRE), expected)).toEqual(
+          openedAs(plaintext)
+        );
+      }
+    );
+
+    it('commits to the configured aad and costs too, whatever legacyHeaderAad says', async () => {
+      const costs = { memoryCost: 64, timeCost: 2, parallelism: 3 };
+      const aad = 'tenant-42 — ünïcode';
+      const costly = kdf === FILE_ASYNC.kdf ? argon2id(costs) : pbkdf2(7);
+      for (const legacyHeaderAad of [false, true]) {
+        const cm = nodeManager({
+          ...REQUIRE,
+          ...costs,
+          pbkdf2Iterations: 7,
+          aad,
+          legacyHeaderAad,
+        });
+        const blob = await pair.seal(cm, PLAINTEXT);
+        const expected = seal({
+          aad,
+          kdf: costly,
+          salt: blob.subarray(SALT_AT, IV_AT),
+          iv: blob.subarray(IV_AT, COMMITMENT_AT),
+        });
+        expect(blob.toString('hex')).toBe(expected.toString('hex'));
+        expect(await open(cm, expected)).toEqual(openedAs(PLAINTEXT));
+      }
+    });
+
+    it.each([
+      ['left out', {}],
+      ['false', { keyCommitment: false, requireKeyCommitment: false }],
+    ])('still writes v1 when it is %s', async (_how, options) => {
+      const blob = await pair.seal(nodeManager(options), PLAINTEXT);
+      expect(blob.subarray(0, 22).equals(kdf.header(1))).toBe(true);
+      expect(blob).toHaveLength(22 + 32 + 12 + 16 + PLAINTEXT.length);
+    });
+
+    it('uses a new salt and IV each time', async () => {
+      const cm = nodeManager(COMMIT);
+      const a = await pair.seal(cm, PLAINTEXT);
+      const b = await pair.seal(cm, PLAINTEXT);
+      for (const [from, to] of [
+        [SALT_AT, IV_AT],
+        [IV_AT, COMMITMENT_AT],
+        [COMMITMENT_AT, TAG_AT],
+      ] as const) {
+        expect(a.subarray(from, to).equals(b.subarray(from, to))).toBe(false);
+      }
+    });
+  });
+
+  describe('a v3 ciphertext', () => {
+    it.each([
+      ['no option at all', {}],
+      ['keyCommitment', COMMIT],
+      ['both options', REQUIRE],
+      ['legacyHeaderAad', { legacyHeaderAad: true }],
+      ['legacyMode strict', { legacyMode: 'strict' }],
+      ['other costs of its own', { memoryCost: 256, pbkdf2Iterations: 9 }],
+    ])('opens on a manager with %s', async (_what, options) => {
+      expect(await open(nodeManager(options), seal())).toEqual(
+        openedAs(PLAINTEXT)
+      );
+    });
+
+    it('is refused for a wrong password, and under another aad, without decrypting or opening a file', async () => {
+      const blob = seal();
+      expect(await open(nodeManager(), blob, SECOND)).toEqual(NOT_COMMITTED);
+      expect(
+        await open(nodeManager({ aad: 'another application' }), blob)
+      ).toEqual(NOT_COMMITTED);
+    });
+
+    it.each([
+      ['a short body', PLAINTEXT],
+      ['an empty body', Buffer.alloc(0)],
+    ])(
+      'with %s reports a wrong password and changed data with the same error',
+      async (_what, plaintext) => {
+        const blob = seal({ plaintext });
+        const changedAt = (offset: number): Buffer => {
+          const copy = Buffer.from(blob);
+          copy.writeUInt8(copy.readUInt8(offset) ^ 1, offset);
+          return copy;
+        };
+        const errorOf = async (
+          input: Uint8Array,
+          password: string
+        ): Promise<unknown> => {
+          const error: unknown = await pair
+            .open(nodeManager(REQUIRE), input, password)
+            .catch((caught: unknown) => caught);
+          expect(error).toBeInstanceOf(CryptoError);
+          const { type, code, message } = error as InstanceType<
+            typeof CryptoError
+          >;
+          // `cause` would hold the platform's own error, so its presence tells too.
+          const hasCause = Object.hasOwn(error as object, 'cause');
+          return { type, code, message, hasCause };
+        };
+
+        const seen = [
+          await errorOf(blob, SECOND),
+          // Salt, IV, commitment, and the first and last byte behind it: in a
+          // text the tag and the ciphertext, in a file the other way round.
+          await errorOf(changedAt(22), PASSWORD),
+          await errorOf(changedAt(54), PASSWORD),
+          await errorOf(changedAt(66), PASSWORD),
+          await errorOf(changedAt(98), PASSWORD),
+          await errorOf(changedAt(blob.length - 1), PASSWORD),
+        ];
+        expect(seen).toEqual(
+          Array(6).fill({
+            type: 'DECRYPTION_FAILED',
+            code: 'DECRYPTION_FAILED',
+            message: 'Decryption failed: unable to authenticate data',
+            hasCause: false,
+          })
+        );
+      }
+    );
+
+    it.each([
+      [PASSWORD, SECOND],
+      [SECOND, PASSWORD],
+    ])(
+      'made to fit two passwords opens only under "%s", the one it commits to',
+      async (committed, other) => {
+        const blob = twoPasswordV3(committed, kdf, layout);
+        const cm = nodeManager(REQUIRE);
+        expect(await open(cm, blob, committed)).toEqual(
+          success(expect.stringMatching(/^[0-9a-f]{32,}$/))
+        );
+        expect(await open(cm, blob, other)).toEqual(NOT_COMMITTED);
+      }
+    );
+
+    it.each(['auto', 'strict'] as const)(
+      'that has the v1 layout behind its header is refused without decrypting in %s mode',
+      async legacyMode => {
+        // The same construction labelled v1 opens.
+        const cm = nodeManager({ legacyMode });
+        expect(await open(cm, uncommitted(1))).toEqual(openedAs(PLAINTEXT));
+        expect(await open(cm, uncommitted(3))).toEqual(NOT_COMMITTED);
+      }
+    );
+
+    it('is refused when any one byte is changed, and in front of the body without decrypting', async () => {
+      const cm = nodeManager({ legacyMode: 'strict' });
+      const blob = seal({ plaintext: Buffer.from('short') });
+      const wrong: number[] = [];
+      for (let at = 0; at < blob.length; at += 1) {
+        const changed = Buffer.from(blob);
+        changed[at] = (changed[at] ?? 0) ^ 1;
+        const seen = await open(cm, changed);
+        const failed = /^(DECRYPTION_FAILED|INVALID_INPUT)\//.test(
+          seen.outcome
+        );
+        if (!failed || seen.decipherings !== (at < TAG_AT ? 0 : 1)) {
+          wrong.push(at);
+        }
+      }
+      expect(wrong).toEqual([]);
+    });
+
+    it('must have at least 114 bytes, which is an empty plaintext', async () => {
+      const cm = nodeManager();
+      const smallest = seal({ plaintext: Buffer.alloc(0) });
+      expect(smallest).toHaveLength(114);
+      expect(await open(cm, smallest)).toEqual(openedAs(Buffer.alloc(0)));
+      for (const length of [22, 81, 82, 97, 98, 113]) {
+        expect(await open(cm, smallest.subarray(0, length))).toEqual(
+          refused(`INVALID_INPUT/${pair.tooSmall}`)
+        );
+      }
+    });
+  });
+});
+
+describe.each([
+  {
+    pair: FILE_ASYNC,
+    failureCode: 'FILE_DECRYPTION_FAILED',
+    failReads: (failure: Error): Promise<void> => failBodyStream(failure),
+  },
+  {
+    pair: FILE_SYNC,
+    failureCode: 'SYNC_FILE_DECRYPTION_FAILED',
+    failReads: async (failure: Error): Promise<void> => {
+      readFailure = failure;
+    },
+  },
+])('a v3 file opened with $pair.name', ({ pair, failureCode, failReads }) => {
+  const plaintext = Buffer.alloc(100_000, 'plain text, not random bytes. ');
+  const blob = (): Buffer =>
+    sealV3({ kdf: pair.kdf, layout: 'file', plaintext });
+
+  it('counts the commitment as part of the front in its progress events', async () => {
+    const seen: Array<[number, number]> = [];
+    const record: Progress = (...event) => void seen.push(event);
+
+    const sealed = await pair.seal(nodeManager(COMMIT), plaintext, record);
+    // Plaintext bytes; `encryptFileSync` reports the two ends only.
+    expect(seen).toEqual([
+      [0, 100_000],
+      ...(pair === FILE_ASYNC
+        ? [
+            [65_536, 100_000],
+            [100_000, 100_000],
+          ]
+        : []),
+      [100_000, 100_000],
+    ]);
+
+    seen.length = 0;
+    await pair.open(nodeManager(REQUIRE), sealed, PASSWORD, record);
+    expect(seen).toEqual([
+      [0, 100_114],
+      [114 + 65_536, 100_114],
+      [100_114, 100_114],
+      [100_114, 100_114],
+    ]);
+
+    // Nothing has begun when the password turns out to be wrong.
+    seen.length = 0;
+    await expect(
+      pair.open(nodeManager(REQUIRE), sealed, SECOND, record)
+    ).rejects.toMatchObject({ code: 'DECRYPTION_FAILED' });
+    expect(seen).toEqual([]);
+  });
+
+  // Only a rejected tag is an authentication failure. An error of the file system
+  // keeps its own code and its cause, which is what a retry is decided on.
+  it.each(['write', 'read'] as const)(
+    'reports a failed %s as what it is',
+    async kind => {
+      const input = blob();
+      const failure = Object.assign(new Error('ENOSPC or EIO, simulated'), {
+        code: 'EIO',
+      });
+      if (kind === 'write') {
+        writeFailure = failure;
+      } else {
+        await failReads(failure);
+      }
+      const error: unknown = await pair
+        .open(nodeManager(REQUIRE), input)
+        .catch((caught: unknown) => caught);
+      expect(error).toMatchObject({
+        type: 'DECRYPTION_FAILED',
+        code: failureCode,
+        cause: failure,
+      });
+    }
+  );
+
+  it('throws what the progress callback threw, unchanged', async () => {
+    const thrown = new RangeError('from the callback');
+    let calls = 0;
+    const error: unknown = await pair
+      .open(nodeManager(REQUIRE), blob(), PASSWORD, () => {
+        calls += 1;
+        if (calls === 2) throw thrown;
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toBe(thrown);
+    expect(calls).toBe(2);
+  });
+});
+
+/** Makes the stream an async file method reads the body from fail. */
+async function failBodyStream(failure: Error): Promise<void> {
+  const handle = await openHandle(process.execPath, 'r');
+  const prototype = Object.getPrototypeOf(handle) as FileHandle;
+  await handle.close();
+  jest.spyOn(prototype, 'createReadStream').mockImplementation(
+    () =>
+      new Readable({
+        read(): void {
+          this.destroy(failure);
+        },
+      }) as ReturnType<FileHandle['createReadStream']>
+  );
+}
+
+it('a v3 text and a v3 file have the same fields, with the tag at different ends', async () => {
+  // So one cannot be opened as the other, although their headers are the same.
+  const cm = nodeManager(REQUIRE);
+  const [text, file] = [
+    await TEXT_SYNC.seal(cm, PLAINTEXT),
+    await FILE_SYNC.seal(cm, PLAINTEXT),
+  ];
+  expect(text.subarray(0, 22).equals(file.subarray(0, 22))).toBe(true);
+  for (const [pair, blob] of [
+    [TEXT_SYNC, file],
+    [FILE_SYNC, text],
+  ] as const) {
+    expect((await observe(() => pair.open(cm, blob))).outcome).toBe(
+      'DECRYPTION_FAILED/DECRYPTION_FAILED'
+    );
   }
 });

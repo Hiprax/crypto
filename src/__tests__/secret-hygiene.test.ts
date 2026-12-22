@@ -27,8 +27,8 @@
  * A recorded buffer must have held something first, and the number recorded is
  * exact; otherwise "all zero" would also be true of a buffer nobody filled.
  *
- * Not covered, because nothing here can reach it: the chunks of the async file
- * methods. Node drives a piped cipher without calling its `update()`.
+ * Not covered: the chunks of the async file methods. They belong to the streams they
+ * pass through, and nothing clears them (README "Memory Security" says so).
  *
  * Tag length. AES-GCM also defines tags shorter than 16 bytes, and Node accepts
  * them unless it is told the length to expect. Every cipher must be told.
@@ -356,7 +356,7 @@ const LOW_COST = {
 type NodeManager = InstanceType<typeof CryptoManager>;
 const newManager = (options: object = {}): NodeManager =>
   new CryptoManager({ ...LOW_COST, ...options });
-/** Makes the in-memory async methods write format v3. */
+/** Makes every encrypt method but `encryptContainer` write format v3. */
 const V3 = { keyCommitment: true };
 
 let fileCount = 0;
@@ -529,6 +529,23 @@ const DECRYPT_METHODS: readonly DecryptMethod[] = [
     failureCode: 'DECRYPTION_FAILED',
   },
   {
+    name: 'decryptTextSync of a v3 ciphertext',
+    kdf: 'pbkdf2',
+    options: V3,
+    seal: async (cm): Promise<Buffer> =>
+      Buffer.from(cm.encryptTextSync(PLAINTEXT, PASSWORD), 'base64url'),
+    open: async (cm, sealed, password): Promise<Uint8Array | null> => {
+      const text = cm.decryptTextSync(sealed.toString('base64url'), password);
+      expect(text).toBe(PLAINTEXT);
+      return null;
+    },
+    plaintext: PLAINTEXT_BYTES,
+    updates: [1, 0, 1],
+    keyUses: [3, 1, 3],
+    callerOwnsInput: false,
+    failureCode: 'DECRYPTION_FAILED',
+  },
+  {
     name: 'decryptFileSync',
     kdf: 'pbkdf2',
     seal: async (cm): Promise<Buffer> => {
@@ -551,6 +568,32 @@ const DECRYPT_METHODS: readonly DecryptMethod[] = [
     updates: [2, 2, 2],
     callerOwnsInput: false,
     failureCode: 'SYNC_FILE_DECRYPTION_FAILED',
+  },
+  {
+    name: 'decryptFileSync of a v3 file',
+    kdf: 'pbkdf2',
+    options: V3,
+    seal: async (cm): Promise<Buffer> => {
+      const out = newPath();
+      cm.encryptFileSync(newFile(FILE_BYTES), out, PASSWORD);
+      return realFs.readFileSync(out);
+    },
+    open: async (cm, sealed, password): Promise<Uint8Array | null> => {
+      const out = newPath();
+      try {
+        cm.decryptFileSync(newFile(sealed), out, password);
+      } catch (error) {
+        expect(realFs.existsSync(out)).toBe(false);
+        throw error;
+      }
+      expect(realFs.readFileSync(out).equals(FILE_BYTES)).toBe(true);
+      return null;
+    },
+    plaintext: FILE_BYTES,
+    updates: [2, 0, 2],
+    keyUses: [3, 1, 3],
+    callerOwnsInput: false,
+    failureCode: 'DECRYPTION_FAILED',
   },
 ];
 
@@ -831,6 +874,21 @@ describe('a decipher that holds bytes back until final()', () => {
     },
   ];
 
+  it('decryptFile produces the whole plaintext of a v3 file', async () => {
+    const cm = newManager(V3);
+    const encrypted = newPath();
+    const out = newPath();
+    await cm.encryptFile(newFile(PLAINTEXT_BYTES), encrypted, PASSWORD);
+    installSpies();
+    heldBackBytes = 3;
+    await cm.decryptFile(encrypted, out, PASSWORD);
+    expect(realFs.readFileSync(out).equals(PLAINTEXT_BYTES)).toBe(true);
+    expect(outputs.map(seen => seen.held.length)).toEqual([
+      PLAINTEXT_BYTES.length - 3,
+      3,
+    ]);
+  });
+
   it.each(HELD_BACK)(
     '$name produces the whole plaintext and wipes both parts',
     async ({ run }) => {
@@ -933,8 +991,25 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
     inputCount: 1,
   },
   {
+    name: 'encryptTextSync in format v3',
+    provider: null,
+    options: V3,
+    run: async cm => cm.encryptTextSync(PLAINTEXT, PASSWORD),
+    callerInputs: [],
+    inputCount: 1,
+  },
+  {
     name: 'encryptFileSync',
     provider: null,
+    run: async cm =>
+      cm.encryptFileSync(newFile(FILE_BYTES), newPath(), PASSWORD),
+    callerInputs: [],
+    inputCount: 2,
+  },
+  {
+    name: 'encryptFileSync in format v3',
+    provider: null,
+    options: V3,
     run: async cm =>
       cm.encryptFileSync(newFile(FILE_BYTES), newPath(), PASSWORD),
     callerInputs: [],
@@ -1057,28 +1132,131 @@ describe('an encryptBytes in format v3 that fails', () => {
   });
 });
 
+describe('a synchronous or file method in format v3 that fails', () => {
+  // Encrypting computes the commitment and then the encryption key; decrypting
+  // checks the commitment and then computes the same key.
+  const sealedFor = async (cm: NodeManager, sync: boolean): Promise<string> => {
+    const sealed = newPath();
+    if (sync) cm.encryptFileSync(newFile(FILE_BYTES), sealed, PASSWORD);
+    else await cm.encryptFile(newFile(FILE_BYTES), sealed, PASSWORD);
+    return sealed;
+  };
+  const CASES: ReadonlyArray<{
+    name: string;
+    code: string;
+    prepare: (cm: NodeManager) => Promise<() => Promise<unknown>>;
+  }> = [
+    {
+      name: 'encryptTextSync',
+      code: 'SYNC_TEXT_ENCRYPTION_FAILED',
+      prepare: async cm => async (): Promise<unknown> =>
+        cm.encryptTextSync(PLAINTEXT, PASSWORD),
+    },
+    {
+      name: 'encryptFile',
+      code: 'FILE_ENCRYPTION_FAILED',
+      prepare: async cm => (): Promise<unknown> =>
+        cm.encryptFile(newFile(FILE_BYTES), newPath(), PASSWORD),
+    },
+    {
+      name: 'encryptFileSync',
+      code: 'SYNC_FILE_ENCRYPTION_FAILED',
+      prepare: async cm => async (): Promise<unknown> =>
+        cm.encryptFileSync(newFile(FILE_BYTES), newPath(), PASSWORD),
+    },
+    {
+      name: 'decryptTextSync',
+      code: 'SYNC_TEXT_DECRYPTION_FAILED',
+      prepare: async (cm): Promise<() => Promise<unknown>> => {
+        const text = cm.encryptTextSync(PLAINTEXT, PASSWORD);
+        return async () => cm.decryptTextSync(text, PASSWORD);
+      },
+    },
+    {
+      name: 'decryptFile',
+      code: 'FILE_DECRYPTION_FAILED',
+      prepare: async (cm): Promise<() => Promise<unknown>> => {
+        const sealed = await sealedFor(cm, false);
+        return () => cm.decryptFile(sealed, newPath(), PASSWORD);
+      },
+    },
+    {
+      name: 'decryptFileSync',
+      code: 'SYNC_FILE_DECRYPTION_FAILED',
+      prepare: async (cm): Promise<() => Promise<unknown>> => {
+        const sealed = await sealedFor(cm, true);
+        return async () => cm.decryptFileSync(sealed, newPath(), PASSWORD);
+      },
+    },
+  ];
+
+  it.each(CASES.flatMap(entry => [1, 2].map(step => ({ ...entry, step }))))(
+    '$name leaves no key behind when its MAC number $step fails',
+    async ({ code, prepare, step }) => {
+      const run = await prepare(newManager(V3));
+      const failure = new Error('simulated failure');
+      installSpies();
+      const spy = jest.mocked(nodeCrypto.createHmac);
+      const recordingHmac =
+        spy.getMockImplementation() as typeof realCreateHmac;
+      let calls = 0;
+      spy.mockImplementation(((...args: Parameters<typeof realCreateHmac>) => {
+        const mac = recordingHmac(...args);
+        calls += 1;
+        if (calls === step) throw failure;
+        return mac;
+      }) as typeof realCreateHmac);
+
+      const error: unknown = await run().catch((caught: unknown) => caught);
+
+      expect(error).toMatchObject({ code, cause: failure });
+      expect(kdfOutputs).toHaveLength(1);
+      expect(keys).toHaveLength(step);
+      for (const seen of [...kdfOutputs, ...keys]) {
+        expect(isZero(seen.held)).toBe(false);
+      }
+      expect(notZero(kdfOutputs, keys)).toEqual([]);
+      expect(cipherCalls.length + decipherCalls.length).toBe(0);
+    }
+  );
+});
+
 describe('the async file methods', () => {
-  it('leave no key behind when they return and when authentication fails', async () => {
-    const cm = newManager();
-    const plain = newFile(FILE_BYTES);
-    const encrypted = newPath();
-    const out = newPath();
-    installSpies();
+  it.each([
+    // One key for the cipher and each decipher.
+    { format: 'v1', options: {}, code: 'FILE_DECRYPTION_FAILED', uses: 4 },
+    // Two MACs and one cipher each time, but for the wrong password: one MAC.
+    { format: 'v3', options: V3, code: 'DECRYPTION_FAILED', uses: 10 },
+  ])(
+    'leave no key behind in format $format when they return and when authentication fails',
+    async ({ options, code, uses }) => {
+      const cm = newManager(options);
+      const plain = newFile(FILE_BYTES);
+      const encrypted = newPath();
+      const out = newPath();
+      installSpies();
 
-    await withProvider('native', async () => {
-      await cm.encryptFile(plain, encrypted, PASSWORD);
-      await cm.decryptFile(encrypted, out, PASSWORD);
-      const failure = await failureOf(() =>
-        cm.decryptFile(encrypted, newPath(), WRONG)
-      );
-      expect(failure.code).toBe('FILE_DECRYPTION_FAILED');
-    });
+      await withProvider('native', async () => {
+        await cm.encryptFile(plain, encrypted, PASSWORD);
+        await cm.decryptFile(encrypted, out, PASSWORD);
+        const changedFile = newFile(tampered(realFs.readFileSync(encrypted)));
+        for (const [input, password] of [
+          [encrypted, WRONG],
+          [changedFile, PASSWORD],
+        ] as const) {
+          const failure = await failureOf(() =>
+            cm.decryptFile(input, newPath(), password)
+          );
+          expect(failure.code).toBe(code);
+        }
+      });
 
-    expect(realFs.readFileSync(out).equals(FILE_BYTES)).toBe(true);
-    expect(kdfOutputs).toHaveLength(3);
-    expect(keys).toHaveLength(3);
-    expect(notZero(kdfOutputs, keys)).toEqual([]);
-  });
+      expect(realFs.readFileSync(out).equals(FILE_BYTES)).toBe(true);
+      expect(kdfOutputs).toHaveLength(4);
+      expect(keys).toHaveLength(uses);
+      expect(notZero(kdfOutputs, keys)).toEqual([]);
+    }
+  );
 });
 
 // ---------------------------------------------------------------------------

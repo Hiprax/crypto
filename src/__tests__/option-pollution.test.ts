@@ -1072,11 +1072,12 @@ describe('Node stream options inherited from Object.prototype', () => {
   const PROBE = `
     import fs from 'node:fs';
     import path from 'node:path';
-    const [dist, dir, poisonJson] = process.argv.slice(2);
+    const [dist, dir, poisonJson, optionsJson] = process.argv.slice(2);
     const { CryptoManager } = await import(dist);
     const PASSWORD = 'correct horse battery staple';
     const manager = new CryptoManager({
       memoryCost: 64, timeCost: 1, parallelism: 1, pbkdf2Iterations: 1000,
+      ...JSON.parse(optionsJson),
     });
     // Not valid UTF-8, so any trip through a string changes it.
     const plain = Buffer.from(Array.from({ length: 1000 }, (_, i) => (i * 7) & 255));
@@ -1148,59 +1149,71 @@ describe('Node stream options inherited from Object.prototype', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  it('leave every file method writing the same bytes, to the same file, with the same permissions', () => {
-    const poison = {
-      ...STREAM_POISON,
-      ...UNDECLARED_POISON,
-      ...TRANSFORM_POISON,
-    };
-    const probe = join(directory, 'probe.mjs');
-    writeFileSync(probe, PROBE);
-    const { status, stdout, stderr } = spawnSync(
-      process.execPath,
-      [
-        probe,
-        pathToFileURL(join(process.cwd(), 'dist', 'crypto-manager.js')).href,
-        directory,
-        JSON.stringify(poison),
-      ],
-      { encoding: 'utf8', timeout: 30_000 }
-    );
-    expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+  // In format v3 `decryptFile` pipes through a Transform of its own.
+  const FORMATS = [
+    ['v1', {}, 'FILE_DECRYPTION_FAILED'],
+    ['v3', { keyCommitment: true }, 'DECRYPTION_FAILED'],
+  ] as const;
 
-    const report = JSON.parse(stdout) as Record<
-      string,
-      {
-        clean: Record<string, unknown>;
-        polluted: Record<string, Record<string, unknown>>;
-      }
-    >;
-    expect(Object.keys(report)).toHaveLength(4);
-    for (const [method, { clean, polluted }] of Object.entries(report)) {
-      expect(clean).toMatchObject({
-        error: null,
-        intact: true,
-        bytesInOtherFile: 0,
-      });
-      const refused = {
-        ...clean,
-        error: expect.stringMatching(/^FILE_(EN|DE)CRYPTION_FAILED: /),
-        intact: false,
-        fileMode: null,
-        folder: [],
+  it.each(FORMATS)(
+    'leave every file method writing the same bytes in format %s, to the same file, with the same permissions',
+    (...[format, options]) => {
+      const work = mkdtempSync(join(directory, `${format}-`));
+      const poison = {
+        ...STREAM_POISON,
+        ...UNDECLARED_POISON,
+        ...TRANSFORM_POISON,
       };
-      const expected = Object.fromEntries(
-        Object.keys(poison).map(key => [
-          key,
-          ALSO_READ_INSIDE_NODE.includes(key) &&
-          polluted[key]?.['error'] !== null
-            ? refused
-            : clean,
-        ])
+      const probe = join(work, 'probe.mjs');
+      writeFileSync(probe, PROBE);
+      const { status, stdout, stderr } = spawnSync(
+        process.execPath,
+        [
+          probe,
+          pathToFileURL(join(process.cwd(), 'dist', 'crypto-manager.js')).href,
+          work,
+          JSON.stringify(poison),
+          JSON.stringify(options),
+        ],
+        { encoding: 'utf8', timeout: 30_000 }
       );
-      expect({ method, polluted }).toEqual({ method, polluted: expected });
-    }
-  }, 60_000);
+      expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+
+      const report = JSON.parse(stdout) as Record<
+        string,
+        {
+          clean: Record<string, unknown>;
+          polluted: Record<string, Record<string, unknown>>;
+        }
+      >;
+      expect(Object.keys(report)).toHaveLength(4);
+      for (const [method, { clean, polluted }] of Object.entries(report)) {
+        expect(clean).toMatchObject({
+          error: null,
+          intact: true,
+          bytesInOtherFile: 0,
+        });
+        const refused = {
+          ...clean,
+          error: expect.stringMatching(/^FILE_(EN|DE)CRYPTION_FAILED: /),
+          intact: false,
+          fileMode: null,
+          folder: [],
+        };
+        const expected = Object.fromEntries(
+          Object.keys(poison).map(key => [
+            key,
+            ALSO_READ_INSIDE_NODE.includes(key) &&
+            polluted[key]?.['error'] !== null
+              ? refused
+              : clean,
+          ])
+        );
+        expect({ method, polluted }).toEqual({ method, polluted: expected });
+      }
+    },
+    60_000
+  );
 
   // Were a cipher ever handed an options object that inherits, the throwing
   // callbacks above would make it fail loudly. These are the ones an attacker
@@ -1210,16 +1223,18 @@ describe('Node stream options inherited from Object.prototype', () => {
   const CALLBACK_PROBE = `
     import fs from 'node:fs';
     import path from 'node:path';
-    const [dist, dir] = process.argv.slice(2);
+    const [dist, dir, optionsJson] = process.argv.slice(2);
     const { CryptoManager } = await import(dist);
     const PASSWORD = 'correct horse battery staple';
-    const manager = new CryptoManager({ memoryCost: 64, timeCost: 1, parallelism: 1 });
+    const manager = new CryptoManager({
+      memoryCost: 64, timeCost: 1, parallelism: 1, ...JSON.parse(optionsJson),
+    });
     const plain = Buffer.from(Array.from({ length: 1000 }, (_, i) => (i * 7) & 255));
     const input = path.join(dir, 'plain');
     fs.writeFileSync(input, plain);
     const sealed = path.join(dir, 'sealed');
     await manager.encryptFile(input, sealed, PASSWORD);
-    // One flipped byte in the encrypted body, which starts at byte 66.
+    // One flipped byte in the encrypted body, which starts at byte 66, in v3 at 98.
     const tampered = path.join(dir, 'tampered');
     const bytes = fs.readFileSync(sealed);
     bytes[200] ^= 1;
@@ -1267,38 +1282,43 @@ describe('Node stream options inherited from Object.prototype', () => {
     console.log(JSON.stringify(report));
   `;
 
-  it('leave decryptFile refusing a tampered file and encryptFile writing no plaintext when a no-op flush or a pass-through transform is inherited', () => {
-    const work = mkdtempSync(join(directory, 'callbacks-'));
-    const probe = join(work, 'probe.mjs');
-    writeFileSync(probe, CALLBACK_PROBE);
-    const { status, stdout, stderr } = spawnSync(
-      process.execPath,
-      [
-        probe,
-        pathToFileURL(join(process.cwd(), 'dist', 'crypto-manager.js')).href,
-        work,
-      ],
-      { encoding: 'utf8', timeout: 30_000 }
-    );
-    expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+  it.each(FORMATS)(
+    'leave decryptFile refusing a tampered %s file and encryptFile writing no plaintext when a no-op flush or a pass-through transform is inherited',
+    (_format, options, tamperedCode) => {
+      const work = mkdtempSync(join(directory, 'callbacks-'));
+      const probe = join(work, 'probe.mjs');
+      writeFileSync(probe, CALLBACK_PROBE);
+      const { status, stdout, stderr } = spawnSync(
+        process.execPath,
+        [
+          probe,
+          pathToFileURL(join(process.cwd(), 'dist', 'crypto-manager.js')).href,
+          work,
+          JSON.stringify(options),
+        ],
+        { encoding: 'utf8', timeout: 30_000 }
+      );
+      expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
 
-    const unaffected = {
-      encrypted: 'ok',
-      decrypted: 'ok',
-      tampered: 'FILE_DECRYPTION_FAILED',
-      sealedHoldsPlaintext: false,
-      roundTrip: 'ok',
-      backIntact: true,
-      decryptedIntact: true,
-      // No forged output and no temp file left behind.
-      folder: ['back', 'decrypted', 'encrypted'],
-    };
-    expect(JSON.parse(stdout)).toEqual({
-      none: unaffected,
-      flush: unaffected,
-      transform: unaffected,
-    });
-  }, 60_000);
+      const unaffected = {
+        encrypted: 'ok',
+        decrypted: 'ok',
+        tampered: tamperedCode,
+        sealedHoldsPlaintext: false,
+        roundTrip: 'ok',
+        backIntact: true,
+        decryptedIntact: true,
+        // No forged output and no temp file left behind.
+        folder: ['back', 'decrypted', 'encrypted'],
+      };
+      expect(JSON.parse(stdout)).toEqual({
+        none: unaffected,
+        flush: unaffected,
+        transform: unaffected,
+      });
+    },
+    60_000
+  );
 
   // Before the rename the methods look at the file they replace, to keep its
   // permissions. `lstat` takes these two settings from an options object.
@@ -1376,14 +1396,19 @@ describe('Node stream options inherited from Object.prototype', () => {
   // before the cipher's output has been written (measured on Node 24.22.3;
   // other versions reject or never settle). The early success is replayed here
   // so that every Node version checks it.
-  it.each(['encryptFile', 'decryptFile'] as const)(
-    '%s refuses a pipeline that reports success before the data was written',
-    async method => {
-      const plain = join(directory, `${method}-plain`);
-      const sealed = join(directory, `${method}-sealed`);
-      const output = join(directory, `${method}-output`);
+  it.each([
+    ['encryptFile', 'v1', CHEAP],
+    ['decryptFile', 'v1', CHEAP],
+    ['decryptFile', 'v3', { ...CHEAP, keyCommitment: true }],
+  ] as const)(
+    '%s in format %s refuses a pipeline that reports success before the data was written',
+    async (method, format, options) => {
+      const prefix = `${method}-${format}-`;
+      const plain = join(directory, `${prefix}plain`);
+      const sealed = join(directory, `${prefix}sealed`);
+      const output = join(directory, `${prefix}output`);
       writeFileSync(plain, 'some plaintext');
-      await new CryptoManager(CHEAP).encryptFile(plain, sealed, PASSWORD);
+      await new CryptoManager(options).encryptFile(plain, sealed, PASSWORD);
 
       jest.resetModules();
       jest.unstable_mockModule('node:stream/promises', () => ({
@@ -1420,8 +1445,8 @@ describe('Node stream options inherited from Object.prototype', () => {
         jest.resetModules();
       }
       expect(
-        readdirSync(directory).filter(name => name.startsWith(`${method}-`))
-      ).toEqual([`${method}-plain`, `${method}-sealed`]);
+        readdirSync(directory).filter(name => name.startsWith(prefix))
+      ).toEqual([`${prefix}plain`, `${prefix}sealed`]);
     }
   );
 });

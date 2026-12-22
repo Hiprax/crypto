@@ -130,7 +130,7 @@ export const SECURITY_THRESHOLDS = Object.freeze({
 
 /**
  * Default PBKDF2 iteration count for sync key derivation when producing new
- * v1 ciphertexts. Matches the OWASP 2023+ recommendation for
+ * v1 and v3 ciphertexts. Matches the OWASP 2023+ recommendation for
  * PBKDF2-HMAC-SHA256 (still current in 2026). Consumed only by the
  * constructor when defaulting `pbkdf2Iterations`; the Node sync paths read
  * the resolved instance field.
@@ -140,7 +140,7 @@ const PBKDF2_DEFAULT_ITERATIONS = 600000;
 /**
  * Iteration count assumed for legacy v0 sync ciphertexts (those produced by
  * versions of this library prior to 0.11.0, which used 100k iterations and
- * did not embed the iteration count in the ciphertext). v1 ciphertexts
+ * did not embed the iteration count in the ciphertext). v1 and v3 ciphertexts
  * carry the iteration count in their header and ignore this constant.
  */
 const PBKDF2_LEGACY_ITERATIONS = 100000;
@@ -219,13 +219,13 @@ const ARGON2_ID = 2;
 const HEADER_B64URL_PREFIX_CHARS = 32;
 
 /** Length of the commitment field of a v3 ciphertext: one HMAC-SHA-256. */
-const COMMITMENT_LENGTH = 32;
+export const COMMITMENT_LENGTH = 32;
 
 /**
  * HMAC input that turns the derived key of a v3 ciphertext into its AES key. This
  * is HKDF-Expand (RFC 5869) for a single block: the label, then the counter 0x01.
  */
-const V3_ENCRYPTION_KEY_INFO = utf8Encode('@hiprax/crypto v3 enc\x01');
+export const V3_ENCRYPTION_KEY_INFO = utf8Encode('@hiprax/crypto v3 enc\x01');
 
 /**
  * Start of the HMAC input that gives the commitment of a v3 ciphertext. It differs
@@ -235,7 +235,21 @@ const V3_ENCRYPTION_KEY_INFO = utf8Encode('@hiprax/crypto v3 enc\x01');
 const V3_COMMITMENT_LABEL = utf8Encode('@hiprax/crypto v3 commit\x00');
 
 /** What a decrypt method takes its input for: headerless, v1, or key-committing. */
-type CiphertextFormat = 'v0' | 'v1' | 'v3';
+export type CiphertextFormat = 'v0' | 'v1' | 'v3';
+
+/**
+ * The one error of a v3 ciphertext that cannot be authenticated, whether the
+ * password is wrong (noticed at the commitment) or the data was changed (noticed
+ * there or at the tag). Two different errors would tell which of the two it was,
+ * and so would a `cause`, which only a rejected tag has: never add one.
+ */
+export function authenticationFailed(): CryptoError {
+  return new CryptoError(
+    'Decryption failed: unable to authenticate data',
+    CryptoErrorType.DECRYPTION_FAILED,
+    'DECRYPTION_FAILED'
+  );
+}
 
 /**
  * Read one option from a caller-supplied object, ignoring a value that exists
@@ -890,7 +904,7 @@ export abstract class CryptoCore {
    * produces; see {@link decodeEncryptedText}. Default false.
    */
   protected readonly strictEncoding: boolean;
-  /** When true, {@link encryptBytes} writes v3 instead of v1. Default false. */
+  /** When true, the encrypt methods write v3 instead of v1. Default false. */
   protected readonly keyCommitment: boolean;
   /**
    * When true, a decrypt method refuses every format but v3; see
@@ -1304,7 +1318,7 @@ export abstract class CryptoCore {
    * the other inputs that reach this branch — a v2 container or a
    * KDF-mismatched v1 ciphertext under `legacyMode: 'auto'` — because those are
    * about to be derived at exactly the same fallback cost. The message says
-   * "no v1 header **this path can use**" rather than "carries no header" for
+   * "no header **this path can use**" rather than "carries no header" for
    * exactly that reason: those inputs do carry a header, it is simply not one
    * this path will honour, and a message claiming otherwise would misdiagnose
    * the most common case (a ciphertext handed to the wrong sync/async method).
@@ -1341,7 +1355,7 @@ export abstract class CryptoCore {
       const work = this.argon2Options.memoryCost * this.argon2Options.timeCost;
       if (work < minWork) {
         throw new CryptoError(
-          `This input has no v1 header this path can use, so it would be ` +
+          `This input has no header this path can use, so it would be ` +
             `decrypted at this manager's own Argon2id cost of ${work} ` +
             `KiB-passes ` +
             `(memoryCost ${this.argon2Options.memoryCost} x timeCost ` +
@@ -1364,7 +1378,7 @@ export abstract class CryptoCore {
     }
     if (this.legacyPbkdf2Iterations < minPbkdf2Iterations) {
       throw new CryptoError(
-        `This input has no v1 header this path can use, so it would be ` +
+        `This input has no header this path can use, so it would be ` +
           `decrypted at this manager's legacyPbkdf2Iterations of ` +
           `${this.legacyPbkdf2Iterations}, ` +
           `which is below the configured decryptKdfLimits.minPbkdf2Iterations ` +
@@ -1417,14 +1431,22 @@ export abstract class CryptoCore {
   }
 
   /**
+   * The AAD of a v3 ciphertext. The header is always authenticated: unlike
+   * {@link aadForV1}, this does not look at `legacyHeaderAad`.
+   */
+  protected aadForV3(headerBytes: Uint8Array): Uint8Array {
+    return concatBytes(this.aad, headerBytes);
+  }
+
+  /**
    * Build the header that should be prepended to every newly produced
    * ciphertext, parameterised for the given KDF. Shared by the isomorphic
    * byte path and every Node subclass construction site so all paths emit
    * byte-identical headers.
    *
    * The version is v1 unless the caller says otherwise. It must not be taken from
-   * `this.keyCommitment` here: a method that has no v3 body to put behind the
-   * header would then label a v1 body as v3.
+   * `this.keyCommitment` here: only the caller knows which body it puts behind the
+   * header, and a v1 body labelled v3 could not be opened.
    */
   protected buildHeader(
     kdfId: KdfId,
@@ -1464,9 +1486,6 @@ export abstract class CryptoCore {
    * Encrypt `data` into a complete v3 ciphertext,
    * `[header:22][salt:32][iv:12][commitment:32][tag:16][ciphertext]`.
    * `derivedKey` never keys AES itself; it stays the caller's to clear.
-   *
-   * The header is always authenticated, so this does not go through
-   * {@link aadForV1}, which `legacyHeaderAad` can switch to leaving it out.
    */
   private async sealCommitted(
     derivedKey: Uint8Array,
@@ -1488,7 +1507,7 @@ export abstract class CryptoCore {
         encryptionKey,
         iv,
         data,
-        concatBytes(this.aad, headerBytes)
+        this.aadForV3(headerBytes)
       );
       return concatBytes(headerBytes, salt, iv, commitment, tag, ciphertext);
     } finally {
@@ -1501,8 +1520,7 @@ export abstract class CryptoCore {
    * `derivedKey` is not the key it was made with, nothing is decrypted, so a
    * ciphertext can be opened by one key only.
    *
-   * A wrong password fails at the commitment, changed data there or at the tag.
-   * Both throw the same error, down to its message and the missing `cause`.
+   * Every failure is {@link authenticationFailed}.
    */
   private async openCommitted(
     derivedKey: Uint8Array,
@@ -1530,7 +1548,7 @@ export abstract class CryptoCore {
           iv,
           ciphertext,
           tag,
-          concatBytes(this.aad, headerBytes)
+          this.aadForV3(headerBytes)
         );
       } catch {
         // Reported below. The engine's own error has another message and a
@@ -1540,11 +1558,7 @@ export abstract class CryptoCore {
       }
     }
     if (plaintext === null) {
-      throw new CryptoError(
-        'Decryption failed: unable to authenticate data',
-        CryptoErrorType.DECRYPTION_FAILED,
-        'DECRYPTION_FAILED'
-      );
+      throw authenticationFailed();
     }
     return plaintext;
   }
@@ -1599,32 +1613,34 @@ export abstract class CryptoCore {
   }
 
   /**
-   * Refuse a header whose version is not 0x01. {@link decryptBytes} calls this for
-   * every header that is not 0x03, the other decrypt methods for all of them.
+   * Tell from a parsed header which body is behind it. Every decrypt method calls
+   * this right after `parseHeader`, because v1 and v3 are laid out and
+   * authenticated differently, and a v3 body read as v1 would skip the commitment.
    *
-   * `parseHeader` also reads {@link FORMAT_VERSION_COMMITTED} (0x03), whose body is
-   * laid out and authenticated differently. A method that read such a blob with the
-   * v1 layout would skip the key commitment, so no header reaches the v1 layout
-   * without this call, made right after parsing. It names the one version it
-   * accepts, so that a version added to the parser later is refused as well.
+   * It names the versions it accepts, so that one added to the parser later is
+   * refused here until the methods can read it.
    *
    * Call it inside the header-parse `try`: `legacyMode: 'auto'` then retries the
    * blob as v0, as it does for every version the parser itself refuses.
    */
-  protected assertV1Header(parsed: ParsedHeader): void {
-    if (parsed.version !== FORMAT_VERSION) {
-      throw new CryptoError(
-        `Unsupported ciphertext format version: 0x${parsed.version
-          .toString(16)
-          .padStart(2, '0')} (this method decrypts 0x01)`,
-        CryptoErrorType.DECRYPTION_FAILED,
-        'UNSUPPORTED_VERSION'
-      );
+  protected bodyFormatOf(parsed: ParsedHeader): 'v1' | 'v3' {
+    if (parsed.version === FORMAT_VERSION) {
+      return 'v1';
     }
+    if (parsed.version === FORMAT_VERSION_COMMITTED) {
+      return 'v3';
+    }
+    throw new CryptoError(
+      `Unsupported ciphertext format version: 0x${parsed.version
+        .toString(16)
+        .padStart(2, '0')} (the decrypt methods read 0x01 and 0x03)`,
+      CryptoErrorType.DECRYPTION_FAILED,
+      'UNSUPPORTED_VERSION'
+    );
   }
 
   /**
-   * Validate that a parsed v1 header matches the KDF expected by the calling
+   * Validate that a parsed header matches the KDF expected by the calling
    * decryption path (async expects Argon2id, sync expects PBKDF2-SHA256).
    */
   protected assertKdfMatches(parsed: ParsedHeader, expected: KdfId): void {
@@ -1795,12 +1811,12 @@ export abstract class CryptoCore {
    * Derive a raw AES key from a password using Argon2id via the injected
    * engine. Isomorphic counterpart of the Node subclass's `deriveKey`:
    * validates inputs, NFC-normalises the password, and applies embedded
-   * parameter overrides when decrypting v1 ciphertexts.
+   * parameter overrides when decrypting v1 and v3 ciphertexts.
    *
    * @param password - user password (non-empty string)
    * @param salt - random salt (`saltLength` bytes)
-   * @param overrides - optional Argon2 parameters embedded in a v1 header,
-   *   used so a ciphertext produced by an instance with different defaults
+   * @param overrides - optional Argon2 parameters embedded in a v1 or v3
+   *   header, used so a ciphertext produced by an instance with different defaults
    *   still decrypts.
    * @returns the derived key bytes (`keyLength` bytes)
    * @throws CryptoError if derivation fails (`INVALID_PASSWORD`,
@@ -2050,10 +2066,7 @@ export abstract class CryptoCore {
         // password or tampering, not misclassification).
         try {
           const parsed = parseHeader(combined);
-          const isCommitted = parsed.version === FORMAT_VERSION_COMMITTED;
-          if (!isCommitted) {
-            this.assertV1Header(parsed);
-          }
+          const bodyFormat = this.bodyFormatOf(parsed);
           this.assertKdfMatches(parsed, KDF_ID_ARGON2ID);
           headerKdfParams = parsed.params;
           if (parsed.params.kind === 'argon2id') {
@@ -2068,7 +2081,7 @@ export abstract class CryptoCore {
           // caller's buffer — read-only here).
           headerForAad = combined.subarray(0, parsed.headerLen);
           // Last, so that no failure above leaves it set for the v0 retry.
-          format = isCommitted ? 'v3' : 'v1';
+          format = bodyFormat;
         } catch (headerParseErr) {
           // Header parse failed. In non-auto modes, re-throw so that
           // UNSUPPORTED_VERSION / UNSUPPORTED_KDF / KDF_MISMATCH remain
@@ -2366,10 +2379,6 @@ export abstract class CryptoCore {
    * Inspect the format header on a v1 or v3 ciphertext (text or file) without
    * decrypting; the returned `version` says which. Returns `null` for legacy v0
    * ciphertexts that do not carry a header. Useful for tooling and tests.
-   *
-   * A header that can be inspected is not one that every method decrypts: v3
-   * (0x03, the key-committing format) is read by {@link decryptBytes} and
-   * {@link decryptText} only.
    *
    * **This is not a format sniffer.** A v2 container
    * ({@link encryptContainer}) reuses the same 22-byte header SHAPE and the

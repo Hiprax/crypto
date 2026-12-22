@@ -845,29 +845,46 @@ async function nodeSha256(data: Uint8Array): Promise<Uint8Array> {
   return crypto.createHash('sha256').update(data).digest();
 }
 
-/** {@link CryptoEngine.hmacSha256} — HMAC-SHA-256 via `crypto.createHmac`. */
-async function nodeHmacSha256(
-  key: Uint8Array,
-  data: Uint8Array
-): Promise<Uint8Array> {
+/**
+ * HMAC-SHA-256 via `crypto.createHmac`. The synchronous form exists for the
+ * methods of the Node build that cannot wait for {@link CryptoEngine.hmacSha256}.
+ */
+export function hmacSha256Sync(key: Uint8Array, data: Uint8Array): Buffer {
   return crypto.createHmac('sha256', key).update(data).digest();
 }
 
 /**
- * {@link CryptoEngine.hmacSha256Verify} — recompute the MAC and compare it with
- * `crypto.timingSafeEqual`. That function throws when the lengths differ, so the
- * length is checked first; it is not a secret.
+ * Recompute the MAC and compare it with `crypto.timingSafeEqual`. That function
+ * throws when the lengths differ, so the length is checked first; it is not a
+ * secret.
  */
+export function hmacSha256VerifySync(
+  key: Uint8Array,
+  data: Uint8Array,
+  expected: Uint8Array
+): boolean {
+  const actual = hmacSha256Sync(key, data);
+  return (
+    actual.length === expected.length &&
+    crypto.timingSafeEqual(actual, expected)
+  );
+}
+
+/** {@link CryptoEngine.hmacSha256} — see {@link hmacSha256Sync}. */
+async function nodeHmacSha256(
+  key: Uint8Array,
+  data: Uint8Array
+): Promise<Uint8Array> {
+  return hmacSha256Sync(key, data);
+}
+
+/** {@link CryptoEngine.hmacSha256Verify} — see {@link hmacSha256VerifySync}. */
 async function nodeHmacSha256Verify(
   key: Uint8Array,
   data: Uint8Array,
   expected: Uint8Array
 ): Promise<boolean> {
-  const actual = await nodeHmacSha256(key, data);
-  return (
-    actual.length === expected.length &&
-    crypto.timingSafeEqual(actual, expected)
-  );
+  return hmacSha256VerifySync(key, data, expected);
 }
 
 /**

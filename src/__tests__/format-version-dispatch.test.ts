@@ -4,8 +4,8 @@
  * `parseHeader` reads two versions, 0x01 and 0x03 (the key-committing format), but
  * the two are laid out and authenticated differently. A decrypt method that took a
  * 0x03 blob for a v1 one would skip everything the new version adds. So each of
- * them looks at the parsed version. `decryptBytes` and `decryptText` implement 0x03
- * and find no valid commitment in such a blob; the others refuse the version.
+ * them looks at the parsed version, reads such a blob as v3 and finds no valid
+ * commitment in it.
  *
  * Changing byte 4 of an ordinary ciphertext would prove nothing here: the header is
  * part of the authenticated data, so such a blob fails anyway. The blobs in this
@@ -115,10 +115,6 @@ interface DecryptPath {
   kdf: 'argon2id' | 'pbkdf2';
   /** Where the tag goes: before the ciphertext in memory, after it in a file. */
   layout: 'text' | 'file';
-  /** Whether it implements version 0x03. */
-  readsV3: boolean;
-  /** The code this method gives an input that fails authentication. */
-  authFailure: string;
   seal: (cm: Manager) => Promise<Buffer> | Buffer;
   open: (cm: Manager, blob: Buffer) => Promise<string>;
 }
@@ -161,8 +157,6 @@ const PATHS: DecryptPath[] = [
     name: 'decryptBytes',
     kdf: 'argon2id',
     layout: 'text',
-    readsV3: true,
-    authFailure: 'DECRYPTION_FAILED',
     seal: async cm =>
       Buffer.from(await cm.encryptBytes(Buffer.from(PLAINTEXT), PASSWORD)),
     open: async (cm, blob) =>
@@ -172,8 +166,6 @@ const PATHS: DecryptPath[] = [
     name: 'decryptText',
     kdf: 'argon2id',
     layout: 'text',
-    readsV3: true,
-    authFailure: 'DECRYPTION_FAILED',
     seal: async cm =>
       Buffer.from(await cm.encryptText(PLAINTEXT, PASSWORD), 'base64url'),
     open: (cm, blob) => cm.decryptText(blob.toString('base64url'), PASSWORD),
@@ -182,8 +174,6 @@ const PATHS: DecryptPath[] = [
     name: 'decryptTextSync',
     kdf: 'pbkdf2',
     layout: 'text',
-    readsV3: false,
-    authFailure: 'DECRYPTION_FAILED',
     seal: cm =>
       Buffer.from(cm.encryptTextSync(PLAINTEXT, PASSWORD), 'base64url'),
     open: async (cm, blob) =>
@@ -193,8 +183,6 @@ const PATHS: DecryptPath[] = [
     name: 'decryptFile',
     kdf: 'argon2id',
     layout: 'file',
-    readsV3: false,
-    authFailure: 'FILE_DECRYPTION_FAILED',
     seal: cm =>
       sealThroughFiles((input, output) =>
         cm.encryptFile(input, output, PASSWORD)
@@ -208,8 +196,6 @@ const PATHS: DecryptPath[] = [
     name: 'decryptFileSync',
     kdf: 'pbkdf2',
     layout: 'file',
-    readsV3: false,
-    authFailure: 'SYNC_FILE_DECRYPTION_FAILED',
     seal: cm =>
       sealThroughFiles((input, output) =>
         cm.encryptFileSync(input, output, PASSWORD)
@@ -302,6 +288,12 @@ const FORGERIES: Array<{
   },
 ];
 
+/** What a v3 ciphertext that cannot be authenticated gives, in every method. */
+const NOT_AUTHENTIC = {
+  type: CryptoErrorType.DECRYPTION_FAILED,
+  code: 'DECRYPTION_FAILED',
+};
+
 /** The plaintext, or the type and code of the `CryptoError`. */
 async function outcomeOf(run: () => Promise<string>): Promise<unknown> {
   try {
@@ -325,13 +317,13 @@ describe.each(PATHS)('$name', target => {
         const pbkdf2 = jest.spyOn(nodeCrypto, 'pbkdf2Sync');
         const decipher = jest.spyOn(nodeCrypto, 'createDecipheriv');
 
-        expect(await outcomeOf(() => target.open(cm, blob))).toEqual({
-          type: CryptoErrorType.DECRYPTION_FAILED,
-          code: target.readsV3 ? target.authFailure : 'UNSUPPORTED_VERSION',
-        });
-        // Checking a commitment takes the key; refusing a version does not.
-        expect(argon2Calls).toBe(target.readsV3 ? 1 : 0);
-        expect(pbkdf2).not.toHaveBeenCalled();
+        expect(await outcomeOf(() => target.open(cm, blob))).toEqual(
+          NOT_AUTHENTIC
+        );
+        // Checking the commitment takes the key, once. The cost is the one in the
+        // header, so it was read as a header and not as the salt of a v0 blob.
+        expect(argon2Calls).toBe(target.kdf === 'argon2id' ? 1 : 0);
+        expect(pbkdf2).toHaveBeenCalledTimes(target.kdf === 'pbkdf2' ? 1 : 0);
         expect(decipher).not.toHaveBeenCalled();
       }
     );
@@ -339,10 +331,12 @@ describe.each(PATHS)('$name', target => {
     it('does not open it in auto mode either', async () => {
       const cm = new CryptoManager(forgery.options);
       const blob = await forgery.build(target, V3);
-      expect(await outcomeOf(() => target.open(cm, blob))).toEqual({
-        type: CryptoErrorType.DECRYPTION_FAILED,
-        code: target.authFailure,
-      });
+      const decipher = jest.spyOn(nodeCrypto, 'createDecipheriv');
+      expect(await outcomeOf(() => target.open(cm, blob))).toEqual(
+        NOT_AUTHENTIC
+      );
+      // Not tried as v0 afterwards.
+      expect(decipher).not.toHaveBeenCalled();
     });
 
     it('opens its twin labelled v1', async () => {
@@ -355,22 +349,28 @@ describe.each(PATHS)('$name', target => {
       const pbkdf2 = jest.spyOn(nodeCrypto, 'pbkdf2Sync');
       const decipher = jest.spyOn(nodeCrypto, 'createDecipheriv');
       expect(await outcomeOf(() => target.open(cm, blob))).toBe(PLAINTEXT);
-      // The three counters that stay at 0 for a refusal do count.
+      // The counter that stays at 0 for a refusal does count.
       expect(argon2Calls + pbkdf2.mock.calls.length).toBe(1);
       expect(decipher).toHaveBeenCalledTimes(1);
     });
   });
 
-  it('and its encrypt method label as v3 only what has a v3 body, with keyCommitment', async () => {
-    const cm = new CryptoManager({ ...OPTIONS, keyCommitment: true });
-    const blob = await target.seal(cm);
-    expect(blob[MAGIC_LENGTH]).toBe(target.readsV3 ? V3 : V1);
-    // Header, salt, IV, tag, and in v3 the commitment.
-    expect(blob).toHaveLength(
-      22 + 32 + 12 + 16 + (target.readsV3 ? 32 : 0) + PLAINTEXT.length
-    );
-    expect(await outcomeOf(() => target.open(cm, blob))).toBe(PLAINTEXT);
-  });
+  it.each([
+    [V3, true],
+    [V1, false],
+  ])(
+    'opens the version %i that its encrypt method writes with keyCommitment %s',
+    async (version, keyCommitment) => {
+      const cm = new CryptoManager({ ...OPTIONS, keyCommitment });
+      const blob = await target.seal(cm);
+      expect(blob[MAGIC_LENGTH]).toBe(version);
+      // Header, salt, IV, tag, and in v3 the commitment.
+      expect(blob).toHaveLength(
+        22 + 32 + 12 + 16 + (keyCommitment ? 32 : 0) + PLAINTEXT.length
+      );
+      expect(await outcomeOf(() => target.open(cm, blob))).toBe(PLAINTEXT);
+    }
+  );
 
   it('refuses a v3 header above the format caps, in auto mode too, before deriving a key', async () => {
     const cost =
@@ -393,26 +393,58 @@ describe.each(PATHS)('$name', target => {
   });
 
   // About one v0 salt in 2^32 starts with the four magic bytes. In auto mode a
-  // blob that cannot be read as a versioned one is retried as v0, and a version
-  // this method does not implement has to end up there as well. A method that does
-  // implement it takes the blob for v3, as it always took a salt that looks like a
-  // valid v1 header for v1.
-  it('retries a v0 ciphertext whose random salt looks like a v3 header, unless it reads v3', async () => {
-    const salt = Buffer.concat([
-      headerFor(target.kdf, V3),
-      nodeCrypto.randomBytes(10),
-    ]);
-    const blob = await sealByHand(target, salt, salt, Buffer.from(DEFAULT_AAD));
-    expect(
-      await outcomeOf(() => target.open(new CryptoManager(OPTIONS), blob))
-    ).toEqual(
-      target.readsV3
-        ? {
-            type: CryptoErrorType.DECRYPTION_FAILED,
-            code: target.authFailure,
-          }
-        : PLAINTEXT
-    );
+  // blob that cannot be read as a versioned one is retried as v0. One that can is
+  // not: a salt that looks like a valid v3 header is taken for one, as a salt that
+  // looks like a valid v1 header always was.
+  it.each([
+    ['takes', 'a valid v3 header for one', V3, false],
+    ['retries', 'a header of an unknown version as v0', 0x04, true],
+  ])(
+    '%s a v0 ciphertext whose random salt looks like %s',
+    async (_verb, _what, version, opens) => {
+      const salt = Buffer.concat([
+        headerFor(target.kdf, version),
+        nodeCrypto.randomBytes(10),
+      ]);
+      const blob = await sealByHand(
+        target,
+        salt,
+        salt,
+        Buffer.from(DEFAULT_AAD)
+      );
+      expect(
+        await outcomeOf(() => target.open(new CryptoManager(OPTIONS), blob))
+      ).toEqual(opens ? PLAINTEXT : NOT_AUTHENTIC);
+    }
+  );
+});
+
+describe('a version that the parser may learn to read one day', () => {
+  // No ciphertext gets here: today `parseHeader` refuses all but 0x01 and 0x03. The
+  // decrypt methods share this check so that adding a version to the parser alone
+  // does not make them read it with the layout of another.
+  class Exposed extends CryptoManager {
+    public formatOf(version: number): string {
+      return this.bodyFormatOf({
+        version,
+        kdfId: KDF_ID_ARGON2ID,
+        params: { kind: 'argon2id', ...OPTIONS },
+        headerLen: 22,
+      });
+    }
+  }
+
+  it('is refused by the check that every decrypt method makes', async () => {
+    const cm = new Exposed(OPTIONS);
+    const seen = [];
+    for (const version of [0x00, V1, 0x02, V3, 0x04, 0xff]) {
+      seen.push(await outcomeOf(async () => cm.formatOf(version)));
+    }
+    const refused = {
+      type: CryptoErrorType.DECRYPTION_FAILED,
+      code: 'UNSUPPORTED_VERSION',
+    };
+    expect(seen).toEqual([refused, 'v1', refused, 'v3', refused, refused]);
   });
 });
 

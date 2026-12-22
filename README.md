@@ -16,16 +16,16 @@
 
 ## Contents
 
-|                     |                                                                                                                                                                                                                                                                                                                                                             |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Getting started** | [Features](#-features) · [Installation](#-installation) · [Module system](#module-system) · [Argon2 providers](#argon2-providers-native-node-built-in-wasm) · [Browser build](#browser-build) · [CommonJS interop](#commonjs-interop) · [Quick Start](#-quick-start)                                                                                        |
-| **Reference**       | [API Reference](#-api-reference) · [Constructor options](#constructor) · [Methods](#methods) · [Types and enums](#types-and-enums) · [Utility functions](#utility-functions) · [Wire-format and codec exports](#wire-format-and-codec-exports) · [Full export surface](#full-export-surface-at-a-glance)                                                    |
-| **Runtimes**        | [Isomorphic API & browser support](#-isomorphic-api--browser-support) · [Cross-runtime interop](#cross-runtime-interop) · [Browser Argon2id profile](#browser-argon2id-profile-32-mib-default-and-the-128-mib-decrypt-caveat) · [CSP for WASM](#content-security-policy-wasm) · [Node-only methods in the browser](#node-only-methods-throw-in-the-browser) |
-| **Formats**         | [Ciphertext format (v1)](#ciphertext-format-v1) · [Container mode (v2)](#-container-mode-v2-envelope) · [Container format (v2)](#container-format-v2) · [Telling the formats apart](#telling-the-formats-apart)                                                                                                                                             |
-| **Configuration**   | [Sync vs async](#asynchronous-vs-synchronous-operations) · [Progress callbacks](#progress-callbacks-for-file-ops) · [Security levels](#security-levels) · [Password requirements](#password-requirements)                                                                                                                                                   |
-| **Security**        | [Security features](#-security-features) · [(key, IV) reuse boundary](#aes-gcm-key-iv-reuse--security-boundary-for-the-low-level-api) · [Post-quantum security](#-post-quantum-security) · [Threat model](#-threat-model) · [SECURITY.md](SECURITY.md)                                                                                                      |
-| **Errors**          | [Error handling](#-error-handling) · [Error types](#error-types) · [AES-GCM size limit](#the-aes-gcm-per-invocation-size-limit) · [Container error codes](#container-error-codes)                                                                                                                                                                           |
-| **Project**         | [Testing](#-testing) · [Benchmarks](#-benchmarks) · [Development](#-development) · [Contributing](#-contributing) · [Changelog](CHANGELOG.md) · [License](#-license)                                                                                                                                                                                        |
+|                     |                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Getting started** | [Features](#-features) · [Installation](#-installation) · [Module system](#module-system) · [Argon2 providers](#argon2-providers-native-node-built-in-wasm) · [Browser build](#browser-build) · [CommonJS interop](#commonjs-interop) · [Quick Start](#-quick-start)                                                                                                            |
+| **Reference**       | [API Reference](#-api-reference) · [Constructor options](#constructor) · [Methods](#methods) · [Types and enums](#types-and-enums) · [Utility functions](#utility-functions) · [Wire-format and codec exports](#wire-format-and-codec-exports) · [Full export surface](#full-export-surface-at-a-glance)                                                                        |
+| **Runtimes**        | [Isomorphic API & browser support](#-isomorphic-api--browser-support) · [Cross-runtime interop](#cross-runtime-interop) · [Browser Argon2id profile](#browser-argon2id-profile-32-mib-default-and-the-128-mib-decrypt-caveat) · [CSP for WASM](#content-security-policy-wasm) · [Node-only methods in the browser](#node-only-methods-throw-in-the-browser)                     |
+| **Formats**         | [Ciphertext format (v1)](#ciphertext-format-v1) · [Container mode (v2)](#-container-mode-v2-envelope) · [Container format (v2)](#container-format-v2) · [Telling the formats apart](#telling-the-formats-apart)                                                                                                                                                                 |
+| **Configuration**   | [Sync vs async](#asynchronous-vs-synchronous-operations) · [Progress callbacks](#progress-callbacks-for-file-ops) · [Security levels](#security-levels) · [Password requirements](#password-requirements)                                                                                                                                                                       |
+| **Security**        | [Security features](#-security-features) · [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext) · [Key commitment](#aes-gcm-is-not-key-committing) · [(key, IV) reuse boundary](#aes-gcm-key-iv-reuse--security-boundary-for-the-low-level-api) · [Post-quantum security](#-post-quantum-security) · [Threat model](#-threat-model) · [SECURITY.md](SECURITY.md) |
+| **Errors**          | [Error handling](#-error-handling) · [Error types](#error-types) · [AES-GCM size limit](#the-aes-gcm-per-invocation-size-limit) · [Container error codes](#container-error-codes)                                                                                                                                                                                               |
+| **Project**         | [Testing](#-testing) · [Benchmarks](#-benchmarks) · [Development](#-development) · [Contributing](#-contributing) · [Changelog](CHANGELOG.md) · [License](#-license)                                                                                                                                                                                                            |
 
 ---
 
@@ -1707,7 +1707,10 @@ An attacker can also make a ciphertext **too cheap**. If a service decrypts
 attacker-supplied blobs using a held `defaultPassphrase` and the outcome is
 observable, a header asking for minimal work removes the KDF cost that was
 supposed to rate-limit guessing, turning the service into a cheap oracle for
-candidates computed offline. `minWork` and `minPbkdf2Iterations` set a floor.
+candidates computed offline. The smallest work a header can ask for is
+Argon2id at `memoryCost = 8`, `timeCost = 1`, `parallelism = 1` on the async
+paths, and **a single PBKDF2 iteration** (`iterations = 1`) on the synchronous
+paths. `minWork` and `minPbkdf2Iterations` set a floor.
 
 **Since v1.9.0 a floor binds headerless input too.** A v0 ciphertext carries no
 header, so there are no attacker-supplied parameters to police: the derivation
@@ -1722,8 +1725,14 @@ it does not, the input is refused with
 key is derived. If it does, the input is accepted exactly as before, so **raising
 `legacyPbkdf2Iterations` (or your own `memoryCost`/`timeCost`) to meet the floor
 remains a working remedy**, as does `legacyMode: 'strict'`/`'reject'`. Together
-with the ceilings this gives the complete invariant the option is supposed to
-mean: every derivation this manager performs costs at least the floor.
+with the ceilings this gives an invariant **per derivation**: every derivation
+this manager performs costs at least the floor. It is **not** an invariant per
+password guess. AES-GCM is not key-committing, so one ciphertext can be built to
+authenticate under several candidate passwords at once, and a single derivation
+on your side can then answer for all of them. A floor makes the attacker pay at
+least the floor for each candidate, but it does not reduce how many candidates
+one query tests. See [AES-GCM is not key-committing](#aes-gcm-is-not-key-committing)
+below.
 
 Note the check is reached for anything the default `legacyMode: 'auto'` routes to
 the headerless path, which includes a ciphertext handed to the wrong sync/async
@@ -1735,10 +1744,173 @@ low-cost ciphertext — this library's own browser default is 32 MiB, and the
 `MEDIUM` tier is only 32,768 work. More importantly a floor is in direct tension
 with the ceilings beside it: enforcing a minimum forces a full Argon2id
 derivation on _your_ server for every request an attacker sends. Application-level
-rate limiting remains the primary defence there. One knob is enough for both
+rate limiting remains the primary defence against that load (against guessing,
+see the [deployment rule](#deployment-rule-a-held-passphrase-facing-untrusted-input)
+below). One knob is enough for both
 axes: since `timeCost <= maxTimeCost`, requiring `m × t >= minWork` implies
 `m >= minWork / maxTimeCost`, so at the default `maxTimeCost` of 10 a `minWork`
 of 393,216 already forces `memoryCost >= ~38 MiB`.
+
+#### AES-GCM is not key-committing
+
+An AES-GCM tag proves that a ciphertext authenticates under the key you
+decrypted it with. It does **not** prove that this is the only key it
+authenticates under: AES-GCM is not _key-committing_. Someone who builds a
+ciphertext, instead of encrypting a real message, can choose its bytes so that it
+authenticates under several keys of their choosing at once, and under each of
+those keys it decrypts to bytes that nobody sealed. The technique is published
+(Len, Grubbs and Ristenpart, "Partitioning Oracle Attacks", USENIX Security
+2021). Each additional key costs the builder about one more 16-byte block, and
+the keys can come from k candidate passwords, because the salt and the KDF
+parameters that turn a password into a key travel inside the blob the builder
+writes.
+
+**Who is exposed.** The property does nothing to someone decrypting their own
+data with their own password, and an attacker who cannot submit ciphertext to
+you, or cannot tell whether your decrypt succeeded, learns nothing from it. It
+matters for a service that does all three of these:
+
+- decrypts input an attacker can submit,
+- with a passphrase the service holds (a `defaultPassphrase`, or a fixed
+  password it passes on each call),
+- and lets the submitter observe whether the decrypt succeeded, through its
+  response, its status, its timing or what it does next.
+
+Such a service is a _partitioning oracle_. One query no longer asks "is the
+passphrase this guess?" but "is the passphrase any of these k guesses?", so a
+rate limit of N queries becomes N × k guesses, and once a query succeeds, about
+log2(k) further queries narrow the k candidates down to one. Success alone is the
+signal; nothing has to name the password. `decryptText` does not fail on such a
+decrypt either: the recovered bytes are almost never valid UTF-8, and the
+decoder substitutes U+FFFD instead of throwing, so "no exception" is the signal
+there.
+
+**What the header adds, and what floors change.** The blob also names its own
+KDF cost, and without a floor it can name the minimum given in the previous
+subsection, so the attacker derives the k candidate keys offline almost for
+free. A floor at your own cost makes each candidate cost them at least the
+floor's work (`memoryCost × timeCost`, or the PBKDF2 iteration count), though
+`minWork` still lets a header trade memory for passes. That raises the price of
+every query, but **each query still tests k candidates**. Ceilings and floors
+are cost controls; neither one is key commitment.
+
+**Where it applies.** Every format the decrypt methods accept: v1 on the async
+and the synchronous paths (the header is bound into the AAD, but the attacker
+writes the header), and v0 wherever `legacyMode` admits it. A v2 container
+limits it to at most three candidates per container, because the password
+unlocks a fixed-size wrapped data key rather than a body whose length the sender
+chooses; the container-specific error codes that follow a successful unwrap still
+make that small multiplier observable.
+
+**Bounding k.** k grows with the length of the blob. A service that knows the
+size of what it decrypts (a session token, a fixed-format record) can refuse
+anything longer before decrypting, which caps k at roughly the body length
+divided by 16. It does not bring k down to 1.
+
+A key-committing ciphertext format, under which a ciphertext authenticates under
+one key only, is under consideration (see [SECURITY.md](SECURITY.md)). Until a
+release ships one, item 1 of the deployment rule below is what makes the
+multiplier harmless.
+
+#### Deployment rule: a held passphrase facing untrusted input
+
+If a service decrypts input an attacker can submit, with a passphrase the
+service holds, apply all six of these. The first is the one that makes the
+multiplier harmless. The other five are defence in depth: neither alone nor
+together do they stop one query from testing k candidates.
+
+1. **A random passphrase of at least 128 bits, never a chosen one.** Against
+   2^128 possibilities, k guesses per query gives an attacker nothing usable.
+   Password validation is not an entropy check: the composition rule accepts
+   eight-character passwords that sit near the top of every guessing list.
+   Generate the passphrase once, store it as a secret (never in source), and
+   load it at start-up:
+
+   ```typescript
+   // Node: 22 characters from a 62-symbol alphabet, 22 × log2(62) ≈ 131 bits.
+   // Longer is fine; 21 characters would be ≈ 125 bits, below the rule.
+   import { generateRandomString } from '@hiprax/crypto';
+   const passphrase = generateRandomString(22);
+   ```
+
+   ```typescript
+   // Browser (generateRandomString is Node-only): 32 random bytes = 256 bits,
+   // written as 43 base64url characters.
+   import { bytesToBase64url } from '@hiprax/crypto';
+   const passphrase = bytesToBase64url(
+     crypto.getRandomValues(new Uint8Array(32))
+   );
+   ```
+
+   Both are at least 20 characters long, so both pass the passphrase rule of
+   [Password Requirements](#password-requirements) as a `defaultPassphrase`
+   without `skipPasswordValidation`.
+
+2. **Floors at the manager's own cost:** `minWork` equal to
+   `memoryCost × timeCost` (393,216 at the Node defaults) and
+   `minPbkdf2Iterations` equal to `pbkdf2Iterations` (600,000 by default). A
+   cheap header is then refused before any derivation, so every candidate costs
+   the attacker at least the floor's work. Ciphertext you produced earlier at a
+   lower cost is refused as well (data sealed at the browser's 32 MiB default,
+   for example): re-encrypt it before you set the floor.
+3. **`legacyMode: 'strict'`** (or `'reject'`). Under the default `'auto'`, a
+   malformed blob of 60 bytes or more is retried as headerless v0 and receives a
+   full derivation at your own fallback cost, unless parsing rejects its KDF
+   parameters as over the wire-format caps or a configured floor sits above that
+   fallback cost (both refuse it first). `'strict'` refuses malformed and headerless input
+   before deriving anything, so only a well-formed v1 header reaches the KDF and
+   the budget. It refuses legitimate v0 data too: re-encrypt any you
+   still hold first.
+4. **Rate limiting and concurrency control**, per client and overall, sized on
+   the understanding that each attempt may test k candidates. The
+   `boundedDecrypt` sketch under [What this does not buy you](#what-this-does-not-buy-you)
+   bounds concurrency; rate limiting is yours to add.
+5. **No externally visible difference between success and failure.** The
+   response, its status and shape, its timing, and anything the service does
+   next should not reveal whether a submitted blob authenticated, failed, or was
+   refused by policy; never return `CryptoError.code` or `CryptoError.message`.
+   Because a decrypt under a colliding candidate returns bytes nobody sealed,
+   validate the plaintext as strictly as your format allows and answer a
+   malformed one exactly as you answer a failed decrypt. This narrows the signal
+   rather than removing it, which is why item 1 does not depend on it.
+6. **A per-application `aad`.** The default, `'secure-crypto-tool-v2'`, is
+   shared by every application that keeps it, so a ciphertext sealed by any of
+   them under the same passphrase authenticates in all of them. Your own string
+   (for example `'example.com/session-token/v1'`) separates your ciphertext from
+   everyone else's. It is domain separation, not a secret: assume an attacker
+   knows it, and it does not reduce k. Choose it before you seal anything,
+   because changing it makes every existing ciphertext fail with
+   `DECRYPTION_FAILED`; for data already sealed under the default, keep a
+   manager with the old value for reading and re-encrypt.
+
+On Node, items 1, 2, 3 and 6 together look like this; items 4 and 5 live in your
+application, not in the manager:
+
+```typescript
+import { CryptoManager } from '@hiprax/crypto';
+
+// The >= 128-bit random passphrase from item 1, loaded from your secret store.
+const passphrase = process.env.TOKEN_PASSPHRASE;
+if (!passphrase) throw new Error('TOKEN_PASSPHRASE is not set');
+
+// This manager's own cost (the Node defaults, spelled out so the floors match).
+const memoryCost = 2 ** 17;
+const timeCost = 3;
+const pbkdf2Iterations = 600_000;
+
+const tokens = new CryptoManager({
+  memoryCost,
+  timeCost,
+  pbkdf2Iterations,
+  defaultPassphrase: passphrase,
+  aad: 'example.com/session-token/v1', // item 6
+  legacyMode: 'strict', // item 3
+  decryptKdfLimits: {
+    minWork: memoryCost * timeCost, // item 2
+    minPbkdf2Iterations: pbkdf2Iterations,
+  },
+});
+```
 
 ## 🛡️ Security Features
 
@@ -2011,7 +2183,7 @@ A cryptography library is only as useful as its honesty about what it does and d
 
 - **Confidentiality of plaintext** under a strong password, against a passive observer who captures the ciphertext at rest or in transit. Confidentiality is bounded by AES-256-GCM and the chosen KDF (Argon2id or PBKDF2-HMAC-SHA256 — see [Security Levels](#security-levels)).
 - **Ciphertext indistinguishability under chosen-plaintext attack (IND-CPA).** Each encryption draws a fresh 32-byte salt and a fresh 96-bit IV from the OS CSPRNG, so two encryptions of the same plaintext under the same password are distinct ciphertexts and cannot be correlated by an observer who has seen previous outputs. AES-256-GCM's underlying CTR-mode keystream provides the standard IND-CPA guarantee.
-- **Authenticity and integrity of ciphertext (including the v1 header).** AES-256-GCM produces a 128-bit authentication tag covering the salt, IV, ciphertext body, and AAD. As of v1.1.0 the AAD bound to v1 ciphertexts includes the configured AAD context string (`"secure-crypto-tool-v2"` by default) **concatenated with the verbatim 22 bytes of the v1 header** — so any single-bit modification to the ciphertext, salt, IV, header (including the reserved-byte regions inside the KDF parameter block), or AAD context causes `decrypt*` to fail with `DECRYPTION_FAILED` rather than return wrong plaintext. v0 (legacy) ciphertexts use just the AAD context string for AAD, since they have no header to bind. v1 ciphertexts produced by v1.0.0 (which pre-dates the header binding) can be decrypted by setting the constructor option `legacyHeaderAad: true` — see [Migration: v1.0.0 → v1.1.0](#migration-v100--v110) below.
+- **Authenticity and integrity of ciphertext (including the v1 header).** AES-256-GCM produces a 128-bit authentication tag covering the salt, IV, ciphertext body, and AAD. As of v1.1.0 the AAD bound to v1 ciphertexts includes the configured AAD context string (`"secure-crypto-tool-v2"` by default) **concatenated with the verbatim 22 bytes of the v1 header** — so any single-bit modification to the ciphertext, salt, IV, header (including the reserved-byte regions inside the KDF parameter block), or AAD context causes `decrypt*` to fail with `DECRYPTION_FAILED` rather than return wrong plaintext. v0 (legacy) ciphertexts use just the AAD context string for AAD, since they have no header to bind. v1 ciphertexts produced by v1.0.0 (which pre-dates the header binding) can be decrypted by setting the constructor option `legacyHeaderAad: true` — see [Migration: v1.0.0 → v1.1.0](#migration-v100--v110) below. Authenticity is relative to the key that verifies: AES-GCM is not key-committing, so a ciphertext an attacker _builds_, rather than modifies from a genuine one, can authenticate under several candidate passwords at once. That matters to a service that decrypts attacker-supplied input with a passphrase it holds; see [AES-GCM is not key-committing](#aes-gcm-is-not-key-committing) and the deployment rule after it.
 - **DoS protection against attacker-controlled KDF cost, in two layers.** The header of a ciphertext carries the KDF parameters that produced it, and those bytes are unauthenticated at the moment they are read — the GCM tag covering them cannot be checked until a key has been derived, which is the expensive step they control. **Layer one, the wire-format caps:** `parseHeader` refuses `memoryCost > 2^22` (4 GiB), `timeCost > 100`, `parallelism > 64`, or PBKDF2 `iterations > 10_000_000` with `CryptoError(INVALID_INPUT, 'KDF_PARAMS_OUT_OF_BOUNDS')`. These bound what the format can _express_, and they apply to `inspectHeader` too, so tooling sees the same bounded values as decrypt. **Layer two, the per-instance decrypt budget** (`decryptKdfLimits`, added in 1.8.0): what _this process_ is willing to spend before it knows the ciphertext is genuine, defaulting to 512 MiB / `2^22` KiB-passes on Node and tighter in the browser. Both layers reject before any key derivation, so a malicious ~100-byte ciphertext cannot pin gigabytes of RAM or burn minutes of CPU. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext) for what the second layer does and does not buy — in particular, the synchronous PBKDF2 paths remain unsuitable for untrusted input.
 - **Format integrity.** The v1 ciphertext header (`HPCR` magic + version + KDF id + KDF params) is parsed with explicit length checks and bounded numeric ranges; malformed input surfaces as `CryptoError` with a specific code (`TRUNCATED_HEADER`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`, `UNSUPPORTED_VERSION`, etc.) rather than a crash, infinite loop, or out-of-bounds read. See [Ciphertext Format (v1)](#ciphertext-format-v1).
 - **Path traversal in the file APIs (syntactic).** `validatePath` rejects null bytes, ASCII control characters (`< 0x20` or `0x7F`), Windows-illegal characters, and literal `..` segments after `path.normalize`. The optional `allowedRoot` option performs a segment-aware resolved-prefix containment check so within-drive cross-traversal (e.g. `C:\\Users\\..\\Windows` against `allowedRoot: 'C:\\Users'`) is caught even though `path.normalize` collapses the `..` to a clean string. `sanitizeFilename` neutralises literal `..` sequences and preserves the file extension when truncating to 255 chars.

@@ -1151,9 +1151,12 @@ export abstract class CryptoCore {
    * this path will honour, and a message claiming otherwise would misdiagnose
    * the most common case (a ciphertext handed to the wrong sync/async method).
    *
-   * Together with {@link assertDecryptKdfPolicy} this delivers the complete
-   * invariant the option promises: **every** derivation this manager performs
-   * costs at least the floor.
+   * Together with {@link assertDecryptKdfPolicy} this delivers the invariant
+   * the option promises, which is per DERIVATION: **every** derivation this
+   * manager performs costs at least the floor. It is not an invariant per
+   * password guess: AES-GCM is not key-committing, so one crafted ciphertext
+   * can authenticate under several candidate passwords and a single derivation
+   * can answer for all of them (README "AES-GCM is not key-committing").
    *
    * Called from the same position as its counterpart, OUTSIDE the `legacyMode`
    * header-parse `try`/`catch`, so `'auto'` cannot swallow it. It needs no

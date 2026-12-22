@@ -38,6 +38,20 @@
   installation. `cross-spawn` is the one package named here that is also installed with the optional
   `argon2`. A fresh install already gets the fixed 7.1.2; if your own lockfile still holds an older 7.x,
   `npm audit fix` updates it. The flaw affects Windows only.
+- **Documented that AES-GCM is not key-committing, and the deployment rule for a service that decrypts
+  untrusted input with a passphrase it holds** (`README.md`, `SECURITY.md`, and a documentation
+  comment in `src/core.ts` that ships in the type declarations). One crafted ciphertext can
+  authenticate under several candidate passwords at once, so such a service, if it reveals whether a
+  decrypt succeeded, answers several guesses per query. The README's "Decrypting untrusted ciphertext"
+  gains the subsections "AES-GCM is not key-committing" and "Deployment rule: a held passphrase facing
+  untrusted input": a random passphrase of at least 128 bits (with Node and browser recipes), floors at
+  the manager's own cost, `legacyMode: 'strict'`, rate limiting, no visible difference between success
+  and failure, and a per-application `aad`. The floors subsection no longer calls its guarantee complete:
+  a floor bounds the cost of each derivation, not the number of passwords one query tests, and the
+  subsection now names the cheapest header (Argon2id `m = 8`, `t = 1`, `p = 1`; a single PBKDF2
+  iteration on the synchronous paths). `SECURITY.md` "Scope" lists this as an in-scope construction
+  property and reconciles it with the weak-password and primitive-attack exclusions; a key-committing
+  format is under consideration. **No executable code, default or wire byte changes.**
 
 ## [1.9.1] - 2026-09-28
 

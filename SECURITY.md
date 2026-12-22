@@ -109,6 +109,21 @@ treated as security incidents:
   wire-format caps together with the per-instance `decryptKdfLimits` budget.
   This is distinct from the large-input exclusion below: the concern is
   amplification relative to input size, not cost proportional to it.
+- **Guessing amplification from the construction.** AES-GCM is not
+  key-committing: one crafted ciphertext can authenticate under several
+  candidate passwords at once, so a service that decrypts attacker-supplied
+  input with a passphrase it holds, and reveals whether the decrypt succeeded,
+  answers several guesses per query (a partitioning oracle; Len, Grubbs and
+  Ristenpart, USENIX Security 2021). This is a property of the construction this
+  library composes, not of any particular password, and it is **in scope**.
+  This property is already acknowledged and needs no new report; what is
+  treated as a security issue is a way to test more passwords per query or per
+  derivation than this property allows, or to bring the cost of a guess below
+  this library's configured KDF policy. Today it is mitigated by documentation:
+  the README sections "AES-GCM is not key-committing" and "Deployment rule: a held
+  passphrase facing untrusted input" give the rule, whose first item, a random
+  passphrase of at least 128 bits, is the one that makes the multiplier
+  harmless. A key-committing ciphertext format is under consideration.
 - **Path traversal in the file APIs.** Any path that lets an attacker-supplied
   string write outside the intended directory tree, beyond the documented
   syntactic guarantees of `validatePath`.
@@ -159,13 +174,20 @@ just through the normal channel:
   library validates password strength on encryption (see README "Password
   Requirements"), but if a caller bypasses that or chooses a weak password,
   the resulting ciphertext is no stronger than the password. This is a
-  limitation of the underlying construction, not a bug.
+  limitation of the underlying construction, not a bug. The exclusion covers
+  guessing one password per attempt at the cost the configured KDF policy
+  intends; a way to test several passwords with one attempt, such as the AEAD
+  non-commitment described under Scope, is not a weak-password report and stays
+  in scope.
 - **Theoretical attacks against AES-256-GCM, Argon2id, or PBKDF2-HMAC-SHA256
   themselves.** If a generic break of one of these primitives is published,
   we will respond. Generic "quantum computers will eventually break this"
   reports are answered by the documented
   [post-quantum posture](#post-quantum-posture) below and are not actionable
-  unless they present a concrete new attack that invalidates it.
+  unless they present a concrete new attack that invalidates it. Known
+  properties of these primitives that this library's composition exposes, such
+  as AES-GCM's lack of key commitment, are not covered by this exclusion; see
+  Scope.
 - **Missing best-practice hardening that has no documented impact** (e.g.
   "the library should also support XChaCha20"). File those as feature
   requests through GitHub Issues.
@@ -328,6 +350,10 @@ please call that out explicitly in the report.
   re-verified on decrypt (`CONTAINER_INTEGRITY_FAILED` on mismatch). It does
   not touch the v0/v1 paths and each format rejects the other's blobs.
 - **AAD**: `"secure-crypto-tool-v2"` by default, configurable per instance.
+  The default is shared by every application that keeps it, so a service that
+  decrypts untrusted input should set its own (README "Deployment rule: a held
+  passphrase facing untrusted input"); it separates applications, but it is
+  not a secret and does not provide key commitment.
 - **Argon2id providers** (async paths, Node build): three, tried in a fixed
   order — the optional native [`argon2`](https://www.npmjs.com/package/argon2)
   addon, then Node's own `crypto.argon2` (built into the runtime from **Node

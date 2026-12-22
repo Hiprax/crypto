@@ -35,8 +35,9 @@
  *      password instead of silently using the held one, on all six methods.
  *   8. With `strictEncoding`, `decryptText` opens the exact string that encrypting
  *      produced and refuses the same ciphertext written in another way.
- *   9. A header of version 0x03 (the key-committing format) is parsed and reported,
- *      and no method decrypts such a blob.
+ *   9. Format v3, the key-committing one: every committed Node-produced vector
+ *      (`fixtures/node-vectors-v3.json`) opens here, what this build writes round-trips,
+ *      a changed commitment is refused, and `requireKeyCommitment` keeps v1 out.
  *  10. The HMAC-SHA-256 of the web engine gives the published values in a real
  *      browser. The engine is not exported, so it is imported from its own file.
  *
@@ -71,6 +72,7 @@ import {
 import { webEngine } from '../../../dist/engine.web.js';
 // Committed Node-produced golden vectors. Bundled by Vite as a JSON module.
 import nodeVectors from '../fixtures/node-vectors.json';
+import nodeVectorsV3 from '../fixtures/node-vectors-v3.json';
 
 // Test-only low-cost Argon2id profile — shared with the Node suite and the
 // fixture generator (`memoryCost = 2**14` KiB = 16 MiB, t=1, p=1) so browser
@@ -121,6 +123,10 @@ interface NodeVectorsFixture {
 
 // The JSON import is typed loosely by the bundler; assert the shape we rely on.
 const fixture = nodeVectors as unknown as NodeVectorsFixture;
+/** Goldens of format v3. `aad` is given where it is not the default. */
+const v3Vectors = nodeVectorsV3.vectors as ReadonlyArray<
+  NodeVector & { aad?: string }
+>;
 
 /** Pure byte-equality (no `Buffer` — this runs in the browser). */
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -513,8 +519,82 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
     });
   });
 
-  describe('header version 0x03', () => {
-    it('is parsed and inspected, and a blob that carries it is not decrypted', async () => {
+  describe('format v3 (key-committing)', () => {
+    const committing = new CryptoManager({ ...LOW_COST, keyCommitment: true });
+    const requiring = new CryptoManager({
+      ...LOW_COST,
+      keyCommitment: true,
+      requireKeyCommitment: true,
+    });
+
+    it('the fixture has all its vectors', () => {
+      expect(v3Vectors).toHaveLength(6);
+    });
+
+    for (const vector of v3Vectors) {
+      it(`opens Node-produced golden: ${vector.description}`, async () => {
+        const context = vector.aad === undefined ? {} : { aad: vector.aad };
+        const reader = new CryptoManager({
+          ...LOW_COST,
+          ...context,
+          keyCommitment: true,
+          requireKeyCommitment: true,
+        });
+        expect(reader.inspectHeader(vector.ciphertext)?.version).toBe(3);
+        expect(
+          await reader.decryptText(vector.ciphertext, vector.password)
+        ).toBe(vector.plaintext);
+        await expect(
+          reader.decryptText(vector.ciphertext, WRONG_PASSWORD)
+        ).rejects.toMatchObject({
+          type: CryptoErrorType.DECRYPTION_FAILED,
+          code: 'DECRYPTION_FAILED',
+        });
+      });
+    }
+
+    it('writes v3 with keyCommitment and opens it with or without the option', async () => {
+      for (const length of [0, 1, 16, 17, 5000]) {
+        const plain = fillerBytes(length);
+        const blob = await committing.encryptBytes(plain, PASSWORD);
+        expect(blob[4]).toBe(FORMAT_VERSION_COMMITTED);
+        expect(blob).toHaveLength(114 + length);
+        for (const reader of [committing, requiring, cm]) {
+          expect(
+            bytesEqual(await reader.decryptBytes(blob, PASSWORD), plain)
+          ).toBe(true);
+        }
+      }
+    });
+
+    it('refuses a changed commitment, tag or ciphertext', async () => {
+      const blob = await committing.encryptBytes(fillerBytes(20), PASSWORD);
+      for (const offset of [66, 97, 98, 113, 114, 133]) {
+        const changed = Uint8Array.from(blob);
+        changed[offset] = (changed[offset] ?? 0) ^ 1;
+        await expect(
+          committing.decryptBytes(changed, PASSWORD)
+        ).rejects.toMatchObject({
+          type: CryptoErrorType.DECRYPTION_FAILED,
+          code: 'DECRYPTION_FAILED',
+        });
+      }
+    });
+
+    it('requireKeyCommitment refuses the v1 goldens, which open without it', async () => {
+      const vector = fixture.vectors[1] as NodeVector;
+      expect(
+        await committing.decryptText(vector.ciphertext, vector.password)
+      ).toBe(vector.plaintext);
+      await expect(
+        requiring.decryptText(vector.ciphertext, vector.password)
+      ).rejects.toMatchObject({
+        type: CryptoErrorType.INVALID_INPUT,
+        code: 'KEY_COMMITMENT_REQUIRED',
+      });
+    });
+
+    it('a v1 ciphertext relabelled as v3 is inspected as v3 and not opened', async () => {
       const params = { kind: 'argon2id', ...LOW_COST } as const;
       const header = packHeader(
         KDF_ID_ARGON2ID,
@@ -529,12 +609,12 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
       // method that ignored it would open the result.
       const unbound = { ...LOW_COST, legacyHeaderAad: true };
       const blob = await new CryptoManager(unbound).encryptBytes(
-        utf8Encode('labelled v3'),
+        utf8Encode('labelled v3, and long enough to hold a commitment'),
         PASSWORD
       );
       const strict = new CryptoManager({ ...unbound, legacyMode: 'strict' });
       expect(utf8Decode(await strict.decryptBytes(blob, PASSWORD))).toBe(
-        'labelled v3'
+        'labelled v3, and long enough to hold a commitment'
       );
       blob[4] = FORMAT_VERSION_COMMITTED;
       for (const run of [
@@ -544,7 +624,7 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
       ]) {
         await expect(run()).rejects.toMatchObject({
           type: CryptoErrorType.DECRYPTION_FAILED,
-          code: 'UNSUPPORTED_VERSION',
+          code: 'DECRYPTION_FAILED',
         });
       }
     });

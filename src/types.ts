@@ -8,7 +8,7 @@
  * - `'strict'` — reject v0 ciphertexts (error code `LEGACY_FORMAT_REJECTED`).
  * - `'reject'` — reject v0 ciphertexts (error code `UNSUPPORTED_FORMAT`).
  *
- * Encryption always produces v1 output regardless of this option.
+ * This option has no effect on the format of new ciphertexts.
  */
 export type LegacyMode = 'auto' | 'strict' | 'reject';
 
@@ -225,8 +225,8 @@ export interface CryptoManagerOptions {
   defaultPassphrase?: string;
   /**
    * Controls how legacy (pre-v1) ciphertexts are handled during decryption.
-   * Defaults to `'auto'` (accept and decrypt). New ciphertexts are always
-   * produced in v1 format regardless of this setting.
+   * Defaults to `'auto'` (accept and decrypt). It has no effect on the format of
+   * new ciphertexts.
    */
   legacyMode?: LegacyMode;
   /**
@@ -314,6 +314,41 @@ export interface CryptoManagerOptions {
    *   `inspectHeader` always requires the exact form.
    */
   strictEncoding?: boolean;
+  /**
+   * If `true`, `encryptBytes` and `encryptText` write the key-committing format
+   * v3 (`FORMAT_VERSION_COMMITTED`): 32 bytes longer, and it opens under one
+   * password only. Defaults to `false`, which writes v1.
+   *
+   * AES-GCM alone does not commit to its key. Someone who knows two passwords can
+   * build a v1 ciphertext that opens under both, and so test two guesses with one
+   * decryption attempt. See {@link requireKeyCommitment}, the option that keeps
+   * such a ciphertext out.
+   *
+   * Every manager opens v3, with or without this option. Version 1.9.1 of this
+   * library and older ones do not: upgrade every reader first.
+   *
+   * **The synchronous methods and the file methods do not support v3 yet.** They
+   * go on writing v1 and refuse a v3 ciphertext. Containers have a format of their
+   * own, which this option does not change.
+   */
+  keyCommitment?: boolean;
+  /**
+   * If `true`, `decryptBytes` and `decryptText` open only v3 ciphertexts and refuse
+   * everything else before a key is derived, normally with
+   * `KEY_COMMITMENT_REQUIRED` (`legacyMode` `'strict'` and `'reject'` keep their own
+   * code for input without a readable header).
+   * Defaults to `false`. Needs `keyCommitment: true`, so that the manager can open
+   * what it writes; otherwise the constructor throws
+   * `INVALID_KEY_COMMITMENT_OPTIONS`.
+   *
+   * Set it on a manager that decrypts input from strangers. `keyCommitment` alone
+   * does not protect it, because a stranger can still send v1. Encrypt stored v1
+   * data again before you turn it on.
+   *
+   * **The synchronous methods, the file methods and `decryptContainer` do not
+   * apply it.** Do not give them such input in the belief that they do.
+   */
+  requireKeyCommitment?: boolean;
   /**
    * Ceilings (and optional floors) on the KDF cost this manager will honour
    * from a ciphertext's own header when decrypting. See
@@ -535,8 +570,9 @@ export enum CryptoErrorType {
  * When the library turns another error into a `CryptoError` (a system error, an
  * OpenSSL or Web Crypto error, a failure of an Argon2 package), `cause` holds
  * the original, so `(error.cause as { code?: string } | undefined)?.code` tells
- * `ENOSPC` from `EACCES`. It is absent when the library itself found the problem. It is not
- * enumerable, so `JSON.stringify` leaves it out, but `console.log` and many
+ * `ENOSPC` from `EACCES`. It is absent when the library itself found the problem, and
+ * always when a v3 ciphertext fails to authenticate, because it would tell that the
+ * password was right. It is not enumerable, so `JSON.stringify` leaves it out, but `console.log` and many
  * loggers print it, with its stack.
  */
 export class CryptoError extends Error {

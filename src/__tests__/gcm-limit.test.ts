@@ -76,6 +76,7 @@ import {
   assertGcmPlaintextLimit,
 } from '../format-core';
 import { CryptoManager } from '../crypto-manager';
+import { nodeEngine } from '../engine.node';
 import { CryptoError, CryptoErrorType } from '../types';
 
 /**
@@ -269,6 +270,33 @@ describe('in-memory AES-GCM entry points refuse an oversized payload', () => {
     );
     expectGcmRefusal(error, CryptoError, CryptoErrorType);
     expect(decipherSpy).not.toHaveBeenCalled();
+  });
+
+  it('decryptBytes allows for the longer front of a v3 ciphertext', async () => {
+    // 22 + 32 + 12 + 32 + 16 bytes come before the ciphertext, 32 more than in v1.
+    const cm = new CryptoManager({ ...LOW_COST, keyCommitment: true });
+    const real = await cm.encryptBytes(new Uint8Array([9, 9, 9]), PASSWORD);
+    const kdf = jest.spyOn(nodeEngine, 'deriveArgon2id');
+
+    const error = await captureThrow(() =>
+      cm.decryptBytes(
+        withFakedLength(real, MAX_GCM_PLAINTEXT_BYTES + 1 + 114),
+        PASSWORD
+      )
+    );
+    expectGcmRefusal(error, CryptoError, CryptoErrorType);
+    expect(kdf).not.toHaveBeenCalled();
+
+    // One byte less is the largest ciphertext there can be. The bytes behind the
+    // faked length do not exist, so that call ends here instead of decrypting.
+    kdf.mockRejectedValueOnce(new Error('past the length check'));
+    const atLimit = await captureThrow(() =>
+      cm.decryptBytes(
+        withFakedLength(real, MAX_GCM_PLAINTEXT_BYTES + 114),
+        PASSWORD
+      )
+    );
+    expect(atLimit).toMatchObject({ code: 'KEY_DERIVATION_FAILED' });
   });
 
   it('encryptData refuses without constructing a cipher, and keeps the typed code', () => {

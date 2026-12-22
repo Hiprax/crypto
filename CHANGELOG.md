@@ -9,6 +9,7 @@
   error, an OpenSSL or Web Crypto error or a failure inside an Argon2 package becomes a `CryptoError`, the original is
   now available, so `error.cause.code` tells a full disk (`ENOSPC`) from a missing permission (`EACCES`). The
   constructor takes it as an optional fourth argument, `{ cause }`. Types, codes and messages do not change.
+  A v3 ciphertext (see `keyCommitment` below) that fails to authenticate has no `cause`, on purpose.
   `JSON.stringify` leaves `cause` out, but `console.log` and many loggers print it, with file paths and a stack trace.
 - **New error code `INVALID_RETRY_CONFIG`** (`src/utils.ts`), type `INVALID_INPUT`: see `retryWithBackoff` below.
 - **New option `strictEncoding`: accept a ciphertext string only in the exact form that encrypting produced**
@@ -21,22 +22,39 @@
   refuse such a string with `INVALID_BASE64URL` before deriving a key. A value that is not a boolean is refused with the
   new code `INVALID_STRICT_ENCODING` (type `INVALID_INPUT`). Text encrypted by version 0.9.0 or older is standard
   base64: convert it once before you turn the option on. `README.md` says how, and lists the other limits.
-- **The header helpers know version `0x03`, a key-committing format** (`src/format-core.ts`, `src/format.ts`,
+- **New options `keyCommitment` and `requireKeyCommitment`: ciphertexts that open under one password only**
+  (`src/types.ts`, `src/core.ts`, `src/format-core.ts`, `README.md`, `SECURITY.md`, `scripts/gen-node-vectors-v3.mjs`,
+  `src/__tests__/key-commitment.test.ts`, `src/__tests__/fixtures/node-vectors-v3.json`,
+  `src/__tests__/format-v3-snapshot.test.ts` and its snapshot, `src/__tests__/format-version-dispatch.test.ts`,
+  `src/__tests__/interop.test.ts`, `src/__tests__/option-pollution.test.ts`, `src/__tests__/secret-hygiene.test.ts`,
+  `src/__tests__/gcm-limit.test.ts`, `src/__tests__/browser/interop.browser.test.ts`). AES-GCM does not commit to its
+  key, so someone who knows several candidate passwords can build one ciphertext that opens under all of them and test
+  several guesses with one attempt. With `keyCommitment: true`, `encryptText` and `encryptBytes` write the new format
+  v3, which is 32 bytes longer and carries a commitment to its key. With `requireKeyCommitment: true` as well,
+  `decryptText` and `decryptBytes` refuse everything else before deriving a key, normally with the new code
+  `KEY_COMMITMENT_REQUIRED`. A service that decrypts input from strangers needs both. Both are off by default, and what the methods write by
+  default does not change.
+  **Only these four methods support v3 so far.** The synchronous methods, the file methods and containers do not apply
+  either option. Every manager of this version opens v3, version 1.9.1 and older ones cannot: upgrade every reader
+  before you turn `keyCommitment` on. Two more new codes, both of type `INVALID_INPUT` like the first:
+  `INVALID_KEY_COMMITMENT` for a value that is not a boolean, and `INVALID_KEY_COMMITMENT_OPTIONS` for
+  `requireKeyCommitment` without `keyCommitment`.
+- **The header helpers know version `0x03`, the key-committing format** (`src/format-core.ts`, `src/format.ts`,
   `src/core.ts`, `src/crypto-manager.ts`, `README.md`, `SECURITY.md`, `src/__tests__/format-core.test.ts`,
   `src/__tests__/format-fuzz.test.ts`, `src/__tests__/format-v3-snapshot.test.ts` and its snapshot,
   `src/__tests__/format-version-dispatch.test.ts`, `src/__tests__/esm-smoke.test.ts`,
   `src/__tests__/browser/interop.browser.test.ts`). `parseHeader` and `inspectHeader` return such a header with
   `version: 3` instead of throwing `UNSUPPORTED_VERSION`, `packHeader` takes the version as an optional third argument
   (anything but `0x01` and `0x03` is refused with `UNSUPPORTED_VERSION`, type `INVALID_INPUT`), and both entry points
-  export the new constant `FORMAT_VERSION_COMMITTED`. **No method encrypts or decrypts this format yet**; what the
-  methods write does not change. The decrypt methods refuse a `0x03` ciphertext as before, with two differences: a header
-  that asks for more work than the format allows now gives `KDF_PARAMS_OUT_OF_BOUNDS`, and in `strict` and `reject`
-  mode a header that is also malformed reports what is wrong with it. If your code calls `parseHeader` or
+  export the new constant `FORMAT_VERSION_COMMITTED`. `decryptTextSync`, `decryptFile` and `decryptFileSync` refuse a
+  `0x03` ciphertext as before, with two differences: a header that asks for more work than the format allows now gives
+  `KDF_PARAMS_OUT_OF_BOUNDS`, and in `strict` and `reject` mode a header that is also malformed reports what is wrong
+  with it. If your code calls `parseHeader` or
   `inspectHeader` and takes every result for v1, check `version`.
 - **HMAC-SHA-256 in both engines** (`src/engine.ts`, `src/engine.node.ts`, `src/engine.web.ts`,
   `src/__tests__/engine-hmac.test.ts`, `src/__tests__/option-pollution.test.ts`,
-  `src/__tests__/browser/interop.browser.test.ts`). Internal groundwork for that format, checked against the values of
-  RFC 4231 and RFC 5869 in Node and in Chromium. Nothing public uses it yet.
+  `src/__tests__/browser/interop.browser.test.ts`). The key-committing format is built on it. Checked against the values
+  of RFC 4231 and RFC 5869 in Node and in Chromium.
 
 ### Changed
 
@@ -196,8 +214,8 @@
   a floor bounds the cost of each derivation, not the number of passwords one query tests, and the
   subsection now names the cheapest header (Argon2id `m = 8`, `t = 1`, `p = 1`; a single PBKDF2
   iteration on the synchronous paths). `SECURITY.md` "Scope" lists this as an in-scope construction
-  property and reconciles it with the weak-password and primitive-attack exclusions; a key-committing
-  format is under consideration. **No executable code, default or wire byte changes.**
+  property and reconciles it with the weak-password and primitive-attack exclusions; the
+  key-committing format is described under "Added". **No executable code, default or wire byte changes.**
 - **Options found only on `Object.prototype` are now ignored** (`src/core.ts`, `src/format-core.ts`,
   `src/utils.ts`, `src/crypto-manager.ts`, `src/codec.ts`, `src/engine.node.ts`, `src/engine.web.ts`). If
   other code in the application let an attacker write to `Object.prototype` (prototype pollution), options the

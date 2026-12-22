@@ -85,6 +85,8 @@ const MANAGER_KEYS = {
   skipPasswordValidation: true,
   legacyHeaderAad: true,
   strictEncoding: true,
+  keyCommitment: true,
+  requireKeyCommitment: true,
   decryptKdfLimits: true,
 } as const satisfies Record<keyof CryptoManagerOptions, true>;
 
@@ -245,7 +247,7 @@ type ManagerCases = {
   [K in keyof typeof MANAGER_KEYS]: {
     /** A VALID value that differs from the default: the dangerous kind. */
     poison: NonNullable<CryptoManagerOptions[K]>;
-    /** Builds a real manager and returns what this option governs. */
+    /** Builds a real manager and returns what this option governs, or a promise. */
     observe: (options: CryptoManagerOptions) => unknown;
   };
 };
@@ -334,6 +336,22 @@ const MANAGER_CASES: ManagerCases = {
       return outcome(() => manager.decryptTextSync(`${sealed}=`, PASSWORD));
     },
   },
+  keyCommitment: {
+    poison: true,
+    observe: async options => {
+      const manager = new CryptoManager(options);
+      return manager.inspectHeader(await manager.encryptText('x', PASSWORD));
+    },
+  },
+  requireKeyCommitment: {
+    poison: true,
+    // Alone it would be refused at construction, so its partner is a real option.
+    observe: async options => {
+      const manager = new CryptoManager({ ...options, keyCommitment: true });
+      const v1 = await new CryptoManager(CHEAP).encryptText('x', PASSWORD);
+      return outcomeAsync(() => manager.decryptText(v1, PASSWORD));
+    },
+  },
 };
 
 describe('CryptoManagerOptions inherited from Object.prototype', () => {
@@ -343,11 +361,11 @@ describe('CryptoManagerOptions inherited from Object.prototype', () => {
       const { poison, observe } = MANAGER_CASES[key];
       const base = without(CHEAP, key);
 
-      const clean = observe(base);
+      const clean = await observe(base);
       const polluted = await whilePolluted({ [key]: poison }, () =>
         observe(base)
       );
-      const configured = observe({ ...base, [key]: poison });
+      const configured = await observe({ ...base, [key]: poison });
 
       expect(polluted).toEqual(clean);
       expect(configured).not.toEqual(clean);
@@ -562,6 +580,8 @@ describe('Option objects that are not plain literals', () => {
       skipPasswordValidation: false,
       legacyHeaderAad: false,
       strictEncoding: false,
+      keyCommitment: true,
+      requireKeyCommitment: true,
       decryptKdfLimits: limits as DecryptKdfLimits,
     } satisfies Required<CryptoManagerOptions>);
 

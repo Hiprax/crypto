@@ -8,16 +8,27 @@
  *
  * Every layout is pinned twice. The literal in the test was written by hand from the
  * format's description, not copied from the output, so the snapshot cannot turn a
- * mistake into the specification.
+ * mistake into the specification. The commitment, tag and ciphertext were computed
+ * from that description with Python (`hmac` and `cryptography`), 2026-12-22.
  */
-import { describe, it, expect } from '@jest/globals';
-import {
+import { describe, it, expect, jest } from '@jest/globals';
+
+// The key does not depend on the password here, so that the layout does not depend
+// on Argon2id. Keys that are really derived are in `fixtures/node-vectors-v3.json`.
+jest.unstable_mockModule('argon2', () => ({
+  argon2id: 2,
+  hash: async (): Promise<Buffer> => Buffer.alloc(32, 0xcc),
+}));
+
+const { CryptoManager } = await import('../crypto-manager');
+const { nodeEngine } = await import('../engine.node');
+const {
   packHeader,
   parseHeader,
   HEADER_LENGTH,
   KDF_ID_ARGON2ID,
   KDF_ID_PBKDF2_SHA256,
-} from '../format';
+} = await import('../format');
 
 // `packHeader` with its third argument, so that this suite compiles, and fails for
 // the right reason, against a version of it that takes two.
@@ -71,5 +82,40 @@ describe('v3 header layout', () => {
       params,
       headerLen: HEADER_LENGTH,
     });
+  });
+});
+
+describe('v3 ciphertext layout', () => {
+  it('in memory: header, salt, IV, commitment, tag, ciphertext', async () => {
+    const random = jest
+      .spyOn(nodeEngine, 'randomBytes')
+      .mockImplementation(length =>
+        Buffer.alloc(length, length === 32 ? 0xaa : 0xbb)
+      );
+    const cm = new CryptoManager({
+      memoryCost: 2 ** 14,
+      timeCost: 1,
+      parallelism: 1,
+      keyCommitment: true,
+    });
+    const text = await cm.encryptText(
+      'snapshot-fixed-plaintext',
+      'SnapshotTestP@ssw0rd123!'
+    );
+    expect(random.mock.calls).toEqual([[32], [12]]);
+    random.mockRestore();
+
+    const bytes = Buffer.from(text, 'base64url').toString('hex');
+    expect(bytes).toBe(
+      [
+        '48504352030000004000000000010001000000000000', // header, as above
+        'aa'.repeat(32), // salt
+        'bb'.repeat(12), // IV
+        '1863204182fdee77f2c6ce6edc354a8b26cf15c4bb85e70fd76bce0f926bb8cf', // commitment
+        '60221a4901dc10d578b1fd8fc3175ef5', // tag
+        '6e24adb255537aaa11be3f302cb62544d1e4f6712377fbee', // ciphertext
+      ].join('')
+    );
+    expect(bytes).toMatchSnapshot();
   });
 });

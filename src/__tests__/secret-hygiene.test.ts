@@ -16,7 +16,9 @@
  *    `pbkdf2Sync` is spied on and still runs.
  *  - `createCipheriv` / `createDecipheriv` are spied on and still run. The spy
  *    records the options and the key, and every `update()` / `final()` input and
- *    output, each with a copy of what it held at that moment.
+ *    output, each with a copy of what it held at that moment. `createHmac` is
+ *    spied on for its key: in format v3 the derived key goes there, and the cipher
+ *    gets another one that is made from it.
  *  - The container keeps further copies (the digest of the plaintext, the file
  *    name). Those cases record every array made with `new Uint8Array` or
  *    `TextEncoder` and search them all for the secret, in both builds. A Node
@@ -236,6 +238,7 @@ async function withProvider<T>(
 
 const realCreateCipheriv = nodeCrypto.createCipheriv;
 const realCreateDecipheriv = nodeCrypto.createDecipheriv;
+const realCreateHmac = nodeCrypto.createHmac;
 const realPbkdf2Sync = nodeCrypto.pbkdf2Sync;
 
 type Transform = nodeCrypto.CipherGCM | nodeCrypto.DecipherGCM;
@@ -298,6 +301,12 @@ function installSpies(): void {
     record(decipher as nodeCrypto.DecipherGCM);
     return decipher;
   }) as unknown as typeof realCreateDecipheriv);
+  jest.spyOn(nodeCrypto, 'createHmac').mockImplementation(((
+    ...args: Parameters<typeof realCreateHmac>
+  ) => {
+    see(keys, 'HMAC key', args[1] as Uint8Array);
+    return realCreateHmac(...args);
+  }) as typeof realCreateHmac);
   jest.spyOn(nodeCrypto, 'pbkdf2Sync').mockImplementation(((
     ...args: Parameters<typeof realPbkdf2Sync>
   ) => {
@@ -345,7 +354,10 @@ const LOW_COST = {
 } as const;
 
 type NodeManager = InstanceType<typeof CryptoManager>;
-const newManager = (): NodeManager => new CryptoManager(LOW_COST);
+const newManager = (options: object = {}): NodeManager =>
+  new CryptoManager({ ...LOW_COST, ...options });
+/** Makes the in-memory async methods write format v3. */
+const V3 = { keyCommitment: true };
 
 let fileCount = 0;
 const newPath = (): string => path.join(TEST_DIR, `file-${(fileCount += 1)}`);
@@ -367,6 +379,8 @@ interface DecryptMethod {
   readonly name: string;
   /** `null`: the method derives no key; the caller supplies it. */
   readonly kdf: 'argon2id' | 'pbkdf2' | null;
+  /** Options of the manager, besides the costs. */
+  readonly options?: object;
   readonly seal: (cm: NodeManager) => Promise<Buffer>;
   /** Decrypt; resolve to the caller's own buffer, or null when there is none. */
   readonly open: (
@@ -377,6 +391,8 @@ interface DecryptMethod {
   readonly plaintext: Buffer;
   /** `update()` calls when it succeeds / is given a wrong key / is tampered. */
   readonly updates: readonly [number, number, number];
+  /** Keys handed to a cipher or a MAC, likewise, where it is not one per cipher. */
+  readonly keyUses?: readonly [number, number, number];
   /** The bytes given to `update()` belong to the caller, so they must survive. */
   readonly callerOwnsInput: boolean;
   readonly failureCode: string;
@@ -410,6 +426,38 @@ const DECRYPT_METHODS: readonly DecryptMethod[] = [
     open: (cm, sealed, password) => cm.decryptBytes(sealed, password),
     plaintext: PLAINTEXT_BYTES,
     updates: [1, 1, 1],
+    callerOwnsInput: true,
+    failureCode: 'DECRYPTION_FAILED',
+  },
+  {
+    name: 'decryptText of a v3 ciphertext',
+    kdf: 'argon2id',
+    options: V3,
+    seal: async (cm): Promise<Buffer> =>
+      Buffer.from(await cm.encryptText(PLAINTEXT, PASSWORD), 'base64url'),
+    open: async (cm, sealed, password): Promise<Uint8Array | null> => {
+      const text = await cm.decryptText(sealed.toString('base64url'), password);
+      expect(text).toBe(PLAINTEXT);
+      return null;
+    },
+    plaintext: PLAINTEXT_BYTES,
+    updates: [1, 0, 1],
+    // The derived key checks the commitment and gives the encryption key, which
+    // the cipher gets. A wrong password is noticed at the first of the three.
+    keyUses: [3, 1, 3],
+    callerOwnsInput: false,
+    failureCode: 'DECRYPTION_FAILED',
+  },
+  {
+    name: 'decryptBytes of a v3 ciphertext',
+    kdf: 'argon2id',
+    options: V3,
+    seal: async (cm): Promise<Buffer> =>
+      Buffer.from(await cm.encryptBytes(PLAINTEXT_BYTES, PASSWORD)),
+    open: (cm, sealed, password) => cm.decryptBytes(sealed, password),
+    plaintext: PLAINTEXT_BYTES,
+    updates: [1, 0, 1],
+    keyUses: [3, 1, 3],
     callerOwnsInput: true,
     failureCode: 'DECRYPTION_FAILED',
   },
@@ -524,12 +572,16 @@ async function failureOf(
 function expectNothingLeft(
   method: DecryptMethod,
   updates: number,
-  returned: Uint8Array | null
+  returned: Uint8Array | null,
+  keyUses?: number
 ): void {
   // Every list was really filled, with bytes that were not zero to begin with.
   expect(kdfOutputs).toHaveLength(method.kdf === null ? 0 : 1);
   expect(outputs).toHaveLength(updates);
   expect(inputs).toHaveLength(updates);
+  if (keyUses !== undefined) {
+    expect(keys).toHaveLength(keyUses);
+  }
   for (const seen of [...kdfOutputs, ...keys, ...inputs, ...outputs]) {
     expect({ [seen.label]: isZero(seen.held) }).toEqual({
       [seen.label]: false,
@@ -587,7 +639,7 @@ describe('a decrypt that returns', () => {
   it.each(DECRYPT_CASES)(
     '$title leaves no key and no plaintext behind, except the buffer it returns',
     async ({ method, provider }) => {
-      const cm = newManager();
+      const cm = newManager(method.options);
       const sealed = await method.seal(cm);
       installSpies();
 
@@ -595,7 +647,12 @@ describe('a decrypt that returns', () => {
         method.open(cm, sealed, PASSWORD)
       );
 
-      expectNothingLeft(method, method.updates[0], returned);
+      expectNothingLeft(
+        method,
+        method.updates[0],
+        returned,
+        method.keyUses?.[0]
+      );
       if (returned !== null) {
         // It is the decipher's own output, not a second copy of it...
         expect(returned === outputs.at(-1)?.buffer).toBe(true);
@@ -610,7 +667,7 @@ describe('a decrypt that fails', () => {
   it.each(DECRYPT_CASES)(
     '$title leaves nothing behind after a wrong password',
     async ({ method, provider }) => {
-      const cm = newManager();
+      const cm = newManager(method.options);
       const sealed = await method.seal(cm);
       installSpies();
 
@@ -622,14 +679,14 @@ describe('a decrypt that fails', () => {
         type: 'DECRYPTION_FAILED',
         code: method.failureCode,
       });
-      expectNothingLeft(method, method.updates[1], null);
+      expectNothingLeft(method, method.updates[1], null, method.keyUses?.[1]);
     }
   );
 
   it.each(DECRYPT_CASES)(
     '$title leaves nothing behind after the ciphertext was changed',
     async ({ method, provider }) => {
-      const cm = newManager();
+      const cm = newManager(method.options);
       const sealed = tampered(await method.seal(cm));
       installSpies();
 
@@ -641,7 +698,7 @@ describe('a decrypt that fails', () => {
         type: 'DECRYPTION_FAILED',
         code: method.failureCode,
       });
-      expectNothingLeft(method, method.updates[2], null);
+      expectNothingLeft(method, method.updates[2], null, method.keyUses?.[2]);
       // The right key was used, so what was wiped really was the plaintext.
       const recovered = outputs.at(-1)?.held ?? Buffer.alloc(0);
       expect(recovered.length).toBeGreaterThan(0);
@@ -820,6 +877,8 @@ describe('deriveKey', () => {
 interface EncryptMethod {
   readonly name: string;
   readonly provider: Provider | null;
+  /** Options of the manager, besides the costs. */
+  readonly options?: object;
   readonly run: (cm: NodeManager) => Promise<unknown>;
   /** Inputs of `update()`, by position, that belong to the caller. */
   readonly callerInputs: readonly number[];
@@ -837,6 +896,22 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
   {
     name: 'encryptBytes',
     provider: 'native',
+    run: cm => cm.encryptBytes(PLAINTEXT_BYTES, PASSWORD),
+    callerInputs: [0],
+    inputCount: 1,
+  },
+  {
+    name: 'encryptText in format v3',
+    provider: 'native',
+    options: V3,
+    run: cm => cm.encryptText(PLAINTEXT, PASSWORD),
+    callerInputs: [],
+    inputCount: 1,
+  },
+  {
+    name: 'encryptBytes in format v3',
+    provider: 'native',
+    options: V3,
     run: cm => cm.encryptBytes(PLAINTEXT_BYTES, PASSWORD),
     callerInputs: [0],
     inputCount: 1,
@@ -870,8 +945,8 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
 describe('an encrypt that returns', () => {
   it.each(ENCRYPT_METHODS)(
     '$name leaves no key and no copy of the plaintext behind',
-    async ({ provider, run, callerInputs, inputCount }) => {
-      const cm = newManager();
+    async ({ provider, options, run, callerInputs, inputCount }) => {
+      const cm = newManager(options);
       installSpies();
 
       await (provider === null
@@ -938,6 +1013,48 @@ describe('an encryptContainer that fails after the key derivation', () => {
       expect(PLAINTEXT_BYTES.equals(Buffer.from(PLAINTEXT, 'utf8'))).toBe(true);
     }
   );
+});
+
+describe('an encryptBytes in format v3 that fails', () => {
+  // The derived key is used twice, for the commitment and for the encryption key,
+  // and the encryption key once.
+  it.each([
+    ['computing the commitment', 1],
+    ['deriving the encryption key', 2],
+    ['encrypting', 3],
+  ])('while %s leaves no key behind', async (_step, step) => {
+    const cm = newManager(V3);
+    const failure = new Error('simulated failure');
+    installSpies();
+    if (step === 3) {
+      updateFailure = { call: 1, error: failure };
+    } else {
+      const realHmac = nodeEngine.hmacSha256;
+      let calls = 0;
+      jest.spyOn(nodeEngine, 'hmacSha256').mockImplementation((key, data) => {
+        calls += 1;
+        return calls === step ? Promise.reject(failure) : realHmac(key, data);
+      });
+    }
+
+    const error: unknown = await cm
+      .encryptBytes(PLAINTEXT_BYTES, PASSWORD)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      type: 'ENCRYPTION_FAILED',
+      code: 'ENCRYPTION_FAILED',
+      cause: failure,
+    });
+    // The key that was derived, and those that were handed on before the failure.
+    expect(kdfOutputs).toHaveLength(1);
+    expect(keys).toHaveLength(step === 3 ? 3 : step - 1);
+    for (const seen of [...kdfOutputs, ...keys]) {
+      expect(isZero(seen.held)).toBe(false);
+    }
+    expect(notZero(kdfOutputs, keys)).toEqual([]);
+    expect(PLAINTEXT_BYTES.toString('utf8')).toBe(PLAINTEXT);
+  });
 });
 
 describe('the async file methods', () => {
@@ -1012,7 +1129,62 @@ const BUILDS = [
     make: (): SharedManager => new BrowserCryptoManager(LOW_COST),
   },
 ] as const;
-type SharedManager = Pick<NodeManager, 'encryptContainer' | 'decryptContainer'>;
+type SharedManager = Pick<
+  NodeManager,
+  'encryptContainer' | 'decryptContainer' | 'encryptBytes' | 'decryptBytes'
+>;
+
+describe.each([
+  { build: 'Node', make: (): SharedManager => newManager(V3) },
+  {
+    build: 'browser',
+    make: (): SharedManager => new BrowserCryptoManager({ ...LOW_COST, ...V3 }),
+  },
+])('a v3 ciphertext in the $build build', ({ make }) => {
+  it('leaves no copy of the derived key or of the encryption key, whether it opens or not', async () => {
+    const cm = make();
+    const sealed = Buffer.from(
+      await cm.encryptBytes(PLAINTEXT_BYTES, PASSWORD)
+    );
+    const runs: Array<[string, () => Promise<unknown>]> = [
+      [
+        'encrypt',
+        (): Promise<unknown> => cm.encryptBytes(PLAINTEXT_BYTES, PASSWORD),
+      ],
+      ['decrypt', (): Promise<unknown> => cm.decryptBytes(sealed, PASSWORD)],
+      [
+        'wrong password',
+        (): Promise<unknown> => failureOf(() => cm.decryptBytes(sealed, WRONG)),
+      ],
+      [
+        'tampered',
+        (): Promise<unknown> =>
+          failureOf(() => cm.decryptBytes(tampered(sealed), PASSWORD)),
+      ],
+    ];
+    for (const [name, run] of runs) {
+      resetRecords();
+      const { made } = await arraysMadeBy(run);
+      const derived = kdfOutputs[0]?.held as Buffer;
+      const encryptionKey = realCreateHmac('sha256', derived)
+        .update('@hiprax/crypto v3 enc\x01')
+        .digest();
+      expect({
+        name,
+        derivations: kdfOutputs.length,
+        recorded: made.length > 0,
+        derived: holding(made, derived),
+        encryptionKey: holding(made, encryptionKey),
+      }).toEqual({
+        name,
+        derivations: 1,
+        recorded: true,
+        derived: 0,
+        encryptionKey: 0,
+      });
+    }
+  });
+});
 
 describe.each(BUILDS)('a container in the $build build', ({ make }) => {
   const digest = nodeCrypto

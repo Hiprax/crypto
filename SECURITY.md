@@ -86,7 +86,8 @@ treated as security incidents:
 - **Cryptographic correctness.** Wrong algorithm parameters, incorrect padding,
   authentication-tag verification bypasses, malleable ciphertexts, KDF usage
   bugs, or any deviation from the documented constructions (AES-256-GCM,
-  Argon2id, PBKDF2-HMAC-SHA256). That `decryptText` and `decryptTextSync`
+  Argon2id, PBKDF2-HMAC-SHA256, and the HMAC-SHA-256 key schedule of the v3
+  format). That `decryptText` and `decryptTextSync`
   accept the same ciphertext bytes written as different strings is documented
   behaviour; the `strictEncoding` option turns it off (see `README.md`, "One
   ciphertext, many strings").
@@ -122,11 +123,16 @@ treated as security incidents:
   This property is already acknowledged and needs no new report; what is
   treated as a security issue is a way to test more passwords per query or per
   derivation than this property allows, or to bring the cost of a guess below
-  this library's configured KDF policy. Today it is mitigated by documentation:
-  the README sections "AES-GCM is not key-committing" and "Deployment rule: a held
-  passphrase facing untrusted input" give the rule, whose first item, a random
-  passphrase of at least 128 bits, is the one that makes the multiplier
-  harmless. A key-committing ciphertext format is under consideration.
+  this library's configured KDF policy. For v0, v1 and containers it is
+  mitigated by documentation: the README sections "AES-GCM is not
+  key-committing" and "Deployment rule: a held passphrase facing untrusted
+  input" give the rule, whose first item, a random passphrase of at least
+  128 bits, is the one that makes the multiplier harmless. A manager created with `keyCommitment` and `requireKeyCommitment`
+  removes the multiplier from `decryptBytes` and `decryptText`: they then accept
+  only the key-committing format v3. A v3 ciphertext that opens under two
+  passwords, or an input that is not v3 and that these two methods decrypt all
+  the same, is a security issue. The synchronous methods, the file methods and
+  containers are not covered by these options.
 - **Path traversal in the file APIs.** Any path that lets an attacker-supplied
   string write outside the intended directory tree, beyond the documented
   syntactic guarantees of `validatePath`. That `decryptContainer` returns the
@@ -239,9 +245,8 @@ reports and audits can reference it directly.
    raised (or a KDF added) in a minor release while old ciphertexts remain
    decryptable; the header's version byte reserves a clean escape hatch
    should guidance ever require a cipher change — `0x01` is the v1
-   ciphertext, `0x02` the additive v2 container and `0x03` a key-committing
-   format that no method encrypts or decrypts yet, leaving `0x04` onward
-   free. No change of cipher is needed or foreseen.
+   ciphertext, `0x02` the additive v2 container and `0x03` the key-committing
+   v3 ciphertext, leaving `0x04` onward free. No change of cipher is needed or foreseen.
 5. **Hybrid PQC modes (ML-KEM/ML-DSA) are deliberately absent** because the
    library performs no key exchange and no signing; there is nothing to
    hybridize, and adding those primitives would add attack surface without
@@ -348,7 +353,8 @@ please call that out explicitly in the report.
   ciphertext decrypts anywhere that can afford its embedded `memoryCost`.
 - **Default PBKDF2 iterations** (sync paths, Node only): `600000`. Matches the
   OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256, still current in 2026.
-- **Ciphertext format**: v1 (22-byte versioned header with embedded KDF
+- **Ciphertext format**: v1, or v3 in the text and bytes methods with
+  `keyCommitment: true` (22-byte versioned header with embedded KDF
   parameters). Legacy v0 ciphertexts are accepted under
   `legacyMode: 'auto'` (the default) and rejected under `'strict'` /
   `'reject'`. The optional v2 **container** format (magic `HPCR`, version

@@ -1,5 +1,7 @@
 // Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
 
+exports[`v3 ciphertext layout in memory: header, salt, IV, commitment, tag, ciphertext 1`] = `"48504352030000004000000000010001000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbb1863204182fdee77f2c6ce6edc354a8b26cf15c4bb85e70fd76bce0f926bb8cf60221a4901dc10d578b1fd8fc3175ef56e24adb255537aaa11be3f302cb62544d1e4f6712377fbee"`;
+
 exports[`v3 header layout Argon2id 1`] = `"48504352030000020304000000050006000000000000"`;
 
 exports[`v3 header layout PBKDF2-SHA256 1`] = `"485043520301000927c0000000000000000000000000"`;

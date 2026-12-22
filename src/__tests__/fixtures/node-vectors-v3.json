@@ -1,0 +1,68 @@
+{
+  "_comment": "Golden vectors of format v3 (key-committing), produced by encryptText() of the Node build with keyCommitment: true. Both builds must open every one. Do not regenerate this file to make a test pass: a vector that no longer opens means that the format changed. `aad` is given where it is not the default. The costs are for tests only.",
+  "_generator": "scripts/gen-node-vectors-v3.mjs",
+  "_checked": "The generator assembled each ciphertext a second time from the description of the format with node:crypto, and the two were identical.",
+  "_version": "The version is what package.json said at the time. The format came after the published 1.9.1, which cannot read it.",
+  "generatedWith": {
+    "package": "@hiprax/crypto",
+    "version": "1.9.1",
+    "kdf": "argon2id"
+  },
+  "vectors": [
+    {
+      "description": "empty string (the shortest v3 ciphertext, 114 bytes)",
+      "password": "correct horse battery staple",
+      "plaintext": "",
+      "memoryCost": 16384,
+      "timeCost": 1,
+      "parallelism": 1,
+      "ciphertext": "SFBDUgMAAABAAAAAAAEAAQAAAAAAAC5P8t3i5eP1IygQ4ETUZnc02AVW4lbek_5mO1Rz4ui2ebqMVt2dSSo7q5EAxWH2jPTJfFsGdsdaYyVRrDNVRN4LkbRo7ijnQppOlxqb5m3TdAImpn8OiRTRdwDK"
+    },
+    {
+      "description": "exactly 16 bytes (AES block boundary)",
+      "password": "Tr0ub4dour&3xample!",
+      "plaintext": "exactly-sixteen!",
+      "memoryCost": 16384,
+      "timeCost": 1,
+      "parallelism": 1,
+      "ciphertext": "SFBDUgMAAABAAAAAAAEAAQAAAAAAAKT09FuUU3TxLY4uVVhGrhHgY18AZNrC421To8UM0R7QUhVapRIbCisXiP4v28wplzaJo1filxyF1CQXG9nEaZ6tSBiJqpZyE86v7d7GPnkTfTteSYUI8ua9R3L4i5tc6FYaNNyOLqwtIVGM3A"
+    },
+    {
+      "description": "multi-byte unicode in the plaintext and the password",
+      "password": "pässwörd — 世界 — long enough",
+      "plaintext": "café — 世界 — 🔐 — Ω≈ç√∫ — Здравствуй",
+      "memoryCost": 16384,
+      "timeCost": 1,
+      "parallelism": 1,
+      "ciphertext": "SFBDUgMAAABAAAAAAAEAAQAAAAAAAGeTnUfLJ_5LUOKQx7j-juHfxYWJXLKRcLXicxQHHqYCYYCOJmpovZYDQtPBjK-wnztgvvkGS0tt1BHGPrarWOki8iGqs6asiSFnUDiYAO0mke9zx7pQlsopxa6vrp_2y_v9ULiJcQ-Zj7hIBM8KbrWorc0BHywhl_sC6lI8b9RgRZksKUl03MPpVpX_LnSE8SU3mppeyyuD1pyeb95c8Ws"
+    },
+    {
+      "description": "long ascii (multi-block)",
+      "password": "correct horse battery staple",
+      "plaintext": "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. ",
+      "memoryCost": 16384,
+      "timeCost": 1,
+      "parallelism": 1,
+      "ciphertext": "SFBDUgMAAABAAAAAAAEAAQAAAAAAAOpqyxxPJYExecSV90XyhKsKSPFzHGj1rdCOFe8WLuIkI2EESFpP9IEP7Sj_3WNON_fl2yqiysuPnymv8ZhadRlXM7F48qtSd1kZPm8OF7trumsg3EXyHHhryRCMts2WdsPZgB1LYFNqc-w3JphRzQxmufi_MIZK6aTolEQg2Gcw5PXmlpbjliSXaPdJEBJipjkxtmL5MuFOVpcTtHo_VCx8NQ4R7QYzgJnIi4wVROtc6H_qs-e-2SzODrsvzrYlER8k1yBf2qzVg9ZV0ax1MJinQPUEMpz_KuwoXOiKAQmoXvV4Bxru6ETSBCf1XErP3tNLG27OI19noRf79QzE3QhDogLoO1cj8hTZRxLwt27nhlW6i1Kz0OwGGMCDeeQNsahjA8VizVnA3omfyrLYnVlmIr7uV8iYL1HDsuQcwHYJeFqS9OK9NZCnXJcoT3w96INu5z_XagpATaTLCEXuSHUmiGKxd9pPyExvVlqE7R_9wqLOQCkxbb_SIboLbDKG2j2R40B1iWAknzB7ydXm4xGOouggMXvnT5A3vZpp21KD5zGCybHecfcCN_shPEx39dS8p-HxrFm90_tkUyhMNaIhqzeWhufVmKHNHGizNi_M0mQ04_NW2264p1UMhgqkcGyV4Rcrko_1gqdA7_uYTvyLuIUQ1H-80mAyQbgvmCzGceQqvvLh_7v3PfdIB6DaAGVDfr7KTStCrZcDI3Y6mO-g8HlI5fHuT0P2NujXA24BcqElhQQnaEmWLQSbvWUJJVY4pqbVLlGLWJpTCn0uBrXGfmjKllk4X43n3-GOenjGxn47hKsXQF3D-ARw-NOJuaAVL-MtvUlkzXN5w4h-EfHnrziTjighc4JMkc0CDLuy9o-cke3KbfRf0bPIvReZ2gj6sdPtY3-mXj5Mqh_-wPxSXA91Fl0yJgX5vB7T-k4ppJHklVrg6iwaJ3bTI2Kxnxfu47QqrC9aDqRoML5Q52HN_4XFq4SxE-1Ecyq8vb9KKlDek3WNOTuf-92SuGeaX1JXaH-V5YoCNQEzwYm7m6yhgQRSDzI_D-hLrh5r-g6WEkhFLY_JCIoR9MPX1MSrAzTQAQUT4rkiGRxw1CK61DqIsIN-VneL6iVtZ238pPEszSliFWyiPiP9TACSqHgaRyaPYumEWpY4l6wVcS8SY44zM9Cubh-rMfwOTNIEe5kzNaWCbDRYu6JVJJKWDM9kQqbDjzzQeG_Jb3t80myMBOESphG2mTqtt9dvj8xydOHCDpVB8kCwaUMaqMCTgqTdTPBNY8WezdZS2UEpzZ4lwQCZIsmnmKaILZLSu2VYXh-_2hhhqPOhJqloZsaon4erf5ytmfG7c7OYxonN6aIjzY_mRMI4VMC0EyzC4Qhum8pHlKSswyzft0XngWyyyQCNT0Pqh_zB3QJHiCnt0aaSPCxG6XaK-Ojwpgf19fPkD_PjJFlPKbJ-ZcoIwsuqjFtsbX6sPgIzEysESxc_2jyBzc9OEWoHXRredsmuwQ6FluI67yOdzYReacxXC_3HYt4pjJlPWhErys1huYJwmX34hSMpQD2Br5wK50BI-VAHU_7j5795cnISxGY8I6JTVN-k23NKCYeF-pRPCvv2Ge1O7YIQUVtspYpPm2M8i3_YI3hU1xnOdBj8pAUONbQvD9qGqUw4cVFM6DZdQKbai0WBNreB3G-x7ovd7HTCaqajIWMcPLxvPKkXfTIBO3aA_8oN8IjGm0KoIwRA282OLme3p0rFBGI0Ur31xWptjeQKQ2hkR3xrdZC24ptGWfC1n9Nifxw5XB39awc3n6_lPu9X05ILOntogd-SQCy56ODiREjQ8lODWv__NuuybzXXy_I9CfBKnXKyV7ZCbYexYx4kD2WPgXiRYIf1T3ntqa7vIazY-5aIGUs0cMrpX182o64-rLrU5Vjj8G_9o9O-96su48DWlJWsIYTq_YF-pA71wI-V-ALN6v2-wKpALuyg0-i39YIkGUyoIWiSgmrxJ_fIIwvCl9lMdJbHf3GSpR0GBX0PWP4b7nYcUyfjFhFw-YMNN4dC3OiBYWgCumTBKdnN8ZQjdvbvKnYm72bSelmToHdgkR1mtQkCmDcMP2OXdsAOZgblaPbzWKmDewf_xSJRoZRuGQtnKSOHmtFQqgxoGhIk4Y5yUOutGCsK-9DmZnTPpw1POZCLxYKhoj3CXvQRwGtfJSCo45h5LLcnR05zCxAm6XrCtn4Qr_kW6iRBNiEBKvtqsxgKcHphsFworDiGHD6TKmd2d8LMyOLMoniNgPuXpbkvaibQ2XaB-G9YO0SKYZn_26PTrRETYBlN6ZULwyFMLBlWTeW7HuANVhJ_YB7Fm6Ztl3R8pySBmyU8eLGPFib0mdrfesc3RHa1OeuybkiKjRRwDf33-DdY46ArWjG2nTh5ZZDsw8MWyj_Naxbx78wIc4MAZRMQtNJZmWUcjIFOIRvlrPwdQUbvF6OvDweOicbqC0G3NP_8JMySd6IITgaopbFO9TAEMG_RcDqsl2Xyv1-O"
+    },
+    {
+      "description": "a context string (aad) of its own",
+      "password": "S3cure-Passphrase#2026",
+      "plaintext": "bound to another context",
+      "aad": "tenant-42 — ünïcode",
+      "memoryCost": 16384,
+      "timeCost": 1,
+      "parallelism": 1,
+      "ciphertext": "SFBDUgMAAABAAAAAAAEAAQAAAAAAALqmmCtvV-n-RuHIUZZIfYSZsotZWDYQX0ggnodsMUczWHpSEJdlZi3LZeb7AfTS4nyRh5DdPPa6vygjSnS65TL5G4l9dDOtkU95wvP7EICNETYEekDzALZViVMD4QP-a9xwlKqqVk3X600hY25C6508X4oy"
+    },
+    {
+      "description": "costs that differ in all three parameters",
+      "password": "correct horse battery staple",
+      "plaintext": "the header says how the key was derived",
+      "memoryCost": 1024,
+      "timeCost": 2,
+      "parallelism": 4,
+      "ciphertext": "SFBDUgMAAAAEAAAAAAIABAAAAAAAAHsdSm9IMjE-cXKpp0lqzQdosU6xFd2pG-rX2ThPvdn7wXSkd2fTebt_FWufAv2NkDm0UQdPnstMS7vhcxoNIdLT49f_XCfd9bnJQxGRdxM1iAmfTje3se8swblosOoR37Wqp6YvOvQbPB4aeKhLI9u6E3bUg1LK8-CODx_szjcaYtQ3"
+    }
+  ]
+}

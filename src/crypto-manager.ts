@@ -84,6 +84,61 @@ export { CONTAINER_VERSION } from './core.js';
 const PROGRESS_THROW: unique symbol = Symbol('PROGRESS_THROW');
 
 /**
+ * Refuse to go on when `pipeline()` reports success although the cipher still
+ * holds output nobody has read. Node decides that a stream is done partly from
+ * properties it looks up on its own objects, so an inherited `readable: false`
+ * makes it stop waiting (measured on Node 24.22.3): the file would end up
+ * truncated and the call would still succeed.
+ */
+function assertStreamDrained(stream: {
+  readonly readableEnded: boolean;
+}): void {
+  if (!stream.readableEnded) {
+    throw new Error('The stream ended before all of its data was written');
+  }
+}
+
+/**
+ * Every setting Node reads from a file stream's options object, as an own
+ * `undefined`, which means "use the default".
+ *
+ * Node looks each of these up on the object it is given, so a value planted on
+ * `Object.prototype` elsewhere in the process would otherwise count as ours: an
+ * inherited `encoding` makes `encryptFile` seal the wrong bytes and report
+ * success (it later decrypts to other content), and an inherited `fd` sends
+ * decrypted plaintext to another open file. An own key ends the lookup. Spread
+ * this FIRST into the options of every stream opened here, and give `mkdir` its
+ * `mode` and `pipeline` its `signal` the same way. Several names are missing
+ * from Node's type declarations; the list was measured, not read from them. Two
+ * are left out: `flags`, which the write streams set and a stream on an open
+ * handle ignores, and `decodeStrings`, which Node sets itself.
+ */
+const NO_INHERITED_STREAM_OPTIONS = Object.freeze({
+  autoClose: undefined,
+  autoDestroy: undefined,
+  captureRejections: undefined,
+  construct: undefined,
+  defaultEncoding: undefined,
+  destroy: undefined,
+  emitClose: undefined,
+  encoding: undefined,
+  end: undefined,
+  fd: undefined,
+  final: undefined,
+  flush: undefined,
+  fs: undefined,
+  highWaterMark: undefined,
+  mode: undefined,
+  objectMode: undefined,
+  read: undefined,
+  signal: undefined,
+  start: undefined,
+  windowsHandle: undefined,
+  write: undefined,
+  writev: undefined,
+});
+
+/**
  * Tag a thrown value as originating from a user-supplied
  * {@link ProgressCallback}. The caller's identity is preserved when
  * possible (Error instances are mutated in place); non-Error throws are
@@ -1270,7 +1325,7 @@ export class CryptoManager extends CryptoCore {
         const outputDir = dirname(outputPath);
         if (!existsSync(outputDir)) {
           try {
-            await mkdir(outputDir, { recursive: true });
+            await mkdir(outputDir, { recursive: true, mode: undefined });
           } catch (dirError) {
             throw new CryptoError(
               `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
@@ -1313,7 +1368,10 @@ export class CryptoManager extends CryptoCore {
         cipher.setAAD(this.aadForV1(versionHeader));
 
         // Open the temp output file once and stream everything through it.
-        const outputStream = createWriteStream(tempPath, { flags: 'w' });
+        const outputStream = createWriteStream(tempPath, {
+          ...NO_INHERITED_STREAM_OPTIONS,
+          flags: 'w',
+        });
 
         // Persistent stream-error guard for the lifetime of this operation.
         // Records the first stream 'error' event so subsequent writeChunk
@@ -1411,7 +1469,10 @@ export class CryptoManager extends CryptoCore {
           // a bare `createReadStream()` reads from the handle's CURRENT
           // position, so any non-positional read added above this line in
           // future would silently truncate the plaintext.
-          const inputStream = fileHandle.createReadStream({ start: 0 });
+          const inputStream = fileHandle.createReadStream({
+            ...NO_INHERITED_STREAM_OPTIONS,
+            start: 0,
+          });
 
           // Attach the progress listener BEFORE pipeline() so we never miss a
           // chunk. We accumulate `chunk.length` from the readable side
@@ -1454,7 +1515,10 @@ export class CryptoManager extends CryptoCore {
           }
 
           try {
-            await pipeline(inputStream, cipher, outputStream, { end: false });
+            await pipeline(inputStream, cipher, outputStream, {
+              end: false,
+              signal: undefined,
+            });
           } catch (pipelineError) {
             // If the pipeline rejection was triggered by our destroy() call
             // above, surface the original callback throw rather than the
@@ -1464,6 +1528,7 @@ export class CryptoManager extends CryptoCore {
             }
             throw pipelineError;
           }
+          assertStreamDrained(cipher);
 
           // Trailing auth tag.
           await writeChunk(cipher.getAuthTag());
@@ -1677,7 +1742,7 @@ export class CryptoManager extends CryptoCore {
         const outputDir = dirname(outputPath);
         if (!existsSync(outputDir)) {
           try {
-            await mkdir(outputDir, { recursive: true });
+            await mkdir(outputDir, { recursive: true, mode: undefined });
           } catch (dirError) {
             throw new CryptoError(
               `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
@@ -1884,7 +1949,10 @@ export class CryptoManager extends CryptoCore {
         // bound the read to [bodyStart, bodyEnd) so the trailing tag is not
         // fed back into update(). For empty bodies (bodyLen === 0) we skip
         // the read stream and just call decipher.final() to authenticate.
-        const outputStream = createWriteStream(tempPath, { flags: 'w' });
+        const outputStream = createWriteStream(tempPath, {
+          ...NO_INHERITED_STREAM_OPTIONS,
+          flags: 'w',
+        });
 
         // Persistent stream-error guard for the output stream's lifetime.
         // Without this, an 'error' event on outputStream with no listener
@@ -1907,6 +1975,7 @@ export class CryptoManager extends CryptoCore {
             // read from — no second name resolution, so the body cannot come
             // from a file that replaced `inputPath` mid-operation.
             const inputStream = fileHandle.createReadStream({
+              ...NO_INHERITED_STREAM_OPTIONS,
               start: bodyStart,
               end: bodyEnd - 1, // createReadStream end is INCLUSIVE
             });
@@ -1942,6 +2011,7 @@ export class CryptoManager extends CryptoCore {
             try {
               await pipeline(inputStream, decipher, outputStream, {
                 end: false,
+                signal: undefined,
               });
             } catch (pipelineError) {
               if (progressError !== undefined) {
@@ -1949,6 +2019,7 @@ export class CryptoManager extends CryptoCore {
               }
               throw pipelineError;
             }
+            assertStreamDrained(decipher);
           } else {
             // Empty plaintext: still need to drive update()/final() to
             // verify the tag. decipher.update with zero bytes is safe;
@@ -2177,7 +2248,7 @@ export class CryptoManager extends CryptoCore {
       const outputDir = dirname(outputPath);
       if (!existsSync(outputDir)) {
         try {
-          mkdirSync(outputDir, { recursive: true });
+          mkdirSync(outputDir, { recursive: true, mode: undefined });
         } catch (dirError) {
           throw new CryptoError(
             `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
@@ -2453,7 +2524,7 @@ export class CryptoManager extends CryptoCore {
       const outputDir = dirname(outputPath);
       if (!existsSync(outputDir)) {
         try {
-          mkdirSync(outputDir, { recursive: true });
+          mkdirSync(outputDir, { recursive: true, mode: undefined });
         } catch (dirError) {
           throw new CryptoError(
             `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,

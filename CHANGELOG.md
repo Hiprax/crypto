@@ -52,6 +52,32 @@
   iteration on the synchronous paths). `SECURITY.md` "Scope" lists this as an in-scope construction
   property and reconciles it with the weak-password and primitive-attack exclusions; a key-committing
   format is under consideration. **No executable code, default or wire byte changes.**
+- **Options found only on `Object.prototype` are now ignored** (`src/core.ts`, `src/format-core.ts`,
+  `src/utils.ts`, `src/crypto-manager.ts`, `src/codec.ts`, `src/engine.node.ts`, `src/engine.web.ts`). If
+  other code in the application let an attacker write to `Object.prototype` (prototype pollution), options the
+  caller never passed took the attacker's value: a new `CryptoManager` could lose its header binding, accept a
+  4 GiB key-derivation cost or use an injected default passphrase. Constructor options, `decryptKdfLimits`,
+  container metadata, the `retryWithBackoff` settings and `validatePath`'s `allowedRoot` now ignore a value
+  found only on `Object.prototype`. `decryptContainer` no longer copies such a value into the metadata it
+  returns, and an inherited `secret` or `associatedData` no longer changes the Argon2id key. The four file
+  methods no longer let Node pick up such a value as a stream or directory setting: an inherited `encoding`
+  made `encryptFile` report success on a file that later decrypts, without an error, to different content; an
+  inherited `start` made it report success on a file that cannot be decrypted, and made `decryptFile` write
+  damaged plaintext without an error; an inherited `fd` made `decryptFile` write the plaintext into another
+  open file; and an inherited `mode` set the output's permissions. `encryptFile` and `decryptFile` now also
+  fail, instead of reporting success, when Node ends the stream before all data was written. An inherited
+  `fatal` no longer makes text decryption reject bytes that are not valid UTF-8. Own properties, class
+  instances with getters and objects that inherit from another object work as before. Each constructor option,
+  decrypt limit and retry setting is now read once per call.
+  **Not covered:** the optional `overrides` argument of `deriveKey` when a field is left out; names that
+  Node's streams look up on their own objects (such as `end`, `readable` or `open`), which can still make
+  `encryptFile` or `decryptFile` fail or never finish, or crash the process, as they do for any Node stream;
+  and your own reads of an object this library returns, so while the pollution lasts check
+  `Object.hasOwn(meta, 'filename')` (or `'mime'`) before trusting container metadata.
+- **Writing to the exported `MAGIC_BYTES` no longer affects the library in the browser build**
+  (`src/format-core.ts`, `src/core.ts`). The browser entry exported the very array that the parser and the
+  encoder use, so one write made every v1 ciphertext unrecognisable. It is now a copy, as it already was
+  on the Node entry. No export, default or wire byte changes.
 
 ## [1.9.1] - 2026-09-28
 

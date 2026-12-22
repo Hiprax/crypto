@@ -1,0 +1,1240 @@
+/**
+ * Prototype pollution and shared mutable state.
+ *
+ * A host application may contain code that lets an attacker write a property on
+ * `Object.prototype`. Every plain object then appears to have that property, so
+ * an option the caller never passed would silently take the attacker's value.
+ * This suite pins the rule that closes it: an option counts only when it is
+ * found on the caller's own object or on a prototype other than
+ * `Object.prototype`.
+ *
+ * How the cases are built:
+ *
+ *  - The `*_KEYS` maps are exhaustive over their interface at COMPILE time
+ *    (`satisfies Record<keyof T, true>`), and each case table is typed over the
+ *    same keys, so an option added later without a case here is a type error.
+ *    Jest's transform does not report type errors and `npm run type-check`
+ *    leaves test files out, so the first test runs the compiler on this file.
+ *  - Every option of this library is checked in two directions. The polluted run must equal the
+ *    clean run, and the same value passed as a real option must NOT equal it.
+ *    The second half is what proves the observation can see that option at all.
+ *    The settings Node reads have no such option here; for those, the test was
+ *    seen to fail with the guard of each stream and directory call removed.
+ *    Some of the names change nothing that can be observed; they are planted
+ *    because Node reads them.
+ *  - No assertion runs while the prototype is polluted: results are collected
+ *    inside the window and compared after it has been cleaned up.
+ */
+import { afterAll, afterEach, describe, expect, it, jest } from '@jest/globals';
+import { spawnSync } from 'node:child_process';
+import nodeCrypto from 'node:crypto';
+import type * as nodeFs from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Duplex } from 'node:stream';
+import { pathToFileURL } from 'node:url';
+import * as nodeEntry from '../index';
+import * as browserEntry from '../index.browser';
+import { CryptoManager } from '../crypto-manager';
+import { CryptoManager as BrowserCryptoManager } from '../crypto-manager.browser';
+import { CryptoError } from '../types';
+import type {
+  ContainerMetadataInput,
+  CryptoManagerOptions,
+  DecryptKdfLimits,
+  EncryptionParameters,
+  LegacyMode,
+  ResolvedDecryptKdfLimits,
+  RetryConfig,
+  SecurityLevel,
+  ValidationResult,
+} from '../types';
+import { retryWithBackoff, validatePath } from '../utils';
+import type { ValidatePathOptions } from '../utils';
+import type { CryptoEngine } from '../engine';
+
+const PASSWORD = 'correct horse battery staple';
+const INJECTED_PASSPHRASE = 'attacker chosen passphrase';
+const HEADER_LENGTH = 22;
+
+/** Test-only costs. Never use values this low outside a test. */
+const CHEAP = {
+  memoryCost: 64,
+  timeCost: 1,
+  parallelism: 1,
+  pbkdf2Iterations: 1000,
+  legacyPbkdf2Iterations: 1000,
+} as const satisfies CryptoManagerOptions;
+
+// ---------------------------------------------------------------------------
+// Exhaustive key maps
+// ---------------------------------------------------------------------------
+
+const MANAGER_KEYS = {
+  memoryCost: true,
+  timeCost: true,
+  parallelism: true,
+  aad: true,
+  defaultPassphrase: true,
+  legacyMode: true,
+  pbkdf2Iterations: true,
+  legacyPbkdf2Iterations: true,
+  skipPasswordValidation: true,
+  legacyHeaderAad: true,
+  decryptKdfLimits: true,
+} as const satisfies Record<keyof CryptoManagerOptions, true>;
+
+const LIMIT_KEYS = {
+  maxMemoryCost: true,
+  maxTimeCost: true,
+  maxParallelism: true,
+  maxWork: true,
+  maxPbkdf2Iterations: true,
+  minWork: true,
+  minPbkdf2Iterations: true,
+} as const satisfies Record<keyof DecryptKdfLimits, true>;
+
+const METADATA_KEYS = {
+  filename: true,
+  mime: true,
+} as const satisfies Record<keyof ContainerMetadataInput, true>;
+
+const RETRY_KEYS = {
+  maxRetries: true,
+  baseDelay: true,
+  shouldRetry: true,
+} as const satisfies Record<keyof RetryConfig, true>;
+
+const PATH_KEYS = {
+  allowedRoot: true,
+} as const satisfies Record<keyof ValidatePathOptions, true>;
+
+function keysOf<T extends object>(map: T): (keyof T & string)[] {
+  return Object.keys(map) as (keyof T & string)[];
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Run `body` while `Object.prototype` carries `values`, exactly as a polluted
+ * host would, and always remove them again.
+ */
+async function whilePolluted<T>(
+  values: Record<string, unknown>,
+  body: () => T | Promise<T>
+): Promise<T> {
+  const root = Object.prototype as unknown as Record<string, unknown>;
+  try {
+    for (const key of Object.keys(values)) {
+      root[key] = values[key];
+    }
+    return await body();
+  } finally {
+    for (const key of Object.keys(values)) {
+      delete root[key];
+    }
+  }
+}
+
+/** A copy of `source` without `key`: the caller who never passed that option. */
+function without<T extends object>(source: T, key: string): Partial<T> {
+  const copy = { ...source } as Record<string, unknown>;
+  delete copy[key];
+  return copy as Partial<T>;
+}
+
+/** The value a call produced, or the type and code of its `CryptoError`. */
+function outcome<T>(call: () => T): T | string {
+  try {
+    return call();
+  } catch (error) {
+    if (error instanceof CryptoError) {
+      return `${error.type}/${error.code}`;
+    }
+    throw error;
+  }
+}
+
+async function outcomeAsync<T>(call: () => Promise<T>): Promise<T | string> {
+  try {
+    return await call();
+  } catch (error) {
+    if (error instanceof CryptoError) {
+      return `${error.type}/${error.code}`;
+    }
+    throw error;
+  }
+}
+
+/** Everything a manager reports about its own configuration. */
+interface ManagerReport {
+  parameters: EncryptionParameters;
+  limits: ResolvedDecryptKdfLimits;
+  level: SecurityLevel;
+  legacyMode: LegacyMode;
+  hasDefaultPassphrase: boolean;
+}
+
+function describeManager(
+  manager: CryptoManager | BrowserCryptoManager
+): ManagerReport {
+  return {
+    parameters: manager.getParameters(),
+    limits: manager.getDecryptKdfLimits(),
+    level: manager.getSecurityLevel(),
+    legacyMode: manager.getLegacyMode(),
+    hasDefaultPassphrase: manager.hasDefaultPassphrase(),
+  };
+}
+
+function stripHeader(ciphertext: string): string {
+  return Buffer.from(ciphertext, 'base64url')
+    .subarray(HEADER_LENGTH)
+    .toString('base64url');
+}
+
+afterEach(() => {
+  jest.restoreAllMocks();
+  // A leaked pollution would silently change every later test.
+  expect(Object.keys(Object.prototype)).toEqual([]);
+});
+
+describe('The key maps in this suite', () => {
+  it('compile, so every option of every interface above has a case here', () => {
+    const root = process.cwd();
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [
+        join(root, 'node_modules', 'typescript', 'bin', 'tsc'),
+        '--ignoreConfig',
+        '--noEmit',
+        '--strict',
+        '--skipLibCheck',
+        '--esModuleInterop',
+        '--target',
+        'es2022',
+        '--module',
+        'esnext',
+        '--moduleResolution',
+        'bundler',
+        '--types',
+        'node',
+        join(root, 'src', '__tests__', 'option-pollution.test.ts'),
+      ],
+      { cwd: root, encoding: 'utf8' }
+    );
+    expect({ status, stdout, stderr }).toEqual({
+      status: 0,
+      stdout: '',
+      stderr: '',
+    });
+  }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// CryptoManagerOptions
+// ---------------------------------------------------------------------------
+
+type ManagerCases = {
+  [K in keyof typeof MANAGER_KEYS]: {
+    /** A VALID value that differs from the default: the dangerous kind. */
+    poison: NonNullable<CryptoManagerOptions[K]>;
+    /** Builds a real manager and returns what this option governs. */
+    observe: (options: CryptoManagerOptions) => unknown;
+  };
+};
+
+const reportedConfiguration = (options: CryptoManagerOptions): unknown =>
+  describeManager(new CryptoManager(options));
+
+const MANAGER_CASES: ManagerCases = {
+  memoryCost: { poison: 4096, observe: reportedConfiguration },
+  timeCost: { poison: 7, observe: reportedConfiguration },
+  parallelism: { poison: 2, observe: reportedConfiguration },
+  legacyMode: { poison: 'reject', observe: reportedConfiguration },
+  // Above the 2 000 000 baseline, so it widens the reported PBKDF2 ceiling.
+  legacyPbkdf2Iterations: {
+    poison: 3_000_000,
+    observe: reportedConfiguration,
+  },
+  decryptKdfLimits: {
+    poison: {
+      maxMemoryCost: 2 ** 22,
+      maxTimeCost: 100,
+      maxParallelism: 64,
+      maxWork: 2 ** 22 * 100,
+    },
+    observe: reportedConfiguration,
+  },
+  aad: {
+    poison: 'attacker-context',
+    // A manager with the default context must be able to read the output.
+    observe: options => {
+      const sealed = new CryptoManager(options).encryptTextSync('x', PASSWORD);
+      const reader = new CryptoManager({
+        ...CHEAP,
+        aad: 'secure-crypto-tool-v2',
+      });
+      return outcome(() => reader.decryptTextSync(sealed, PASSWORD));
+    },
+  },
+  defaultPassphrase: {
+    poison: INJECTED_PASSPHRASE,
+    observe: options => {
+      const manager = new CryptoManager(options);
+      return {
+        has: manager.hasDefaultPassphrase(),
+        encryptWithoutPassword: outcome(() => {
+          manager.encryptTextSync('x');
+          return 'encrypted';
+        }),
+      };
+    },
+  },
+  pbkdf2Iterations: {
+    poison: 2000,
+    observe: options => {
+      const manager = new CryptoManager(options);
+      return manager.inspectHeader(manager.encryptTextSync('x', PASSWORD));
+    },
+  },
+  skipPasswordValidation: {
+    poison: true,
+    observe: options =>
+      outcome(() => {
+        new CryptoManager({ ...options, defaultPassphrase: 'weak' });
+        return 'constructed';
+      }),
+  },
+  legacyHeaderAad: {
+    poison: true,
+    // With header binding off, deleting the header turns a v1 ciphertext into a
+    // v0 one that still authenticates. The producer must be built under the
+    // same conditions, because the binding is applied while encrypting.
+    observe: options => {
+      const manager = new CryptoManager(options);
+      const sealed = manager.encryptTextSync('x', PASSWORD);
+      return outcome(() =>
+        manager.decryptTextSync(stripHeader(sealed), PASSWORD)
+      );
+    },
+  },
+};
+
+describe('CryptoManagerOptions inherited from Object.prototype', () => {
+  it.each(keysOf(MANAGER_KEYS))(
+    'ignores a polluted %s, and still honours it as a real option',
+    async key => {
+      const { poison, observe } = MANAGER_CASES[key];
+      const base = without(CHEAP, key);
+
+      const clean = observe(base);
+      const polluted = await whilePolluted({ [key]: poison }, () =>
+        observe(base)
+      );
+      const configured = observe({ ...base, [key]: poison });
+
+      expect(polluted).toEqual(clean);
+      expect(configured).not.toEqual(clean);
+    }
+  );
+
+  it('refuses a header-stripped v1 ciphertext with DECRYPTION_FAILED while header binding is polluted off', async () => {
+    const refused = await whilePolluted({ legacyHeaderAad: true }, () =>
+      MANAGER_CASES.legacyHeaderAad.observe(CHEAP)
+    );
+    expect(refused).toBe('DECRYPTION_FAILED/DECRYPTION_FAILED');
+  });
+
+  it('never stores a polluted defaultPassphrase, during the pollution or after it', async () => {
+    const [manager, during] = await whilePolluted(
+      { defaultPassphrase: INJECTED_PASSPHRASE },
+      () => {
+        const built = new CryptoManager(CHEAP);
+        return [built, built.hasDefaultPassphrase()] as const;
+      }
+    );
+    expect(during).toBe(false);
+    expect(manager.hasDefaultPassphrase()).toBe(false);
+  });
+
+  it('does not let a default passphrase appear on a manager built BEFORE the pollution', async () => {
+    const manager = new CryptoManager(CHEAP);
+    const observed = await whilePolluted(
+      { defaultPassphrase: INJECTED_PASSPHRASE },
+      () => ({
+        has: manager.hasDefaultPassphrase(),
+        encrypt: outcome(() => {
+          manager.encryptTextSync('x');
+          return 'encrypted';
+        }),
+      })
+    );
+    expect(observed).toEqual({
+      has: false,
+      encrypt: 'INVALID_INPUT/INVALID_PASSWORD',
+    });
+  });
+
+  it.each([
+    ['Node', CryptoManager],
+    ['browser', BrowserCryptoManager],
+  ] as const)(
+    'gives a %s manager its clean configuration and header binding when EVERY option is polluted at once',
+    async (_name, Manager) => {
+      const everything = Object.fromEntries(
+        keysOf(MANAGER_KEYS).map(key => [key, MANAGER_CASES[key].poison])
+      );
+      const costs = { memoryCost: 64, timeCost: 1, parallelism: 1 };
+      const data = new Uint8Array([1, 2, 3]);
+
+      const run = async (): Promise<Record<string, unknown>> => {
+        const manager = new Manager(costs);
+        const sealed = await manager.encryptBytes(data, PASSWORD);
+        return {
+          configuration: describeManager(new Manager()),
+          header: manager.inspectHeader(sealed),
+          opened: Array.from(await manager.decryptBytes(sealed, PASSWORD)),
+          stripped: await outcomeAsync(() =>
+            manager.decryptBytes(sealed.slice(HEADER_LENGTH), PASSWORD)
+          ),
+          noPassword: await outcomeAsync(() => manager.encryptBytes(data)),
+        };
+      };
+
+      const clean = await run();
+      const polluted = await whilePolluted(everything, run);
+
+      expect(clean['stripped']).toBe('DECRYPTION_FAILED/DECRYPTION_FAILED');
+      expect(clean['noPassword']).toBe('INVALID_INPUT/INVALID_PASSWORD');
+      expect(polluted).toEqual(clean);
+    }
+  );
+});
+
+describe('Option objects that are not plain literals', () => {
+  /** Getters backed by private fields: they only work on the instance itself. */
+  class BaseConfig {
+    #memoryCost = 4096;
+    #passphrase = PASSWORD;
+    get memoryCost(): number {
+      return this.#memoryCost;
+    }
+    get defaultPassphrase(): string {
+      return this.#passphrase;
+    }
+  }
+  class ServiceConfig extends BaseConfig {
+    #limits = { maxMemoryCost: 8192 };
+    get timeCost(): number {
+      return 2;
+    }
+    get legacyMode(): 'strict' {
+      return 'strict';
+    }
+    get decryptKdfLimits(): DecryptKdfLimits {
+      return this.#limits;
+    }
+  }
+
+  const read = (options: CryptoManagerOptions): Record<string, unknown> => {
+    const report = describeManager(new CryptoManager(options));
+    return {
+      memoryCost: report.parameters.argon2Options.memoryCost,
+      timeCost: report.parameters.argon2Options.timeCost,
+      parallelism: report.parameters.argon2Options.parallelism,
+      legacyMode: report.legacyMode,
+      maxMemoryCost: report.limits.maxMemoryCost,
+      hasDefaultPassphrase: report.hasDefaultPassphrase,
+    };
+  };
+  const EXPECTED = {
+    memoryCost: 4096,
+    timeCost: 2,
+    parallelism: 1,
+    legacyMode: 'strict',
+    maxMemoryCost: 8192,
+    hasDefaultPassphrase: true,
+  };
+  const POLLUTION = {
+    memoryCost: 64,
+    timeCost: 9,
+    parallelism: 4,
+    legacyMode: 'auto',
+    defaultPassphrase: '',
+    decryptKdfLimits: { maxMemoryCost: 2 ** 22 },
+  };
+
+  it('honours prototype getters of a class instance, clean and polluted', async () => {
+    expect(read(new ServiceConfig())).toEqual(EXPECTED);
+    expect(
+      await whilePolluted(POLLUTION, () => read(new ServiceConfig()))
+    ).toEqual(EXPECTED);
+  });
+
+  it('honours values inherited from another plain object, clean and polluted', async () => {
+    const shared = {
+      memoryCost: 4096,
+      timeCost: 2,
+      legacyMode: 'strict',
+      defaultPassphrase: PASSWORD,
+      decryptKdfLimits: { maxMemoryCost: 8192 },
+    };
+    const derived = Object.create(shared) as CryptoManagerOptions;
+    expect(read(derived)).toEqual(EXPECTED);
+    expect(await whilePolluted(POLLUTION, () => read(derived))).toEqual(
+      EXPECTED
+    );
+  });
+
+  it('honours an object without a prototype, clean and polluted', async () => {
+    const bare = Object.assign(
+      Object.create(null) as CryptoManagerOptions,
+      {
+        memoryCost: 4096,
+        timeCost: 2,
+        legacyMode: 'strict',
+        defaultPassphrase: PASSWORD,
+        decryptKdfLimits: { maxMemoryCost: 8192 },
+      } as const
+    );
+    expect(read(bare)).toEqual(EXPECTED);
+    expect(await whilePolluted(POLLUTION, () => read(bare))).toEqual(EXPECTED);
+  });
+
+  it('still reads an options Proxy that only answers property reads', () => {
+    const values: Record<PropertyKey, unknown> = {
+      memoryCost: 4096,
+      legacyMode: 'strict',
+    };
+    const proxy = new Proxy({} as CryptoManagerOptions, {
+      get: (_target, key): unknown => values[key],
+    });
+    expect(read(proxy)).toMatchObject({
+      memoryCost: 4096,
+      legacyMode: 'strict',
+    });
+  });
+
+  it('reads every option and every limit exactly once, so a changing getter cannot pass validation with one value and be used with another', () => {
+    const reads: string[] = [];
+    const counting = (values: object): object => {
+      const target = {};
+      for (const [key, value] of Object.entries(values)) {
+        Object.defineProperty(target, key, {
+          get: (): unknown => {
+            reads.push(key);
+            return value;
+          },
+        });
+      }
+      return target;
+    };
+    const limits = counting({
+      maxMemoryCost: 8192,
+      maxTimeCost: 10,
+      maxParallelism: 16,
+      maxWork: 81920,
+      maxPbkdf2Iterations: 5000,
+      minWork: 1,
+      minPbkdf2Iterations: 1,
+    } satisfies Required<DecryptKdfLimits>);
+    const options = counting({
+      ...CHEAP,
+      aad: 'context',
+      defaultPassphrase: PASSWORD,
+      legacyMode: 'strict',
+      skipPasswordValidation: false,
+      legacyHeaderAad: false,
+      decryptKdfLimits: limits as DecryptKdfLimits,
+    } satisfies Required<CryptoManagerOptions>);
+
+    new CryptoManager(options as CryptoManagerOptions);
+
+    expect([...reads].sort()).toEqual(
+      [...keysOf(MANAGER_KEYS), ...keysOf(LIMIT_KEYS)].sort()
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DecryptKdfLimits
+// ---------------------------------------------------------------------------
+
+const LIMIT_POISON: { [K in keyof typeof LIMIT_KEYS]: number } = {
+  maxMemoryCost: 2 ** 22,
+  maxTimeCost: 100,
+  maxParallelism: 64,
+  maxWork: 2 ** 22 * 100,
+  maxPbkdf2Iterations: 10_000_000,
+  minWork: 1,
+  minPbkdf2Iterations: 1,
+};
+
+describe('DecryptKdfLimits inherited from Object.prototype', () => {
+  // A limits object must be present: with none, no field is ever read.
+  const observe = (limits: DecryptKdfLimits): ResolvedDecryptKdfLimits =>
+    new CryptoManager({ decryptKdfLimits: limits }).getDecryptKdfLimits();
+
+  it.each(keysOf(LIMIT_KEYS))(
+    'ignores a polluted %s, and still honours it as a real limit',
+    async key => {
+      const poison = LIMIT_POISON[key];
+      const clean = observe({});
+      const polluted = await whilePolluted({ [key]: poison }, () =>
+        observe({})
+      );
+
+      expect(polluted).toEqual(clean);
+      expect(observe({ [key]: poison })).toEqual({ ...clean, [key]: poison });
+      expect(clean[key]).not.toBe(poison);
+    }
+  );
+
+  it('keeps every limit the caller set while the others are polluted', async () => {
+    const limits = { maxMemoryCost: 2 ** 18, minWork: 1024 };
+    const clean = observe(limits);
+    const polluted = await whilePolluted(LIMIT_POISON, () => observe(limits));
+    expect(clean).toMatchObject(limits);
+    expect(polluted).toEqual(clean);
+  });
+
+  it('honours limits exposed as prototype getters of a class instance', async () => {
+    class Budget {
+      #ceiling = 2 ** 18;
+      get maxMemoryCost(): number {
+        return this.#ceiling;
+      }
+    }
+    const polluted = await whilePolluted(LIMIT_POISON, () =>
+      observe(new Budget())
+    );
+    expect(observe(new Budget()).maxMemoryCost).toBe(2 ** 18);
+    expect(polluted).toEqual(observe(new Budget()));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ContainerMetadataInput
+// ---------------------------------------------------------------------------
+
+const METADATA_POISON: { [K in keyof typeof METADATA_KEYS]: string } = {
+  filename: '../../attacker.sh',
+  mime: 'text/html',
+};
+
+describe('Container metadata inherited from Object.prototype', () => {
+  const data = new Uint8Array([1, 2, 3]);
+  const manager = new CryptoManager(CHEAP);
+
+  it.each(keysOf(METADATA_KEYS))(
+    'does not seal a polluted %s into a container, and still seals a real one',
+    async key => {
+      const poison = METADATA_POISON[key];
+      const sealed = await whilePolluted({ [key]: poison }, () =>
+        manager.encryptContainer(data, PASSWORD, {})
+      );
+      const opened = await manager.decryptContainer(sealed, PASSWORD);
+      expect(opened.meta).toStrictEqual({ size: data.length });
+
+      const real = await manager.decryptContainer(
+        await manager.encryptContainer(data, PASSWORD, { [key]: poison }),
+        PASSWORD
+      );
+      expect(real.meta).toStrictEqual({ size: data.length, [key]: poison });
+    }
+  );
+
+  it.each(keysOf(METADATA_KEYS))(
+    'does not report a polluted %s as authenticated metadata when decrypting',
+    async key => {
+      const sealed = await manager.encryptContainer(data, PASSWORD);
+      const opened = await whilePolluted({ [key]: METADATA_POISON[key] }, () =>
+        manager.decryptContainer(sealed, PASSWORD)
+      );
+      expect(opened.meta).toStrictEqual({ size: data.length });
+      expect(Array.from(opened.data)).toEqual([1, 2, 3]);
+    }
+  );
+
+  it('honours metadata exposed as prototype getters of a class instance', async () => {
+    class Upload {
+      #name = 'report.pdf';
+      get filename(): string {
+        return this.#name;
+      }
+    }
+    const sealed = await whilePolluted(METADATA_POISON, () =>
+      manager.encryptContainer(data, PASSWORD, new Upload())
+    );
+    const opened = await manager.decryptContainer(sealed, PASSWORD);
+    expect(opened.meta).toStrictEqual({
+      size: data.length,
+      filename: 'report.pdf',
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// RetryConfig
+// ---------------------------------------------------------------------------
+
+describe('RetryConfig inherited from Object.prototype', () => {
+  const RETRY_POISON: {
+    [K in keyof typeof RETRY_KEYS]: NonNullable<RetryConfig[K]>;
+  } = {
+    maxRetries: 1,
+    baseDelay: 9000,
+    shouldRetry: () => false,
+  };
+
+  /** Runs an always-failing call; timers fire at once and are only recorded. */
+  const observe = async (
+    config?: RetryConfig,
+    error = new Error('down')
+  ): Promise<{ calls: number; delays: unknown[]; message: string }> => {
+    const delays: unknown[] = [];
+    const timer = jest.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      callback: () => void,
+      delay: number
+    ) => {
+      delays.push(delay);
+      callback();
+      return 0;
+    }) as unknown as typeof globalThis.setTimeout);
+    let calls = 0;
+    let message = 'resolved';
+    try {
+      await retryWithBackoff(async () => {
+        calls += 1;
+        throw error;
+      }, config);
+    } catch (caught) {
+      message = (caught as Error).message;
+    } finally {
+      timer.mockRestore();
+    }
+    return { calls, delays, message };
+  };
+
+  it.each(keysOf(RETRY_KEYS))(
+    'ignores a polluted %s, and still honours it as a real setting',
+    async key => {
+      const poison = RETRY_POISON[key];
+      const base = without(
+        { maxRetries: 2, baseDelay: 5 },
+        key
+      ) as unknown as RetryConfig;
+
+      const clean = await observe(base);
+      const polluted = await whilePolluted({ [key]: poison }, () =>
+        observe(base)
+      );
+      const configured = await observe({ ...base, [key]: poison });
+
+      expect(polluted).toEqual(clean);
+      expect(configured).not.toEqual(clean);
+    }
+  );
+
+  it('never calls a polluted shouldRetry, with or without a config argument', async () => {
+    const injected = jest.fn(() => true);
+    const weak = new CryptoError(
+      'weak',
+      nodeEntry.CryptoErrorType.INVALID_PASSWORD,
+      'WEAK_PASSWORD'
+    );
+    const [withConfig, withDefaults] = await whilePolluted(
+      { shouldRetry: injected },
+      async () => [
+        await observe({ maxRetries: 2, baseDelay: 5 }, weak),
+        await observe(undefined, weak),
+      ]
+    );
+    // The built-in policy gives up on a weak password after one call.
+    expect(withConfig).toEqual({ calls: 1, delays: [], message: 'weak' });
+    expect(withDefaults).toEqual({ calls: 1, delays: [], message: 'weak' });
+    expect(injected).not.toHaveBeenCalled();
+  });
+
+  it('reads every setting once, so changing the config during the retries has no effect', async () => {
+    const config: RetryConfig = {
+      maxRetries: 2,
+      baseDelay: 5,
+      shouldRetry: (): boolean => {
+        config.maxRetries = 0;
+        config.baseDelay = 9000;
+        config.shouldRetry = (): boolean => false;
+        return true;
+      },
+    };
+    expect(await observe(config)).toEqual({
+      calls: 3,
+      delays: [5, 10],
+      message: 'down',
+    });
+  });
+
+  it('honours settings exposed as prototype getters of a class instance', async () => {
+    class Policy {
+      #retries = 2;
+      get maxRetries(): number {
+        return this.#retries;
+      }
+      get baseDelay(): number {
+        return 5;
+      }
+    }
+    const polluted = await whilePolluted(RETRY_POISON, () =>
+      observe(new Policy())
+    );
+    expect(polluted).toEqual({ calls: 3, delays: [5, 10], message: 'down' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ValidatePathOptions
+// ---------------------------------------------------------------------------
+
+describe('ValidatePathOptions inherited from Object.prototype', () => {
+  const PATH_POISON: { [K in keyof typeof PATH_KEYS]: string } = {
+    allowedRoot: '/attacker/root',
+  };
+
+  it.each(keysOf(PATH_KEYS))(
+    'ignores a polluted %s, and still honours it as a real option',
+    async key => {
+      const observe = (options: ValidatePathOptions): ValidationResult =>
+        validatePath('/srv/data/report.txt', options);
+      const polluted = await whilePolluted({ [key]: PATH_POISON[key] }, () =>
+        observe({})
+      );
+      expect(polluted).toEqual({ isValid: true });
+      expect(observe({ [key]: PATH_POISON[key] })).toEqual({
+        isValid: false,
+        error: 'Path is outside the allowed root',
+      });
+    }
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Option objects this library hands to the Argon2id providers
+// ---------------------------------------------------------------------------
+
+describe('Argon2id inputs inherited from Object.prototype', () => {
+  // RFC 9106 has two optional inputs this library never uses. Every provider
+  // reads `secret` from the object it is given, and the native addon and the
+  // built-in read `associatedData` as well, so an inherited value
+  // would silently derive a DIFFERENT key: data sealed during the pollution
+  // could not be opened after it.
+  const POISON = { secret: 'pepper-pepper', associatedData: 'context-context' };
+  const COSTS = { memoryCost: 64, timeCost: 1, parallelism: 1, hashLength: 32 };
+  const salt = new Uint8Array(32).fill(7);
+
+  const deriveBoth = async (
+    engine: CryptoEngine
+  ): Promise<{ clean: string; polluted: Record<string, string> }> => {
+    const derive = async (): Promise<string> =>
+      Buffer.from(await engine.deriveArgon2id(PASSWORD, salt, COSTS)).toString(
+        'hex'
+      );
+    const clean = await derive();
+    const polluted: Record<string, string> = {};
+    for (const [key, value] of Object.entries(POISON)) {
+      polluted[key] = await whilePolluted({ [key]: value }, () =>
+        derive().catch((error: Error) => `threw: ${error.message}`)
+      );
+    }
+    return { clean, polluted };
+  };
+
+  const unavailable = (): never => {
+    throw new Error('hidden for this test');
+  };
+
+  /** Loads a fresh Node engine with the listed providers made unavailable. */
+  const loadNodeEngine = async (hidden: {
+    native: boolean;
+    builtin: boolean;
+  }): Promise<{ provider: string; engine: CryptoEngine }> => {
+    jest.resetModules();
+    if (hidden.native) {
+      jest.unstable_mockModule('argon2', unavailable);
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(nodeCrypto, 'argon2');
+    try {
+      if (hidden.builtin && descriptor) {
+        Reflect.deleteProperty(nodeCrypto, 'argon2');
+      }
+      const engine = await import('../engine.node');
+      return {
+        provider: await engine.getArgon2Provider(),
+        engine: engine.nodeEngine,
+      };
+    } finally {
+      if (hidden.builtin && descriptor) {
+        Object.defineProperty(nodeCrypto, 'argon2', descriptor);
+      }
+      if (hidden.native) {
+        jest.unstable_unmockModule('argon2');
+      }
+      jest.resetModules();
+    }
+  };
+
+  it.each([
+    ['preferred', { native: false, builtin: false }],
+    ['second', { native: true, builtin: false }],
+    ['last', { native: true, builtin: true }],
+  ] as const)(
+    'derives the same key through the %s Node provider',
+    async (position, hidden) => {
+      const { provider, engine } = await loadNodeEngine(hidden);
+      const { clean, polluted } = await deriveBoth(engine);
+      expect(polluted).toEqual({ secret: clean, associatedData: clean });
+      if (position === 'last') {
+        expect(provider).toBe('wasm');
+      }
+      if (position === 'second') {
+        // Node < 24.7 has no built-in, so the chain moves on to the last one.
+        expect(provider).toBe('argon2' in nodeCrypto ? 'node' : 'wasm');
+      }
+    }
+  );
+
+  it('derives the same key through the Web engine', async () => {
+    const { webEngine } = await import('../engine.web');
+    const { clean, polluted } = await deriveBoth(webEngine);
+    expect(polluted).toEqual({ secret: clean, associatedData: clean });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Option objects the file methods hand to Node
+// ---------------------------------------------------------------------------
+
+describe('Node stream options inherited from Object.prototype', () => {
+  // Node copies a stream's options into an object of its own and reads every
+  // setting from there, inherited ones included. An inherited `encoding` used to
+  // make `encryptFile` seal the wrong bytes and report success; an inherited
+  // `fd` made `decryptFile` write the plaintext into whatever file that
+  // descriptor belonged to.
+  //
+  // This runs in a real Node process, not in Jest: Jest gives a test its own
+  // `Object.prototype`, so the objects Node creates internally would not see the
+  // pollution and the test would pass against broken code.
+  type StreamOptions<T extends (...args: never[]) => unknown> = Exclude<
+    Parameters<T>[1],
+    string | undefined
+  >;
+  type StreamKey =
+    | keyof StreamOptions<typeof nodeFs.createReadStream>
+    | keyof StreamOptions<typeof nodeFs.createWriteStream>;
+
+  const STREAM_POISON: Record<StreamKey, unknown> = {
+    autoClose: false,
+    emitClose: false,
+    encoding: 'hex',
+    end: 10,
+    fd: 'DECOY', // replaced by the descriptor of a second open file
+    flags: 'r',
+    flush: 'yes',
+    fs: {},
+    highWaterMark: 'large',
+    mode: 0o640, // neither the default nor the 0600 of a private file
+    signal: 'not a signal',
+    start: 5,
+  };
+  // Read by Node although its type declarations do not list them.
+  const UNDECLARED_POISON: Record<string, unknown> = {
+    autoDestroy: false,
+    captureRejections: 'yes',
+    construct: 'FUNCTION', // replaced by a function that throws
+    defaultEncoding: 'no such encoding',
+    destroy: 'FUNCTION',
+    final: 'FUNCTION',
+    objectMode: true,
+    read: 'FUNCTION',
+    windowsHandle: 'handle',
+    write: 'FUNCTION',
+    writev: 'FUNCTION',
+  };
+  // Node reads these two again from objects it creates itself, which no caller
+  // can prevent. Failing cleanly is the most the async methods can do.
+  const ALSO_READ_INSIDE_NODE = ['end', 'signal'];
+
+  const PROBE = `
+    import fs from 'node:fs';
+    import path from 'node:path';
+    const [dist, dir, poisonJson] = process.argv.slice(2);
+    const { CryptoManager } = await import(dist);
+    const PASSWORD = 'correct horse battery staple';
+    const manager = new CryptoManager({
+      memoryCost: 64, timeCost: 1, parallelism: 1, pbkdf2Iterations: 1000,
+    });
+    // Not valid UTF-8, so any trip through a string changes it.
+    const plain = Buffer.from(Array.from({ length: 1000 }, (_, i) => (i * 7) & 255));
+    const input = path.join(dir, 'plain');
+    fs.writeFileSync(input, plain);
+    const sealed = { File: path.join(dir, 'a'), FileSync: path.join(dir, 's') };
+    await manager.encryptFile(input, sealed.File, PASSWORD);
+    manager.encryptFileSync(input, sealed.FileSync, PASSWORD);
+
+    let count = 0;
+    async function run(operation, kind, key, value) {
+      count += 1;
+      const folder = path.join(dir, 'new-' + count);
+      const output = path.join(folder, 'out');
+      const decoy = path.join(dir, 'decoy-' + count);
+      const descriptor = fs.openSync(decoy, 'w');
+      const source = operation === 'encrypt' ? input : sealed[kind];
+      let error = null;
+      if (key) {
+        Object.prototype[key] =
+          value === 'DECOY' ? descriptor
+          : value === 'FUNCTION' ? () => { throw new Error('inherited ' + key); }
+          : value;
+      }
+      try {
+        await manager[operation + kind](source, output, PASSWORD);
+      } catch (caught) {
+        error = caught.code + ': ' + caught.message;
+      } finally {
+        if (key) delete Object.prototype[key];
+      }
+      let result = error === null ? fs.readFileSync(output) : null;
+      if (result && operation === 'encrypt') {
+        const back = output + '.back';
+        try {
+          await manager['decrypt' + kind](output, back, PASSWORD);
+          result = fs.readFileSync(back);
+        } catch (caught) {
+          error = 'output is unreadable: ' + caught.code;
+        }
+      }
+      const report = {
+        error,
+        intact: result !== null && result.equals(plain),
+        bytesInOtherFile: fs.statSync(decoy).size,
+        fileMode: fs.existsSync(output) ? fs.statSync(output).mode & 0o777 : null,
+        folderMode: fs.existsSync(folder) ? fs.statSync(folder).mode & 0o777 : null,
+        folder: fs.existsSync(folder) ? fs.readdirSync(folder).sort() : null,
+      };
+      try { fs.closeSync(descriptor); } catch { report.otherFileClosed = true; }
+      return report;
+    }
+
+    const report = {};
+    for (const operation of ['encrypt', 'decrypt']) {
+      for (const kind of ['File', 'FileSync']) {
+        const method = operation + kind;
+        report[method] = { clean: await run(operation, kind), polluted: {} };
+        for (const [key, value] of Object.entries(JSON.parse(poisonJson))) {
+          report[method].polluted[key] = await run(operation, kind, key, value);
+        }
+      }
+    }
+    console.log(JSON.stringify(report));
+  `;
+
+  const directory = mkdtempSync(join(tmpdir(), 'crypto-option-pollution-'));
+  afterAll(() => {
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  it('leave every file method writing the same bytes, to the same file, with the same permissions', () => {
+    const poison = { ...STREAM_POISON, ...UNDECLARED_POISON };
+    const probe = join(directory, 'probe.mjs');
+    writeFileSync(probe, PROBE);
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [
+        probe,
+        pathToFileURL(join(process.cwd(), 'dist', 'crypto-manager.js')).href,
+        directory,
+        JSON.stringify(poison),
+      ],
+      { encoding: 'utf8', timeout: 30_000 }
+    );
+    expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+
+    const report = JSON.parse(stdout) as Record<
+      string,
+      {
+        clean: Record<string, unknown>;
+        polluted: Record<string, Record<string, unknown>>;
+      }
+    >;
+    expect(Object.keys(report)).toHaveLength(4);
+    for (const [method, { clean, polluted }] of Object.entries(report)) {
+      expect(clean).toMatchObject({
+        error: null,
+        intact: true,
+        bytesInOtherFile: 0,
+      });
+      const refused = {
+        ...clean,
+        error: expect.stringMatching(/^FILE_(EN|DE)CRYPTION_FAILED: /),
+        intact: false,
+        fileMode: null,
+        folder: [],
+      };
+      const expected = Object.fromEntries(
+        Object.keys(poison).map(key => [
+          key,
+          ALSO_READ_INSIDE_NODE.includes(key) &&
+          polluted[key]?.['error'] !== null
+            ? refused
+            : clean,
+        ])
+      );
+      expect({ method, polluted }).toEqual({ method, polluted: expected });
+    }
+  }, 60_000);
+
+  // An inherited `readable: false` makes Node's own `pipeline()` report success
+  // before the cipher's output has been written (measured on Node 24.22.3;
+  // other versions reject or never settle). The early success is replayed here
+  // so that every Node version checks it.
+  it.each(['encryptFile', 'decryptFile'] as const)(
+    '%s refuses a pipeline that reports success before the data was written',
+    async method => {
+      const plain = join(directory, `${method}-plain`);
+      const sealed = join(directory, `${method}-sealed`);
+      const output = join(directory, `${method}-output`);
+      writeFileSync(plain, 'some plaintext');
+      await new CryptoManager(CHEAP).encryptFile(plain, sealed, PASSWORD);
+
+      jest.resetModules();
+      jest.unstable_mockModule('node:stream/promises', () => ({
+        pipeline: async (
+          input: AsyncIterable<Buffer>,
+          cipher: Duplex
+        ): Promise<void> => {
+          for await (const chunk of input) cipher.write(chunk);
+          await new Promise<void>(resolve => {
+            cipher.end(resolve);
+          });
+          // Finalised, but its output was never read.
+        },
+      }));
+      try {
+        const fresh = await import('../crypto-manager');
+        const input = method === 'encryptFile' ? plain : sealed;
+        await expect(
+          new fresh.CryptoManager(CHEAP)[method](input, output, PASSWORD)
+        ).rejects.toMatchObject({
+          code:
+            method === 'encryptFile'
+              ? 'FILE_ENCRYPTION_FAILED'
+              : 'FILE_DECRYPTION_FAILED',
+          message: expect.stringContaining(
+            'before all of its data was written'
+          ),
+        });
+      } finally {
+        jest.unstable_unmockModule('node:stream/promises');
+        jest.resetModules();
+      }
+      expect(
+        readdirSync(directory).filter(name => name.startsWith(`${method}-`))
+      ).toEqual([`${method}-plain`, `${method}-sealed`]);
+    }
+  );
+});
+
+describe('the text decoder built when the library loads', () => {
+  it('ignores a `fatal` setting inherited from Object.prototype', () => {
+    // The decoder is created once, at import, so the pollution has to come
+    // first: that takes a fresh process.
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '--eval',
+        `Object.prototype.fatal = true;
+         const { utf8Decode } = await import(process.argv[1]);
+         delete Object.prototype.fatal;
+         console.log(JSON.stringify(utf8Decode(Uint8Array.of(0x61, 0xff))));`,
+        pathToFileURL(join(process.cwd(), 'dist', 'index.js')).href,
+      ],
+      { encoding: 'utf8', timeout: 30_000 }
+    );
+    expect({ status, stdout: stdout.trim(), stderr }).toEqual({
+      status: 0,
+      stdout: '"a\ufffd"',
+      stderr: '',
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MAGIC_BYTES
+// ---------------------------------------------------------------------------
+
+describe('The exported MAGIC_BYTES', () => {
+  it.each([
+    ['Node', nodeEntry.MAGIC_BYTES as Uint8Array],
+    ['browser', browserEntry.MAGIC_BYTES],
+  ])(
+    'is a copy on the %s entry: writing to it changes no classification and no output',
+    async (_name, magic) => {
+      const data = new Uint8Array([1, 2, 3]);
+      const manager = new CryptoManager(CHEAP);
+      const v1 = await manager.encryptBytes(data, PASSWORD);
+      const v2 = await manager.encryptContainer(data, PASSWORD);
+
+      const observe = async (): Promise<Record<string, unknown>> => ({
+        nodeHasMagic: nodeEntry.hasMagic(Buffer.from(v1)),
+        browserHasMagic: browserEntry.hasMagic(v1),
+        inspected: manager.inspectHeader(v1),
+        parsed: outcome(() => browserEntry.parseHeader(v1)),
+        packed: Array.from(
+          browserEntry.packHeader(browserEntry.KDF_ID_ARGON2ID, {
+            kind: 'argon2id',
+            memoryCost: 64,
+            timeCost: 1,
+            parallelism: 1,
+          })
+        ),
+        opened: await outcomeAsync(async () =>
+          Array.from(await manager.decryptBytes(v1, PASSWORD))
+        ),
+        openedContainer: await outcomeAsync(async () =>
+          Array.from((await manager.decryptContainer(v2, PASSWORD)).data)
+        ),
+        v1Header: Array.from(
+          (await manager.encryptBytes(data, PASSWORD)).slice(0, HEADER_LENGTH)
+        ),
+        v2Header: Array.from(
+          (await manager.encryptContainer(data, PASSWORD)).slice(
+            0,
+            HEADER_LENGTH
+          )
+        ),
+      });
+
+      const clean = await observe();
+      const original = Uint8Array.from(magic);
+      let mutated: Record<string, unknown>;
+      try {
+        magic.fill(0);
+        mutated = await observe();
+      } finally {
+        magic.set(original);
+      }
+
+      expect(clean['nodeHasMagic']).toBe(true);
+      expect(clean['inspected']).not.toBeNull();
+      expect(clean['opened']).toEqual([1, 2, 3]);
+      expect((clean['v2Header'] as number[]).slice(0, 5)).toEqual([
+        0x48, 0x50, 0x43, 0x52, 2,
+      ]);
+      expect(mutated).toEqual(clean);
+    }
+  );
+});

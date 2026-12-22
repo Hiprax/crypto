@@ -93,6 +93,21 @@ type HashWasmModule = {
 };
 
 /**
+ * Argon2's two optional inputs, stated as absent in every call.
+ *
+ * This library uses neither, but every provider looks for `secret` on the object
+ * it is given, and the native addon and the built-in also look for
+ * `associatedData`. Left out, either would be picked up from a polluted
+ * `Object.prototype` and silently derive a different key, so data sealed at that
+ * moment could never be opened again. An own `undefined` stops the lookup and
+ * leaves the derived key unchanged.
+ */
+const NO_OPTIONAL_INPUTS = Object.freeze({
+  secret: undefined,
+  associatedData: undefined,
+});
+
+/**
  * Provider tag for the loaded Argon2 implementation. Used in the friendly
  * error message and exposed via the test-only inspection helper so tests can
  * assert which fallback path was hit. Internal — do NOT import from outside
@@ -338,6 +353,7 @@ async function importNativeArgon2(): Promise<Argon2Hasher> {
         hashLength: options.hashLength,
         salt: options.salt,
         raw: true,
+        ...NO_OPTIONAL_INPUTS,
       });
       return Buffer.from(out);
     },
@@ -409,6 +425,7 @@ function importNodeBuiltinArgon2(): Argon2Hasher {
             tagLength: options.hashLength,
             memory: options.memoryCost,
             passes: options.timeCost,
+            ...NO_OPTIONAL_INPUTS,
           },
           (err, derivedKey) => {
             if (err) {
@@ -471,6 +488,7 @@ async function importHashWasmArgon2(): Promise<Argon2Hasher> {
         memorySize: options.memoryCost,
         hashLength: options.hashLength,
         outputType: 'binary',
+        ...NO_OPTIONAL_INPUTS,
       });
       return Buffer.from(out);
     },

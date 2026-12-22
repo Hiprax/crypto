@@ -77,8 +77,12 @@ const utf8Encoder = new TextEncoder();
 // instead of silently stripping it. This is counterintuitively named but is
 // what makes `utf8Decode` byte-for-byte match Node's `toString('utf8')`, which
 // never strips a BOM. `fatal` stays false so invalid sequences become U+FFFD,
-// also matching Node.
-const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+// also matching Node; it is spelled out so that a value on `Object.prototype`
+// cannot take its place.
+const utf8Decoder = new TextDecoder('utf-8', {
+  ignoreBOM: true,
+  fatal: false,
+});
 
 /**
  * base64 quanta (4 output characters each) emitted per `String.fromCharCode`

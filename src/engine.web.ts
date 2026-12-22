@@ -92,6 +92,7 @@ type HashWasmArgon2id = (options: {
   memorySize: number;
   hashLength: number;
   outputType: 'binary';
+  secret: undefined;
 }) => Promise<Uint8Array>;
 
 /**
@@ -177,6 +178,9 @@ async function webDeriveArgon2id(
     memorySize: params.memoryCost,
     hashLength: params.hashLength,
     outputType: 'binary',
+    // Stated as absent so that `hash-wasm` cannot pick it up from a polluted
+    // `Object.prototype` and silently derive a different key.
+    secret: undefined,
   });
 }
 

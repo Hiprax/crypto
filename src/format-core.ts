@@ -37,13 +37,23 @@ import { CryptoError, CryptoErrorType } from './types.js';
 import type { DecryptKdfLimits, ResolvedDecryptKdfLimits } from './types.js';
 
 /**
+ * The magic bytes this module compares against and writes: ASCII "HPCR". Never
+ * exported. A typed array cannot be frozen, so a consumer holding the array the
+ * parser uses could make every v1 ciphertext unrecognisable with one write.
+ */
+const MAGIC = new Uint8Array([0x48, 0x50, 0x43, 0x52]);
+
+/**
  * ASCII "HPCR" — magic bytes that identify v1 ciphertext.
  *
  * Held as a raw `Uint8Array` (the bytes `0x48 0x50 0x43 0x52`) so this module
  * stays free of any Node global. `./format.js` re-exports a Node byte-buffer
  * copy for backward compatibility.
+ *
+ * This is a copy for comparing against. Writing to it does not change what this
+ * library recognises or produces.
  */
-export const MAGIC_BYTES: Uint8Array = new Uint8Array([0x48, 0x50, 0x43, 0x52]);
+export const MAGIC_BYTES: Uint8Array = new Uint8Array(MAGIC);
 
 /** Length of magic bytes (4). */
 export const MAGIC_LENGTH = 4;
@@ -250,6 +260,28 @@ const CEILING_FIELDS = [
 const FLOOR_FIELDS = ['minWork', 'minPbkdf2Iterations'] as const;
 
 /**
+ * Read one option from a caller-supplied object, ignoring a value that exists
+ * only because `Object.prototype` carries it (prototype pollution). One of three
+ * identical private copies; the one in `core.ts` documents the rule.
+ */
+function readOption<T extends object, K extends keyof T>(
+  source: T,
+  key: K
+): T[K] | undefined {
+  if (!Object.hasOwn(Object.prototype, key)) {
+    return source[key];
+  }
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    if (Object.hasOwn(holder, key)) {
+      return source[key];
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return undefined;
+}
+
+/**
  * Validate a caller-supplied {@link DecryptKdfLimits} and resolve every field
  * to a concrete number.
  *
@@ -282,6 +314,9 @@ const FLOOR_FIELDS = ['minWork', 'minPbkdf2Iterations'] as const;
  * too; it deliberately does not re-validate `limits` (done above) or re-derive
  * satisfiability (done below).
  *
+ * Each field of `limits` is read once, and a value inherited only from
+ * `Object.prototype` counts as omitted.
+ *
  * @param limits - the caller's option value, or `undefined`; the only validated
  *   parameter
  * @param defaults - the runtime default table; must be one of the frozen tables
@@ -312,36 +347,55 @@ export function resolveDecryptKdfLimits(
         'INVALID_DECRYPT_KDF_LIMITS'
       );
     }
-    for (const field of [...CEILING_FIELDS, ...FLOOR_FIELDS]) {
-      const value = limits[field];
-      if (value === undefined) {
-        continue;
-      }
-      const isFloor = (FLOOR_FIELDS as readonly string[]).includes(field);
-      if (!Number.isInteger(value) || (isFloor ? value < 0 : value <= 0)) {
-        throw new CryptoError(
-          `decryptKdfLimits.${field} must be a ${isFloor ? 'non-negative' : 'positive'} integer`,
-          CryptoErrorType.INVALID_INPUT,
-          'INVALID_DECRYPT_KDF_LIMITS'
-        );
-      }
-      const ceiling = LIMIT_FORMAT_CEILING[field];
-      if (value > ceiling) {
-        throw new CryptoError(
-          `decryptKdfLimits.${field} (${value}) exceeds the wire-format cap of ` +
-            `${ceiling}. No ciphertext can carry a value above that cap, so this ` +
-            `limit could never bind. Use a value between ${isFloor ? 0 : 1} and ${ceiling}.`,
-          CryptoErrorType.INVALID_INPUT,
-          'DECRYPT_KDF_LIMIT_TOO_LARGE'
-        );
-      }
+  }
+
+  // One read per field, kept as own keys: the value validated below is the
+  // value used, and an omitted field cannot fall through to `Object.prototype`.
+  const readLimit = (
+    field: keyof ResolvedDecryptKdfLimits
+  ): number | undefined =>
+    limits === undefined ? undefined : readOption(limits, field);
+  const supplied: Readonly<
+    Record<keyof ResolvedDecryptKdfLimits, number | undefined>
+  > = {
+    maxMemoryCost: readLimit('maxMemoryCost'),
+    maxTimeCost: readLimit('maxTimeCost'),
+    maxParallelism: readLimit('maxParallelism'),
+    maxWork: readLimit('maxWork'),
+    maxPbkdf2Iterations: readLimit('maxPbkdf2Iterations'),
+    minWork: readLimit('minWork'),
+    minPbkdf2Iterations: readLimit('minPbkdf2Iterations'),
+  };
+
+  for (const field of [...CEILING_FIELDS, ...FLOOR_FIELDS]) {
+    const value = supplied[field];
+    if (value === undefined) {
+      continue;
+    }
+    const isFloor = (FLOOR_FIELDS as readonly string[]).includes(field);
+    if (!Number.isInteger(value) || (isFloor ? value < 0 : value <= 0)) {
+      throw new CryptoError(
+        `decryptKdfLimits.${field} must be a ${isFloor ? 'non-negative' : 'positive'} integer`,
+        CryptoErrorType.INVALID_INPUT,
+        'INVALID_DECRYPT_KDF_LIMITS'
+      );
+    }
+    const ceiling = LIMIT_FORMAT_CEILING[field];
+    if (value > ceiling) {
+      throw new CryptoError(
+        `decryptKdfLimits.${field} (${value}) exceeds the wire-format cap of ` +
+          `${ceiling}. No ciphertext can carry a value above that cap, so this ` +
+          `limit could never bind. Use a value between ${isFloor ? 0 : 1} and ${ceiling}.`,
+        CryptoErrorType.INVALID_INPUT,
+        'DECRYPT_KDF_LIMIT_TOO_LARGE'
+      );
     }
   }
 
   const pick = (
     field: (typeof CEILING_FIELDS)[number],
     ownValue: number
-  ): number => limits?.[field] ?? Math.max(defaults[field], ownValue);
+  ): number => supplied[field] ?? Math.max(defaults[field], ownValue);
 
   const resolved: ResolvedDecryptKdfLimits = {
     maxMemoryCost: pick('maxMemoryCost', own.memoryCost),
@@ -352,9 +406,9 @@ export function resolveDecryptKdfLimits(
       'maxPbkdf2Iterations',
       Math.max(own.pbkdf2Iterations, own.legacyPbkdf2Iterations)
     ),
-    minWork: limits?.minWork ?? defaults.minWork,
+    minWork: supplied.minWork ?? defaults.minWork,
     minPbkdf2Iterations:
-      limits?.minPbkdf2Iterations ?? defaults.minPbkdf2Iterations,
+      supplied.minPbkdf2Iterations ?? defaults.minPbkdf2Iterations,
   };
 
   // Fail CLOSED on an incoherent resolution. Reachable only by passing a
@@ -641,7 +695,7 @@ export function hasMagic(buf: Uint8Array): boolean {
     return false;
   }
   for (let i = 0; i < MAGIC_LENGTH; i += 1) {
-    if (buf[i] !== MAGIC_BYTES[i]) {
+    if (buf[i] !== MAGIC[i]) {
       return false;
     }
   }
@@ -685,7 +739,7 @@ function validateU16(value: number, field: string): number {
 export function packHeader(kdfId: KdfId, params: KdfHeaderParams): Uint8Array {
   const buf = new Uint8Array(HEADER_LENGTH);
   const view = viewOf(buf);
-  buf.set(MAGIC_BYTES, 0);
+  buf.set(MAGIC, 0);
   view.setUint8(MAGIC_LENGTH, FORMAT_VERSION);
   view.setUint8(MAGIC_LENGTH + VERSION_LENGTH, kdfId);
 

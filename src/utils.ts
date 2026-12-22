@@ -6,6 +6,28 @@ import { CryptoError, CryptoErrorType } from './types.js';
 import { isValidBase64url } from './codec.js';
 
 /**
+ * Read one option from a caller-supplied object, ignoring a value that exists
+ * only because `Object.prototype` carries it (prototype pollution). One of three
+ * identical private copies; the one in `core.ts` documents the rule.
+ */
+function readOption<T extends object, K extends keyof T>(
+  source: T,
+  key: K
+): T[K] | undefined {
+  if (!Object.hasOwn(Object.prototype, key)) {
+    return source[key];
+  }
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    if (Object.hasOwn(holder, key)) {
+      return source[key];
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return undefined;
+}
+
+/**
  * Validate if a file exists and is accessible (read).
  *
  * Calls `fs.promises.access(filePath, fs.constants.R_OK)` under the
@@ -192,8 +214,8 @@ export function validatePath(
   // starting from an `allowedRoot` of `C:\Users`) which the literal-`..`
   // check on its own cannot detect because `path.normalize` collapses
   // internal `..` cancel-outs to a clean path.
-  if (options?.allowedRoot !== undefined) {
-    const root = options.allowedRoot;
+  const root = readOption(options ?? {}, 'allowedRoot');
+  if (root !== undefined) {
     if (typeof root !== 'string' || root.length === 0) {
       return {
         isValid: false,
@@ -709,6 +731,9 @@ function defaultShouldRetry(error: Error): boolean {
  * delay grows exponentially with each subsequent failure). If every
  * attempt fails, the last captured error is re-thrown.
  *
+ * Every setting is read once, before the first call; changing `config` while
+ * the retries run has no effect.
+ *
  * Per-error retry control is available via `config.shouldRetry`. When
  * omitted, a built-in default policy is applied that does NOT retry
  * `CryptoError`s of type `INVALID_PASSWORD` or with code
@@ -736,28 +761,32 @@ export async function retryWithBackoff<T>(
   fn: () => Promise<T>,
   config: RetryConfig = { maxRetries: 3, baseDelay: 1000 }
 ): Promise<T> {
+  // Both settings are required by the type; the casts keep an untyped caller's
+  // omission behaving as it always has.
+  const maxRetries = readOption(config, 'maxRetries') as number;
+  const baseDelay = readOption(config, 'baseDelay') as number;
+  const shouldRetry = readOption(config, 'shouldRetry') ?? defaultShouldRetry;
   let lastError: Error | undefined;
 
-  for (let attempt = 0; attempt <= config.maxRetries; attempt++) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await fn();
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error));
 
-      if (attempt === config.maxRetries) {
+      if (attempt === maxRetries) {
         throw lastError;
       }
 
       // Decide whether to retry. The custom predicate (if provided)
       // takes precedence; otherwise fall back to the built-in default
       // policy that excludes password-related crypto errors.
-      const predicate = config.shouldRetry ?? defaultShouldRetry;
-      const allow = predicate(lastError, attempt);
+      const allow = shouldRetry(lastError, attempt);
       if (!allow) {
         throw lastError;
       }
 
-      const delay = config.baseDelay * Math.pow(2, attempt);
+      const delay = baseDelay * Math.pow(2, attempt);
       await sleep(delay);
     }
   }

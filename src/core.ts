@@ -217,6 +217,76 @@ const ARGON2_ID = 2;
 const HEADER_B64URL_PREFIX_CHARS = 32;
 
 /**
+ * Read one option from a caller-supplied object, ignoring a value that exists
+ * only because `Object.prototype` carries it.
+ *
+ * Every plain object inherits from `Object.prototype`. If code elsewhere in the
+ * host lets an attacker write a property there (prototype pollution), a plain
+ * read of an option the caller never passed returns the attacker's value. For
+ * this library that would mean header binding switched off, a decrypt budget
+ * raised to 4 GiB, or a passphrase of the attacker's choosing.
+ *
+ * Any other source is honoured: an own property, a getter on a class prototype,
+ * a value inherited from another object. While `Object.prototype` has no such
+ * key there is nothing to ignore, and the read is exactly a plain one. The
+ * value is always read through `source`, never through the prototype that holds
+ * it, because a getter needs the instance as its receiver.
+ *
+ * The same few lines live in `format-core.ts` and `utils.ts`: exporting the
+ * helper from `format-core.ts` would publish it, since the browser entry
+ * re-exports that whole module. Keep the three copies identical.
+ */
+function readOption<T extends object, K extends keyof T>(
+  source: T,
+  key: K
+): T[K] | undefined {
+  if (!Object.hasOwn(Object.prototype, key)) {
+    return source[key];
+  }
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    if (Object.hasOwn(holder, key)) {
+      return source[key];
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return undefined;
+}
+
+/** Every constructor option, always present as an OWN key. */
+type ManagerOptionsSnapshot = {
+  readonly [K in keyof Required<CryptoManagerOptions>]:
+    CryptoManagerOptions[K] | undefined;
+};
+
+/**
+ * Read every constructor option exactly once.
+ *
+ * Two properties matter. An omitted option becomes an own key holding
+ * `undefined`, so a later plain read of the snapshot cannot fall through to
+ * `Object.prototype`; do not turn this into conditional assignments. And a
+ * getter cannot pass validation with one value and be used with another. The
+ * mapped type makes an option missing from this list a compile error.
+ */
+function snapshotOptions(
+  supplied: CryptoManagerOptions
+): ManagerOptionsSnapshot {
+  return {
+    memoryCost: readOption(supplied, 'memoryCost'),
+    timeCost: readOption(supplied, 'timeCost'),
+    parallelism: readOption(supplied, 'parallelism'),
+    aad: readOption(supplied, 'aad'),
+    defaultPassphrase: readOption(supplied, 'defaultPassphrase'),
+    legacyMode: readOption(supplied, 'legacyMode'),
+    pbkdf2Iterations: readOption(supplied, 'pbkdf2Iterations'),
+    legacyPbkdf2Iterations: readOption(supplied, 'legacyPbkdf2Iterations'),
+    skipPasswordValidation: readOption(supplied, 'skipPasswordValidation'),
+    legacyHeaderAad: readOption(supplied, 'legacyHeaderAad'),
+    decryptKdfLimits: readOption(supplied, 'decryptKdfLimits'),
+  };
+}
+
+/**
  * Pure (static) password-strength validator. Does NOT depend on any
  * `CryptoCore` instance state — it is a deterministic function of the
  * password string alone. Extracted to module scope so that the
@@ -322,6 +392,13 @@ const CONTAINER_IV_LENGTH = 12;
 /** GCM tag length for every container segment (matches the v1 tag length). */
 const CONTAINER_TAG_LENGTH = 16;
 
+/**
+ * This module's private copy of the magic bytes, taken while the modules load
+ * and so before any consumer can hold the exported {@link MAGIC_BYTES}. Writing
+ * to that export cannot change the containers produced here.
+ */
+const CONTAINER_MAGIC = new Uint8Array(MAGIC_BYTES);
+
 /** Width of the big-endian u32 length prefix in front of the encrypted meta block. */
 const CONTAINER_META_LENGTH_FIELD_BYTES = 4;
 
@@ -413,7 +490,7 @@ function packContainerHeader(params: {
   parallelism: number;
 }): Uint8Array {
   const header = new Uint8Array(HEADER_LENGTH);
-  header.set(MAGIC_BYTES, 0);
+  header.set(CONTAINER_MAGIC, 0);
   const view = viewOf(header);
   view.setUint8(MAGIC_LENGTH, CONTAINER_VERSION);
   view.setUint8(MAGIC_LENGTH + VERSION_LENGTH, KDF_ID_ARGON2ID);
@@ -797,7 +874,9 @@ export abstract class CryptoCore {
   protected readonly decryptKdfLimits: ResolvedDecryptKdfLimits;
 
   /**
-   * @param options - user-supplied manager options (validated here).
+   * @param suppliedOptions - user-supplied manager options (validated here).
+   *   Read once into a snapshot; a value inherited only from
+   *   `Object.prototype` is ignored.
    * @param engine - the runtime cryptographic engine.
    * @param defaultProfile - the runtime's default Argon2id cost profile,
    *   used when the corresponding `options` field is omitted (Node injects
@@ -809,7 +888,7 @@ export abstract class CryptoCore {
    *   `DEFAULT_DECRYPT_KDF_LIMITS`.
    */
   constructor(
-    options: CryptoManagerOptions,
+    suppliedOptions: CryptoManagerOptions,
     engine: CryptoEngine,
     defaultProfile: {
       memoryCost: number;
@@ -818,6 +897,9 @@ export abstract class CryptoCore {
       decryptKdfLimits: ResolvedDecryptKdfLimits;
     }
   ) {
+    // The only read of the caller's object. Everything below uses the snapshot.
+    const options = snapshotOptions(suppliedOptions);
+
     this.engine = engine;
     this.algorithm = EncryptionAlgorithm.AES_256_GCM;
     this.keyLength = 32; // 256 bits
@@ -2342,11 +2424,15 @@ export abstract class CryptoCore {
 
     // Validate + encode the optional metadata strings up front (before any
     // key derivation), so bad metadata fails fast.
+    const metaInput = meta ?? {};
     const filenameBytes = this.encodeContainerMetaField(
-      meta?.filename,
+      readOption(metaInput, 'filename'),
       'filename'
     );
-    const mimeBytes = this.encodeContainerMetaField(meta?.mime, 'mime');
+    const mimeBytes = this.encodeContainerMetaField(
+      readOption(metaInput, 'mime'),
+      'mime'
+    );
 
     let kek: Uint8Array | null = null;
     let dek: Uint8Array | null = null;
@@ -2591,11 +2677,16 @@ export abstract class CryptoCore {
       metaPlain = null;
 
       const resultMeta: ContainerMetadata = { size: meta.size };
-      if (meta.filename !== undefined) {
-        resultMeta.filename = meta.filename;
+      // `meta` lacks a field the producer did not seal, so a plain read could
+      // pick one up from a polluted `Object.prototype` and return it here as if
+      // it had been authenticated.
+      const filename = readOption(meta, 'filename');
+      if (filename !== undefined) {
+        resultMeta.filename = filename;
       }
-      if (meta.mime !== undefined) {
-        resultMeta.mime = meta.mime;
+      const mime = readOption(meta, 'mime');
+      if (mime !== undefined) {
+        resultMeta.mime = mime;
       }
       return { data: dataPlain, meta: resultMeta };
     } catch (error) {

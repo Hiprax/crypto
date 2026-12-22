@@ -43,12 +43,14 @@ export const TOOLS = {
     pattern: /^osv-scanner version: (\d+\.\d+\.\d+)$/m,
     hint: 'https://github.com/google/osv-scanner/releases/tag/v2.4.0',
   },
+  // Python 3.13: one of its dependencies has no ready-made build for 3.15, which
+  // uv would choose, and compiling it needs a C compiler.
   semgrep: {
     version: '1.179.0',
     command: 'semgrep',
     versionArgs: ['--version'],
     pattern: /^(\d+\.\d+\.\d+)$/m,
-    hint: 'uv tool install semgrep==1.179.0',
+    hint: 'uv tool install --python 3.13 semgrep==1.179.0',
   },
   actionlint: {
     version: '1.7.12',
@@ -147,11 +149,15 @@ export const ARGS = {
   npmSignatures: () => ['audit', 'signatures', ...EVERY_DEPENDENCY, '--json'],
   // `--text`: git shows no content for a file it takes for binary, and one NUL
   // byte is enough for that. `remerge` (git 2.36) shows what somebody added while
-  // resolving a conflict, which git leaves out by default.
+  // resolving a conflict, which git leaves out by default. `--platform none`: no
+  // links in the report. To make them gitleaks parses the URL of the remote, and
+  // it logs an error, which fails the gate, for an SSH alias such as `git@my_host:`.
   gitleaksHistory: report => [
     'git',
     '.',
     '--log-opts=--all --text --diff-merges=remerge',
+    '--platform',
+    'none',
     ...gitleaksOptions(report),
   ],
   gitleaksPackage: (directory, report) => [

@@ -63,6 +63,13 @@
   another version than the recorded one, or skipped a file. It is not part of `npm run verify`, because it needs a network
   connection and tools that `npm ci` does not install. The published code does not change. `README.md` describes the
   command, and one of its sentences is reworded because a secret scanner took it for a key.
+- **README section "REMOTE TEST EXECUTION GUIDE"** (`README.md`, `scripts/security-gates.mjs`,
+  `src/__tests__/security-gates.test.ts`, `src/__tests__/esm-smoke.test.ts`). For contributors: how to run every gate on
+  another machine over SSH, so that a lost connection does not stop it, how to tell a finished run from a killed one, and
+  how to read the result. A test keeps the tool versions in it equal to the ones that `npm run check:security` requires.
+  Trying it with an empty home directory led to three corrections: `check:security` no longer fails when the git remote is an SSH
+  alias that gitleaks cannot parse, its hint for installing semgrep works without a C compiler, and the test suite no
+  longer leaves a folder in the temporary directory after each run.
 
 ### Changed
 

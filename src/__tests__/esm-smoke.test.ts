@@ -64,6 +64,11 @@ const TEST_DIR = mkdtempSync(
   path.join(os.tmpdir(), 'hiprax-crypto-esm-smoke-')
 );
 
+// For the whole file: more than one `describe` below writes there.
+afterAll(() => {
+  rmSync(TEST_DIR, { recursive: true, force: true });
+});
+
 /**
  * Every `.d.ts` a browser consumer's compiler reaches from the `browser`
  * export condition: `dist/index.browser.d.ts` plus everything it (transitively)
@@ -186,10 +191,6 @@ describe('ESM smoke (Task 31)', () => {
         );
       }
     }
-  });
-
-  afterAll(() => {
-    rmSync(TEST_DIR, { recursive: true, force: true });
   });
 
   it('package.json declares ESM with a conditional root export and no require anywhere', () => {

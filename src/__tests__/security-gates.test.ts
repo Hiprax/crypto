@@ -415,6 +415,8 @@ describe('how the tools are called', () => {
       'git',
       '.',
       '--log-opts=--all --text --diff-merges=remerge',
+      '--platform',
+      'none',
       ...gitleaksOptions,
     ]);
     expect(gates.ARGS.gitleaksPackage('/tmp/neutral', 'r.json')).toEqual([
@@ -1482,5 +1484,60 @@ describe('the command itself, on a machine without any of the tools', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('README: REMOTE TEST EXECUTION GUIDE', () => {
+  const README = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8');
+  const guide =
+    /^## REMOTE TEST EXECUTION GUIDE\n([\s\S]*?)^## /m.exec(README)?.[1] ?? '';
+
+  // Where the guide names a version of a tool: in what it downloads or installs.
+  const INSTALLED: Record<string, RegExp> = {
+    gitleaks:
+      /gitleaks_(\d[\d.]*\d)_linux|gitleaks\/releases\/download\/v([\d.]+)\//g,
+    'osv-scanner': /osv-scanner\/releases\/download\/v([\d.]+)\//g,
+    semgrep: /semgrep==([\d.]+)/g,
+    actionlint:
+      /actionlint_(\d[\d.]*\d)_linux|actionlint\/releases\/download\/v([\d.]+)\//g,
+    shellcheck:
+      /shellcheck-v(\d[\d.]*\d)\.linux|shellcheck\/releases\/download\/v([\d.]+)\//g,
+    zizmor: /zizmor (\d[\d.]*\d)/g,
+  };
+
+  it('covers every tool that check:security requires', () => {
+    expect(Object.keys(INSTALLED)).toEqual(Object.keys(gates.TOOLS));
+  });
+
+  it.each(Object.keys(INSTALLED))(
+    'installs %s at the version the gates require, and at no other',
+    name => {
+      const named = [...guide.matchAll(INSTALLED[name] as RegExp)].map(
+        match => match[1] ?? match[2]
+      );
+      expect([...new Set(named)]).toEqual([gates.TOOLS[name].version]);
+    }
+  );
+
+  it('installs semgrep with the command that a failed gate prints', () => {
+    expect(guide.split('\n')).toContain(gates.TOOLS.semgrep.hint);
+  });
+
+  it('runs only npm scripts that exist', () => {
+    const { scripts } = JSON.parse(
+      readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')
+    ) as { scripts: Record<string, string> };
+    const used = new Set(
+      [...guide.matchAll(/npm run ([\w:-]+)/g)].map(match => String(match[1]))
+    );
+    for (const gate of [
+      'verify',
+      'test:coverage',
+      'test:browser',
+      'check:security',
+    ]) {
+      expect(used).toContain(gate);
+    }
+    expect([...used].filter(name => !(name in scripts))).toEqual([]);
   });
 });

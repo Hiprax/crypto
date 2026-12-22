@@ -25,7 +25,7 @@
 | **Configuration**   | [Sync vs async](#asynchronous-vs-synchronous-operations) · [Progress callbacks](#progress-callbacks-for-file-ops) · [Security levels](#security-levels) · [Password requirements](#password-requirements)                                                                                                                                                                       |
 | **Security**        | [Security features](#-security-features) · [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext) · [Key commitment](#aes-gcm-is-not-key-committing) · [(key, IV) reuse boundary](#aes-gcm-key-iv-reuse--security-boundary-for-the-low-level-api) · [Post-quantum security](#-post-quantum-security) · [Threat model](#-threat-model) · [SECURITY.md](SECURITY.md) |
 | **Errors**          | [Error handling](#-error-handling) · [Error types](#error-types) · [The original error](#the-original-error-cause) · [AES-GCM size limit](#the-aes-gcm-per-invocation-size-limit) · [Container error codes](#container-error-codes)                                                                                                                                                                                               |
-| **Project**         | [Testing](#-testing) · [Benchmarks](#-benchmarks) · [Development](#-development) · [Contributing](#-contributing) · [Changelog](CHANGELOG.md) · [License](#-license)                                                                                                                                                                                                            |
+| **Project**         | [Testing](#-testing) · [Remote test execution guide](#remote-test-execution-guide) · [Benchmarks](#-benchmarks) · [Development](#-development) · [Contributing](#-contributing) · [Changelog](CHANGELOG.md) · [License](#-license)                                                                                                                                                                                                            |
 
 ---
 
@@ -2257,6 +2257,256 @@ Those commands form the first three of four tiers, measured on **2026-09-22** on
 FAST is a strict prefix of FULL, and within one session the ~9 seconds between them buy all four remaining gates, so there is no reason to run FAST when FULL is affordable. The coverage ratchet is enforced by `npm run test:coverage`, which CI runs in its equivalent form (`npm test -- --coverage`) on its Ubuntu / Node 22 leg; note that `npm run verify` runs Jest without `--coverage`, so a green `verify` does not by itself assert the coverage floor.
 
 The SECURITY tier runs every security scanner of the project in one command: `npm audit` (all dependencies, and those a consumer installs) and `npm audit signatures`, [gitleaks](https://github.com/gitleaks/gitleaks) over the whole git history and over the files that would be published, [osv-scanner](https://github.com/google/osv-scanner), [zizmor](https://github.com/zizmorcore/zizmor) and [actionlint](https://github.com/rhysd/actionlint) over the workflows, and [semgrep](https://github.com/semgrep/semgrep) over the sources and the package. It fails on a high or critical advisory (on any advisory in what a consumer installs), on a secret, on a finding in a workflow or in the code, and when a scanner is missing, has another version than the recorded one, or did not read what it was given. Lower advisories are counted in its output but do not fail it. It needs a network connection and tools that `npm ci` does not install (it prints where to get each one), so it is not part of `npm run verify` or of any workflow. The reports stay in a temporary directory, whose path it prints.
+
+To run all of this on another machine, see the [remote test execution guide](#remote-test-execution-guide).
+
+## REMOTE TEST EXECUTION GUIDE
+
+How to run every gate of this repository on another machine over SSH, so that a lost connection does not stop it. It is for contributors; users of the package do not need it. It assumes a machine that you can already reach with `ssh spare`. Nothing in it is specific to a cloud provider.
+
+### What you are signing up for
+
+Minutes, not hours. One run does the following, in this order:
+
+| Gate | Command | 4 CPUs, 8 GB | 48 threads, busy |
+| --- | --- | --- | --- |
+| `install` | `npm ci` | 4 s | 4 s |
+| `verify` | `npm run verify` | 103 s | 97 s |
+| `coverage` | `npm run test:coverage` | 76 s | 77 s |
+| `browser` | `npm run build && npm run test:browser` | 13 s | 17 s |
+| `security` | `npm run check:security` | 78 s | 77 s |
+| | all five | **4 min 34 s** | **4 min 32 s** |
+
+Measured on 2026-12-22 with Node.js 24.22.3, both at the same time: a 48-thread machine that other work was using too, and on it a clean Ubuntu 24.04 container limited to 4 CPUs and 8 GB of memory. The Jest suite takes most of the time, once in `verify` and once more with coverage; the larger machine was hardly faster. `security` varies most: an earlier run in the container took 48 s.
+
+The benchmarks (`npm run bench`) belong to no tier and are not part of this.
+
+### Provision the machine, once
+
+The commands are for Ubuntu 24.04 on x86-64. On another system, install the same tools from the release pages that they come from. First the system packages:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl git rsync tar xz-utils
+```
+
+Then Node.js, checked against its SHA-256 before it is unpacked. Skip this block if the machine has version 24 or newer, or 22.13 or a later 22: the package itself supports every 22, but ESLint does not.
+
+```bash
+mkdir -p ~/crypto-tools ~/.local/bin && cd ~/crypto-tools
+curl -fsSLO https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz
+echo '4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb  node-v24.22.3-linux-x64.tar.xz' | sha256sum --check &&
+  tar -xJf node-v24.22.3-linux-x64.tar.xz -C ~/.local --strip-components=1
+```
+
+Then the scanners, checked in the same way:
+
+```bash
+mkdir -p ~/crypto-tools ~/.local/bin && cd ~/crypto-tools
+github=https://github.com
+curl -fsSLO $github/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+curl -fsSLO $github/google/osv-scanner/releases/download/v2.4.0/osv-scanner_linux_amd64
+curl -fsSLO $github/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+curl -fsSLO $github/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+curl -fsSLO $github/astral-sh/uv/releases/download/0.13.6/uv-x86_64-unknown-linux-gnu.tar.gz
+
+sha256sum --check <<'SUMS' || echo 'STOP: do not unpack these files'
+551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks_8.30.1_linux_x64.tar.gz
+15314940c10d26af9c6649f150b8a47c1262e8fc7e17b1d1029b0e479e8ed8a0  osv-scanner_linux_amd64
+8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz
+8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  shellcheck-v0.11.0.linux.x86_64.tar.xz
+f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645  uv-x86_64-unknown-linux-gnu.tar.gz
+SUMS
+```
+
+If every line says `OK`, unpack them:
+
+```bash
+cd ~/crypto-tools
+tar -xzf gitleaks_8.30.1_linux_x64.tar.gz -C ~/.local/bin gitleaks
+tar -xzf actionlint_1.7.12_linux_amd64.tar.gz -C ~/.local/bin actionlint
+tar -xJf shellcheck-v0.11.0.linux.x86_64.tar.xz -C ~/.local/bin --strip-components=1 shellcheck-v0.11.0/shellcheck
+tar -xzf uv-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin --strip-components=1
+install -m 755 osv-scanner_linux_amd64 ~/.local/bin/osv-scanner
+export PATH="$HOME/.local/bin:$PATH"
+uv tool install --python 3.13 semgrep==1.179.0
+```
+
+`uvx`, which comes with uv, downloads zizmor 1.33.1 on first use. The versions are not a suggestion: `npm run check:security` fails on any other one, because its results are recorded for these.
+
+| Tool | Needed by | If it is missing |
+| --- | --- | --- |
+| Node.js 22 or newer | everything | `npm ci` only warns (`EBADENGINE`), skips `argon2` and then fails in the build with `Cannot find module 'argon2'` |
+| gitleaks, osv-scanner, semgrep, actionlint, shellcheck, uv | `check:security` | the gate `tools` fails and prints where to get it |
+| `git`, `tar` | `check:security` | without `git` the gates that list files or read the history fail, without `tar` those that read the package |
+| `mkfifo` (part of every normal Linux) | `verify`, `test:coverage` | the tests that use a named pipe fail with `spawnSync mkfifo ENOENT` |
+| Chromium and its system libraries | `test:browser` | see below |
+| Network access | `npm ci`, `check:security` | `npm ci` fails; the audits, osv-scanner and semgrep fail |
+
+Then the repository, with its whole history (no `--depth`: the secret scan reads every commit), and the browser. For a branch other than `main`, push it, clone the repository or fork that has it, and add `-b <branch>` to `git clone`.
+
+```bash
+git clone https://github.com/Hiprax/crypto.git ~/crypto
+cd ~/crypto
+npm ci
+npx playwright install --with-deps chromium
+```
+
+**Chromium is the one prerequisite that is easy to miss, because nothing declares it.** `npm ci` does not install it and no script checks for it. Without it `npm run test:browser` fails with `Executable doesn't exist` and `no tests`, and without `--with-deps` it fails with `error while loading shared libraries`. Both look like a broken suite; neither is. Run the last command again after every upgrade of `playwright`, which wants its own Chromium version.
+
+Plan for 4 GB of disk space. A home directory with everything above in it, after one run, came to 2.5 GB: `~/.local` 786 MB (mostly Node.js and semgrep), Chromium 700 MB, the npm cache 388 MB, the cache of uv 376 MB (partly shared with `~/.local`), the checkout 251 MB (`node_modules/` 242 MB, `coverage/` 3 MB, `dist/` under 1 MB) and the vulnerability database of osv-scanner 216 MB. The system packages, most of them for Chromium, add about 450 MB, and each run directory 18 MB. The processes of a run used up to 2 GB of memory with 4 CPUs; Jest starts one worker less than there are CPUs, so more CPUs need more memory. The run keeps its temporary files in its own directory (up to 64 MB), not in `/tmp`, which on many systems is held in memory.
+
+### Confirm the machine before you start
+
+```bash
+cd ~/crypto
+node --input-type=module -e '
+import { execFileSync } from "node:child_process";
+import { chromium } from "playwright";
+import { TOOLS } from "./scripts/security-gates.mjs";
+console.log("node", process.version);
+for (const [name, tool] of Object.entries(TOOLS)) {
+  let found = "MISSING";
+  try {
+    const out = execFileSync(tool.command, tool.versionArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    found = tool.pattern.exec(out)?.[1] ?? "UNREADABLE";
+  } catch {}
+  console.log(name, found, found === tool.version ? "ok" : `WRONG, needs ${tool.version}: ${tool.hint}`);
+}
+const browser = await chromium.launch();
+console.log("chromium", browser.version(), "ok");
+await browser.close();
+'
+df -h ~/crypto
+```
+
+The line of every tool and of Chromium must end in `ok`. This takes a few seconds, and it really starts Chromium.
+
+### Start it so that a lost connection cannot stop it
+
+Write the script once. It stays outside the checkout, because the source scan also reads untracked files:
+
+```bash
+cat > ~/crypto-run.sh <<'SCRIPT'
+#!/bin/sh
+# crypto-run.sh <checkout> <run directory>
+run=$2
+: > "$run/gates.txt"
+echo $$ > "$run/pid"
+export PATH="$HOME/.local/bin:$PATH" TMPDIR="$run/tmp"
+
+finish() {
+  echo "$1" > "$run/exit-code"
+  exit "$1"
+}
+
+failed=0
+gate() {
+  name=$1
+  shift
+  echo "$name" > "$run/current"
+  start=$(date +%s)
+  "$@" > "$run/$name.log" 2>&1
+  code=$?
+  echo "$name exit=$code $(($(date +%s) - start))s" >> "$run/gates.txt"
+  [ "$code" -eq 0 ] || failed=1
+  return "$code"
+}
+
+cd "$1" || finish 2
+gate install npm ci || finish 2
+gate verify npm run verify
+gate coverage npm run test:coverage
+gate browser sh -c 'npm run build && npm run test:browser'
+gate security npm run check:security
+finish "$failed"
+SCRIPT
+```
+
+Then start it, once per run:
+
+```bash
+RUN=~/crypto-runs/$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p "$RUN/tmp"
+setsid --fork sh ~/crypto-run.sh ~/crypto "$RUN" > "$RUN/run.log" 2>&1 < /dev/null
+sleep 1
+ps -o pid,ppid,sid,tty,cmd -p "$(cat "$RUN/pid")"
+```
+
+The line that `ps` prints is the proof that you can log out: the parent is process 1 and there is no terminal (`?`). `setsid --fork` gives the run a session of its own, which the end of your SSH session does not reach. The script goes on after a failed gate, so that one failure does not hide the next, and stops early only if `npm ci` fails.
+
+### Check on it, and tell finished from killed
+
+```bash
+RUN=$(ls -d ~/crypto-runs/* | tail -n 1)
+cat "$RUN/gates.txt"
+if [ -f "$RUN/exit-code" ]; then
+  echo "FINISHED, exit $(cat "$RUN/exit-code")"
+elif pgrep -s "$(cat "$RUN/pid")" > /dev/null; then
+  echo "RUNNING: $(cat "$RUN/current")"
+else
+  echo "KILLED during $(cat "$RUN/current"): it left no verdict"
+fi
+```
+
+This is one check for all three questions, from any later connection. `exit-code` is written last, so it is the only proof that a run finished; a process ID is not, because another process can get the same one. To follow the gate that is running: `tail -f "$RUN/$(cat "$RUN/current").log"`. It can stay silent for more than a minute while Jest runs its slowest suites, and `check:security` prints its results only at the end, so compare the time with the table above before you call a gate stuck. In `check:security` every scanner is stopped after five minutes, which counts as a failure.
+
+A run that was killed says so and names the gate. The script cannot know why. The usual reasons are a restart (`uptime -s`), too little memory (the kernel log says so, and reading it needs administrator rights), or a system that ends all processes of a user at logout (`KillUserProcesses=yes` in the configuration of `systemd-logind`; Ubuntu does not do that by default).
+
+### Read the verdict
+
+| `exit-code` | Meaning |
+| --- | --- |
+| `0` | every gate passed |
+| `1` | at least one gate failed: `grep -v exit=0 "$RUN/gates.txt"` names it, `$RUN/<gate>.log` has its output |
+| `2` | nothing was tested: the checkout is missing (`run.log` says so) or `npm ci` failed (`install.log`) |
+| no file | still running, or killed |
+
+### Re-running only what failed
+
+Fix the cause, then run that command alone in the checkout, for example `npm run check:security`. `verify` stops at its first failure, so everything after the step that failed was not run: repeat the step, for example `npm run lint`, and then all of `npm run verify`. `test:browser` tests `dist/`, so run `npm run build` before it. This is only for finding the cause. The verdict that counts is a new complete run with `exit-code` 0. To test newer commits, run `git pull --ff-only` first.
+
+Do not start a second run in the same checkout while one is running: every gate but `coverage` deletes and rebuilds `dist/`.
+
+### When something goes wrong
+
+- **`uv tool install` ends with `No such file or directory: 'cc'`.** uv chose a Python version for which a dependency of semgrep has no ready-made build. Use the command above with `--python 3.13`; it needs no compiler.
+- **`npm: command not found` from `ssh spare 'npm …'`.** Such a command does not read your login profile, so `~/.local/bin` is not in `PATH`. Use `ssh spare "bash -lc 'cd crypto && npm run lint'"`. The run script sets `PATH` itself.
+- **`the clone is shallow`** in `security.log`. Run `git fetch --unshallow`.
+- **`re-baseline deliberately`** in `security.log`. A scanner has another version than the one listed above. Install the listed one.
+- **`printed no report of the expected shape`** for the npm gates, together with failures of osv-scanner and semgrep. The machine has no network access, or a proxy blocks it.
+- **`check:security` fails although nothing changed.** It asks for today's advisories and rules, so a new one can turn it red. Read the finding; do not repeat the run until it passes.
+- **A gate has `exit=137`, and its log ends with `Killed`.** Something ended that process, usually the kernel because memory ran out.
+
+### Bring the results home
+
+Run this on your own machine:
+
+```bash
+rsync -az spare:crypto-runs/ crypto-runs/
+```
+
+One run is about 18 MB. The reports of the scanners are in `tmp/crypto-security-*`; `summary.json` there has every verdict. The coverage report stays in the checkout, in `coverage/`.
+
+A run changes no tracked file. In the checkout it writes only to `node_modules/`, `dist/` and `coverage/`, which git ignores; everything else goes to the run directory and to the caches of the tools. Nothing has to be committed afterwards, and nothing should be: the logs contain your user name, absolute paths and the list of every dependency.
+
+### When it is over
+
+To stop a run, end its whole session, not only the script. It then counts as killed. Do this only while the check above says `RUNNING`: later the same number can belong to another process.
+
+```bash
+RUN=$(ls -d ~/crypto-runs/* | tail -n 1)
+pkill -TERM -s "$(cat "$RUN/pid")"
+```
+
+To remove what this guide put on the machine, except the system packages, the contents of `~/.local` and `~/.npm`, and a few small files of semgrep:
+
+```bash
+rm -rf ~/crypto ~/crypto-run.sh ~/crypto-runs ~/crypto-tools
+rm -rf ~/.cache/ms-playwright ~/.cache/osv-scanner ~/.cache/uv
+```
+
+The second line empties caches that other projects of the same user may share.
 
 ## ⚡ Benchmarks
 

@@ -76,6 +76,7 @@ import {
   assertGcmPlaintextLimit,
 } from '../format-core';
 import { CryptoManager } from '../crypto-manager';
+import { nodeEngine } from '../engine.node';
 import { CryptoError, CryptoErrorType } from '../types';
 
 /**
@@ -271,6 +272,33 @@ describe('in-memory AES-GCM entry points refuse an oversized payload', () => {
     expect(decipherSpy).not.toHaveBeenCalled();
   });
 
+  it('decryptBytes allows for the longer front of a v3 ciphertext', async () => {
+    // 22 + 32 + 12 + 32 + 16 bytes come before the ciphertext, 32 more than in v1.
+    const cm = new CryptoManager({ ...LOW_COST, keyCommitment: true });
+    const real = await cm.encryptBytes(new Uint8Array([9, 9, 9]), PASSWORD);
+    const kdf = jest.spyOn(nodeEngine, 'deriveArgon2id');
+
+    const error = await captureThrow(() =>
+      cm.decryptBytes(
+        withFakedLength(real, MAX_GCM_PLAINTEXT_BYTES + 1 + 114),
+        PASSWORD
+      )
+    );
+    expectGcmRefusal(error, CryptoError, CryptoErrorType);
+    expect(kdf).not.toHaveBeenCalled();
+
+    // One byte less is the largest ciphertext there can be. The bytes behind the
+    // faked length do not exist, so that call ends here instead of decrypting.
+    kdf.mockRejectedValueOnce(new Error('past the length check'));
+    const atLimit = await captureThrow(() =>
+      cm.decryptBytes(
+        withFakedLength(real, MAX_GCM_PLAINTEXT_BYTES + 114),
+        PASSWORD
+      )
+    );
+    expect(atLimit).toMatchObject({ code: 'KEY_DERIVATION_FAILED' });
+  });
+
   it('encryptData refuses without constructing a cipher, and keeps the typed code', () => {
     const cm = new CryptoManager(LOW_COST);
     const cipherSpy = jest.spyOn(nodeCrypto, 'createCipheriv');
@@ -377,7 +405,8 @@ describe('in-memory AES-GCM entry points refuse an oversized payload', () => {
  * and the case would go green-then-red for the wrong reason. Every other read
  * returns the REAL `bytesRead`, which matters for the red side: if a guard is
  * deleted, the body loop hits a short read almost immediately and fails with
- * `Unexpected EOF while reading ...` instead of grinding through ~10^6
+ * `INPUT_FILE_CHANGED` (encrypt) or `Unexpected EOF while reading ...`
+ * (decrypt) instead of grinding through ~10^6
  * synthetic 64 KiB chunks and dying on Jest's default timeout — a timeout
  * names no defect.
  *
@@ -558,7 +587,7 @@ describe('file AES-GCM entry points refuse an oversized file', () => {
   it('decryptFileSync refuses BEFORE the 600 000-iteration PBKDF2 and before the temp file exists', async () => {
     // The hoist this phase performs is exactly what this case pins: with the
     // guard left where `bodyLen` used to be computed, `deriveKeySync` and
-    // `openSync(tempPath, 'w')` would both have already run.
+    // `openSync(newTempPath, 'wx')` would both have already run.
     const mod = await importManagerWithFakedFileSize(
       MAX_GCM_PLAINTEXT_BYTES + 83
     );
@@ -603,6 +632,58 @@ describe('file AES-GCM entry points refuse an oversized file', () => {
     expect(mod.openedHandles).toHaveLength(1);
     expect((mod.openedHandles[0] as FileHandle).fd).toBe(-1);
   });
+
+  it.each(['decryptFile', 'decryptFileSync'] as const)(
+    '%s allows for the longer front of a v3 file',
+    async method => {
+      // 22 + 32 + 12 + 32 bytes come before the ciphertext and 16 after it.
+      const committing = new CryptoManager({
+        ...LOW_COST,
+        keyCommitment: true,
+      });
+      const dir = makeCaseDir('dec-v3');
+      const sealed = path.join(dir, 'v3.enc');
+      const outputPath = path.join(dir, 'out.txt');
+      if (method === 'decryptFile') {
+        await committing.encryptFile(plaintextFile, sealed, PASSWORD);
+      } else {
+        committing.encryptFileSync(plaintextFile, sealed, PASSWORD);
+      }
+      const macSpy = jest.spyOn(nodeCrypto, 'createHmac');
+
+      const over = await importManagerWithFakedFileSize(
+        MAX_GCM_PLAINTEXT_BYTES + 1 + 114
+      );
+      const error = await captureThrow(() =>
+        new over.CryptoManager(LOW_COST)[method](sealed, outputPath, PASSWORD)
+      );
+      expectGcmRefusal(error, over.CryptoError, over.CryptoErrorType);
+      // The commitment is what the derived key is used for first.
+      expect(macSpy).not.toHaveBeenCalled();
+
+      // One byte less is the largest file there can be. This one ends long
+      // before that, so the call fails when it reads the body.
+      const atLimit = await importManagerWithFakedFileSize(
+        MAX_GCM_PLAINTEXT_BYTES + 114
+      );
+      expect(
+        await captureThrow(() =>
+          new atLimit.CryptoManager(LOW_COST)[method](
+            sealed,
+            outputPath,
+            PASSWORD
+          )
+        )
+      ).toMatchObject({
+        code:
+          method === 'decryptFile'
+            ? 'DECRYPTION_FAILED'
+            : 'INVALID_ENCRYPTED_FILE_SIZE',
+      });
+      expect(macSpy).toHaveBeenCalledTimes(2);
+      expect(realFs.readdirSync(dir)).toEqual(['v3.enc']);
+    }
+  );
 
   it('arms the same spies in the SAME mocked module generation (anti-vacuity)', async () => {
     // The four cases above rest entirely on `not.toHaveBeenCalled()`: the

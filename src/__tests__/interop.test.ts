@@ -29,6 +29,9 @@
  *      `metaLen` field is refused by the pre-authentication structural parse,
  *      with its own code and before any Argon2id work happens at all.
  *
+ *   5. Committed Node-produced vectors of format v3, the key-committing one
+ *      (`fixtures/node-vectors-v3.json`), open in both builds.
+ *
  * The two engines derive bit-identical Argon2id keys (RFC 9106; proven at the
  * primitive layer in `engine-web.test.ts`) and byte-identical AES-256-GCM
  * output, which is what makes the crossing work.
@@ -116,6 +119,9 @@ interface NodeContainerVector {
   container: string;
 }
 
+/** One golden of format v3. `aad` is given where it is not the default. */
+type NodeVectorV3 = NodeVector & { aad?: string };
+
 interface NodeVectorsFixture {
   generatedWith: { package: string; version: string; kdf: string };
   kdfParams: { memoryCost: number; timeCost: number; parallelism: number };
@@ -134,6 +140,15 @@ function loadFixture(): NodeVectorsFixture {
       { cause: err }
     );
   }
+}
+
+/** Read the committed v3 vectors. They are not regenerated to make a test pass. */
+function loadV3Vectors(): NodeVectorV3[] {
+  const file = path.join(path.dirname(FIXTURE_PATH), 'node-vectors-v3.json');
+  const { vectors } = JSON.parse(readFileSync(file, 'utf8')) as {
+    vectors: NodeVectorV3[];
+  };
+  return vectors;
 }
 
 /** True when an error is the documented "Argon2id unavailable" graceful state. */
@@ -439,6 +454,45 @@ describe('cross-runtime interop — one wire format round-trips Node <-> browser
           vector.password
         );
         expect(recovered).toBe(vector.plaintext);
+      });
+    }
+  });
+
+  describe('Node-produced v3 golden vectors (fixtures/node-vectors-v3.json)', () => {
+    const vectors = loadV3Vectors();
+
+    it('are all there', () => {
+      expect(vectors).toHaveLength(6);
+    });
+
+    for (const vector of vectors) {
+      it(`open in both builds, and under no other password or aad: ${vector.description}`, async () => {
+        const { memoryCost, timeCost, parallelism, ciphertext } = vector;
+        const context = vector.aad === undefined ? {} : { aad: vector.aad };
+        const builds = [
+          new NodeCryptoManager(context),
+          ...(webEngineReady ? [new BrowserCryptoManager(context)] : []),
+        ];
+        for (const cm of builds) {
+          expect(cm.inspectHeader(ciphertext)).toEqual({
+            version: 3,
+            kdfId: 0,
+            params: { kind: 'argon2id', memoryCost, timeCost, parallelism },
+            headerLen: HEADER_LENGTH,
+          });
+          expect(await cm.decryptText(ciphertext, vector.password)).toBe(
+            vector.plaintext
+          );
+          await expect(
+            cm.decryptText(ciphertext, WRONG_PASSWORD)
+          ).rejects.toMatchObject({ code: 'DECRYPTION_FAILED' });
+        }
+        await expect(
+          new NodeCryptoManager({ aad: 'something else' }).decryptText(
+            ciphertext,
+            vector.password
+          )
+        ).rejects.toMatchObject({ code: 'DECRYPTION_FAILED' });
       });
     }
   });

@@ -24,6 +24,12 @@
  */
 import { jest } from '@jest/globals';
 
+// The first import of the library compiles it. It happens here and not inside a
+// test, so that the compile time does not count against the time limit of that
+// test. The registry is reset before every test that relies on a module mock, so
+// each of those still loads a fresh copy.
+await import('../engine.web');
+
 const SALT = new Uint8Array(32);
 const PARAMS = {
   memoryCost: 4096,
@@ -43,8 +49,9 @@ describe('webEngine.deriveArgon2id when hash-wasm is unavailable', () => {
   });
 
   it('rejects with CryptoError(MEMORY_ERROR, ARGON2_NOT_AVAILABLE) on import failure', async () => {
+    const importError = new Error("Cannot find module 'hash-wasm'");
     jest.unstable_mockModule('hash-wasm', () => {
-      throw new Error("Cannot find module 'hash-wasm'");
+      throw importError;
     });
 
     const { webEngine } = await import('../engine.web');
@@ -64,6 +71,7 @@ describe('webEngine.deriveArgon2id when hash-wasm is unavailable', () => {
       expect(e.code).toBe('ARGON2_NOT_AVAILABLE');
       // Actionable message points users at the fix (install/bundle hash-wasm).
       expect(e.message).toContain('hash-wasm');
+      expect(e.cause).toBe(importError);
     }
   });
 });

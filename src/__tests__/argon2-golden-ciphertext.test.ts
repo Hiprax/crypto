@@ -52,6 +52,12 @@ jest.unstable_mockModule('argon2', () => {
   throw new Error("Cannot find module 'argon2'");
 });
 
+// The first import of the library compiles it. It happens here and not inside a
+// test, so that the compile time does not count against the time limit of that
+// test. The registry is reset before every test that relies on a module mock, so
+// each of those still loads a fresh copy.
+await import('../crypto-manager');
+
 /**
  * Run `fn` with Node's built-in `crypto.argon2` temporarily absent, restoring
  * it in a `finally` whatever happens.

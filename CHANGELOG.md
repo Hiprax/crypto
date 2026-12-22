@@ -2,6 +2,304 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`CryptoError` keeps the error it was made from as `cause`** (`src/types.ts`, `src/core.ts`,
+  `src/crypto-manager.ts`, `src/engine.node.ts`, `src/engine.web.ts`, `src/utils.ts`, `README.md`). When a system
+  error, an OpenSSL or Web Crypto error or a failure inside an Argon2 package becomes a `CryptoError`, the original is
+  now available, so `error.cause.code` tells a full disk (`ENOSPC`) from a missing permission (`EACCES`). The
+  constructor takes it as an optional fourth argument, `{ cause }`. Types, codes and messages do not change.
+  A v3 ciphertext (see `keyCommitment` below) that fails to authenticate has no `cause`, on purpose.
+  `JSON.stringify` leaves `cause` out, but `console.log` and many loggers print it, with file paths and a stack trace.
+- **New error code `INVALID_RETRY_CONFIG`** (`src/utils.ts`), type `INVALID_INPUT`: see `retryWithBackoff` below.
+- **New option `strictEncoding`: accept a ciphertext string only in the exact form that encrypting produced**
+  (`src/types.ts`, `src/core.ts`, `src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/strict-encoding.test.ts`, `src/__tests__/option-pollution.test.ts`, `src/__tests__/codec-seam.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). `decryptText` and `decryptTextSync` also open a string with
+  added spaces or line breaks, with text after an `=`, or with `+` and `/`. That is still the default. But it lets
+  anyone rewrite a ciphertext into other strings that open, without the password, which defeats an application that
+  recognises a ciphertext by its string, for example in a list of used tokens. With `strictEncoding: true` both methods
+  refuse such a string with `INVALID_BASE64URL` before deriving a key. A value that is not a boolean is refused with the
+  new code `INVALID_STRICT_ENCODING` (type `INVALID_INPUT`). Text encrypted by version 0.9.0 or older is standard
+  base64: convert it once before you turn the option on. `README.md` says how, and lists the other limits.
+- **New options `keyCommitment` and `requireKeyCommitment`: ciphertexts that open under one password only**
+  (`src/types.ts`, `src/core.ts`, `src/crypto-manager.ts`, `src/engine.node.ts`, `src/format-core.ts`, `README.md`,
+  `SECURITY.md`, `scripts/gen-node-vectors-v3.mjs`,
+  `src/__tests__/key-commitment.test.ts`, `src/__tests__/fixtures/node-vectors-v3.json`,
+  `src/__tests__/format-v3-snapshot.test.ts` and its snapshot, `src/__tests__/format-version-dispatch.test.ts`,
+  `src/__tests__/interop.test.ts`, `src/__tests__/option-pollution.test.ts`, `src/__tests__/secret-hygiene.test.ts`,
+  `src/__tests__/gcm-limit.test.ts`, `src/__tests__/browser/interop.browser.test.ts`). AES-GCM does not commit to its
+  key, so someone who knows several candidate passwords can build one ciphertext that opens under all of them and test
+  several guesses with one attempt. With `keyCommitment: true`, the methods for text, bytes and files, async and
+  synchronous, write the new format v3, which is 32 bytes longer and carries a commitment to its key. With
+  `requireKeyCommitment: true` as well, they refuse everything else before deriving a key, normally with the new code
+  `KEY_COMMITMENT_REQUIRED`. A service that decrypts input from strangers needs both. Both are off by default, and what
+  the methods write by default does not change. **Containers do not apply either option**; `SECURITY.md` says why.
+  Every manager of this version opens v3, version 1.9.1 and older ones cannot: upgrade every reader
+  before you turn `keyCommitment` on. A v3 ciphertext that does not authenticate gives `DECRYPTION_FAILED`, also from the
+  file methods, which give `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED` for v1. Two more new codes, both of
+  type `INVALID_INPUT` like the first:
+  `INVALID_KEY_COMMITMENT` for a value that is not a boolean, and `INVALID_KEY_COMMITMENT_OPTIONS` for
+  `requireKeyCommitment` without `keyCommitment`.
+- **The header helpers know version `0x03`, the key-committing format** (`src/format-core.ts`, `src/format.ts`,
+  `src/core.ts`, `src/crypto-manager.ts`, `README.md`, `SECURITY.md`, `src/__tests__/format-core.test.ts`,
+  `src/__tests__/format-fuzz.test.ts`, `src/__tests__/format-v3-snapshot.test.ts` and its snapshot,
+  `src/__tests__/format-version-dispatch.test.ts`, `src/__tests__/esm-smoke.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). `parseHeader` and `inspectHeader` return such a header with
+  `version: 3` instead of throwing `UNSUPPORTED_VERSION`, `packHeader` takes the version as an optional third argument
+  (anything but `0x01` and `0x03` is refused with `UNSUPPORTED_VERSION`, type `INVALID_INPUT`), and both entry points
+  export the new constant `FORMAT_VERSION_COMMITTED`. If your code calls `parseHeader` or
+  `inspectHeader` and takes every result for v1, check `version`.
+- **HMAC-SHA-256 in both engines** (`src/engine.ts`, `src/engine.node.ts`, `src/engine.web.ts`,
+  `src/__tests__/engine-hmac.test.ts`, `src/__tests__/option-pollution.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). The key-committing format is built on it. Checked against the values
+  of RFC 4231 and RFC 5869 in Node and in Chromium.
+- **`npm run check:security` runs all security scanners of the project in one command** (`scripts/check-security.mjs`,
+  `scripts/security-gates.mjs`, `scripts/security-baseline.json`, `.gitleaksignore`, `package.json`, `README.md`,
+  `src/__tests__/security-gates.test.ts`, `src/__tests__/gate-surface.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). For contributors: it checks the dependencies, the git history, the
+  workflows, the sources and the files that would be published. It fails on a high or critical advisory (on any advisory
+  in what a consumer installs), on a secret, on a finding in a workflow or in the code, and when a scanner is missing, has
+  another version than the recorded one, or skipped a file. It is not part of `npm run verify`, because it needs a network
+  connection and tools that `npm ci` does not install. The published code does not change. `README.md` describes the
+  command, and one of its sentences is reworded because a secret scanner took it for a key.
+- **README section "REMOTE TEST EXECUTION GUIDE"** (`README.md`, `scripts/security-gates.mjs`,
+  `src/__tests__/security-gates.test.ts`, `src/__tests__/esm-smoke.test.ts`). For contributors: how to run every gate on
+  another machine over SSH, so that a lost connection does not stop it, how to tell a finished run from a killed one, and
+  how to read the result. A test keeps the tool versions in it equal to the ones that `npm run check:security` requires.
+  Trying it with an empty home directory led to three corrections: `check:security` no longer fails when the git remote is an SSH
+  alias that gitleaks cannot parse, its hint for installing semgrep works without a C compiler, and the test suite no
+  longer leaves a folder in the temporary directory after each run.
+
+### Changed
+
+- **`retryWithBackoff` no longer repeats a call that failed because of a wrong password, or most other failures of this
+  library** (`src/utils.ts`, `src/types.ts`, `README.md`, `src/__tests__/retry-policy.test.ts`,
+  `src/__tests__/utils.test.ts`, `src/__tests__/option-pollution.test.ts`). It used to repeat every `CryptoError` except those about a weak or missing
+  password. A wrong password when decrypting was therefore tried four times by default, with a full key derivation each
+  time. By default a `CryptoError` is now retried only if its `cause` has the code `EAGAIN`, `EBUSY`, `EMFILE`,
+  `ENFILE`, `EINTR` or `ETIMEDOUT`, or if its own code is `ARGON2_NOT_AVAILABLE`. Errors that are not `CryptoError`s are
+  retried as before.
+  **To migrate:** if you relied on retrying other failures, pass your own `shouldRetry`; `() => true` retries
+  everything. A `CryptoError` that your own code throws is retried only if you give it such a `cause`.
+- **`retryWithBackoff` checks its settings before it calls your function** (`src/utils.ts`, `src/types.ts`, `README.md`).
+  `maxRetries` must be an integer from 0 to 30, `baseDelay` a finite number, 0 or more, and `shouldRetry` a function or
+  left out (`null` used to select the default); otherwise it throws
+  `CryptoError(INVALID_INPUT, 'INVALID_RETRY_CONFIG')`. This includes a config object that lacks `maxRetries` or
+  `baseDelay`, which the types never allowed but JavaScript callers could pass.
+- **An explicit empty, `null` or other falsy password no longer selects `defaultPassphrase`** (`src/core.ts`,
+  `src/crypto-manager.ts`, `src/types.ts`, `README.md`, `src/__tests__/password-resolution.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). On a manager that holds a default passphrase, passing
+  `''`, `null`, `0` or `false` as the password of any encrypt or decrypt method now throws
+  `CryptoError(INVALID_INPUT, 'INVALID_PASSWORD')`, as it already did on a manager without one. Omitting
+  the argument, or passing `undefined`, still selects the default.
+  **To migrate:** if you passed such a value to mean "use the default", omit the argument. Where another
+  argument follows the password (`progress` in the four file methods, `meta` in `encryptContainer`), pass
+  `undefined` in its place. Data encrypted with such a value was sealed under the default passphrase and
+  still decrypts when the argument is omitted. The order in which errors are reported does not change.
+  The error message for an explicit unusable password now says how to select the default; its `type` and
+  `code` are the same as before.
+- **The file methods accept only regular files, and encrypting refuses a file that does not have the size it was
+  opened with**
+  (`src/crypto-manager.ts`, `README.md`, `src/__tests__/file-input-validation.test.ts`,
+  `src/__tests__/streaming-cleanup.test.ts`, `src/__tests__/option-pollution.test.ts`). Two new error codes, both
+  of type `FILE_ERROR`. `INPUT_FILE_NOT_REGULAR`: the input of `encryptFile`, `encryptFileSync`, `decryptFile` or
+  `decryptFileSync` is a device, a named pipe or a directory; it is refused before any key derivation and before
+  anything is written. `INPUT_FILE_CHANGED`: `encryptFile` or `encryptFileSync` read more or fewer bytes than the
+  file had when it was opened. **`INPUT_FILE_READ_FAILED` no longer exists**: `encryptFileSync` used it for a file
+  that became shorter, which is now `INPUT_FILE_CHANGED`.
+  **To migrate:** copy an input that is not a regular file, or that others may write to, to a private regular file
+  and encrypt that. A change that keeps the size is not detected.
+- **A new decrypted file is readable by its owner only, and replacing a file keeps its permissions**
+  (`src/crypto-manager.ts`, `README.md`, `src/__tests__/file-output-safety.test.ts`,
+  `src/__tests__/streaming-cleanup.test.ts`, `src/__tests__/option-pollution.test.ts`). On POSIX systems `decryptFile`
+  and `decryptFileSync` create a new output with the mode `0600`; it used to follow the umask, which usually gives
+  `0644`. All four file methods now give the output the permissions of the file it replaces, if that is a regular file
+  of the same user. New encrypted files still follow the umask.
+  **To migrate:** if other users must be able to read a decrypted file, call `chmod` after decrypting. A decrypted
+  file that an earlier version left at `0644` keeps that when it is replaced: run `chmod 600` on it once.
+- **The file methods flush the output to the disk before they rename it, and a failed flush fails the call**
+  (`src/crypto-manager.ts`). Each call takes a little longer. For `decryptFile` this includes a call that fails on a
+  wrong password, because its temp file is flushed as well before it is deleted.
+- **On Linux and macOS the file methods no longer copy when the final rename fails**
+  (`src/crypto-manager.ts`). They report the error and leave `outputPath` as it was. The copy was meant for locked
+  files on Windows, where it remains.
+  **To migrate:** an output path that is itself a mount point, such as a single file mounted into a container, cannot
+  be renamed over. Mount its directory instead.
+- **`sanitizeFilename` returns a different name for some inputs** (`src/utils.ts`, `README.md`,
+  `src/__tests__/utils.test.ts`). Control characters and Unicode format characters (zero-width and bidirectional ones, for
+  example) become `_`, a dot at the end is dropped, `.` becomes `file`, and a name that Windows reserves for a device, such as `CON` or `nul.txt`, gets a `_`
+  in front on every platform. This also changes some real names: the zero-width characters used in Persian and in combined
+  emoji are replaced. A cut at 255 characters no longer leaves half of a surrogate pair. The names `createBackupPath`
+  returns change in the same way.
+  **To migrate:** if you look files up by the sanitized form of a name, rename the affected files or store the name you
+  wrote.
+- **On Windows, `validatePath` rejects a path that contains a reserved device name, or a file or directory name that ends
+  with a dot or a space** (`src/utils.ts`, `README.md`, `src/__tests__/utils.test.ts`). Windows can open a device, or
+  a file with another name, for such a path. `.` and `..` are treated as before, and nothing changes on other platforms.
+- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 98 / 93 / 98 / 98** for statements, branches,
+  functions and lines (`jest.config.js`, `src/__tests__/gate-surface.test.ts`, `codecov.yml`,
+  `.github/workflows/ci.yml`, `README.md`). Measured on Node 22 and Node 24 with the same result.
+
+### Fixed
+
+- **A very long delay in `retryWithBackoff` no longer becomes 1 millisecond** (`src/utils.ts`). A timer cannot hold more
+  than `2 ** 31 - 1` ms (about 25 days), and Node runs a longer one almost at once. The delay now stops growing there.
+- **`encryptFile` no longer encrypts past the size it checked, and `encryptFileSync` no longer drops data silently**
+  (`src/crypto-manager.ts`). `encryptFile` read a device such as `/dev/zero` without end, and encrypted whatever a
+  growing file gained although the AES-GCM size limit had been checked against the smaller size.
+  `encryptFileSync` reported success for a file that grew, or that reports size 0 and has content (as files under
+  `/proc` do), and the encrypted file lacked the rest. All of these are now refused.
+- **A named pipe as input no longer blocks** (`src/crypto-manager.ts`). Opening one waited until another process
+  opened it for writing, and the synchronous methods blocked the whole process meanwhile.
+- **`encryptFileSync` and `decryptFileSync` no longer close the same descriptor twice when closing the output fails**
+  (`src/crypto-manager.ts`). The second close could hit a file that another part of the program had opened since.
+- **A `progress` callback that throws an object without a text form no longer hangs `encryptFile` or `decryptFile`**
+  (`src/crypto-manager.ts`, `src/__tests__/streaming-cleanup.test.ts`). If it threw, for example, `Object.create(null)`
+  while data was being read, the call never settled, the temp file stayed and Node reported an unhandled rejection, which
+  ends the process by default. It now aborts like any other throw. `README.md` now also says which thrown values arrive as
+  the `cause` of an `Error`.
+- **`retryWithBackoff` also retries when your function throws a value that has no text form** (`src/utils.ts`,
+  `src/types.ts`, `src/__tests__/retry-policy.test.ts`, `README.md`), such as `Object.create(null)`. It gave up after the
+  first call with an unrelated `TypeError`. The `Error` made from a thrown value that is not an `Error` now carries that
+  value as its `cause`, which some loggers print.
+- **`createBackupPath` keeps the timestamp and the random part when the extension is very long** (`src/utils.ts`,
+  `src/__tests__/utils.test.ts`). Everything after the last dot of a name counts as its extension. If that was longer than
+  about 230 characters, the random part was cut, and two backups could get the same path. The same happened with such a
+  long suffix on a name without an extension. If the two do not fit together, the longer one is cut now,
+  and the other as well if it is too long by itself. A suffix that ends in a dot no longer spoils the extension.
+- **`sanitizeFilename` no longer creates a `..` when it shortens a name** (`src/utils.ts`,
+  `src/__tests__/utils.test.ts`). The cut could leave a dot directly before the extension.
+- **The documentation no longer says that a `progress` callback that throws always leaves the output path as it was**
+  (`README.md`, `src/crypto-manager.ts`). Its last call comes after the rename, when the new output is already in place.
+- **The documentation no longer promises more than the code does** (`README.md`, `SECURITY.md`, `src/core.ts`,
+  `src/crypto-manager.ts`, `src/format-core.ts`, `src/types.ts`, `src/utils.ts`,
+  `src/__tests__/gate-surface.test.ts`). The main correction:
+  **the file methods do not validate paths.** They use a path exactly as you pass it, follow symbolic links and create
+  missing directories. The README said that inputs are checked against path traversal; it now shows how to check a path
+  yourself before you pass it on. Also corrected: which methods check the password strength, how authentication tags
+  are compared, what "atomic" means for an output file, which error you get outside a secure context, that a floor in
+  `decryptKdfLimits` covers decryption only, that a manager can refuse its own output if you set a ceiling below its
+  cost or a floor above it, that data sealed at a higher cost than `decryptKdfLimits` allow is refused although its
+  header carries that cost, and which error codes a changed ciphertext, or a short one of another format given to
+  `decryptContainer`, can give. `SECURITY.md` has two new sections, "Files written by the library" and "Known
+  limitations". The coverage thresholds in the README are now compared with `jest.config.js` by a test. No executable
+  code changes.
+- **The links to "Security Features" and "Threat Model" in the README now work** (`README.md`,
+  `src/__tests__/gate-surface.test.ts`). Eight links led nowhere on GitHub, because the emoji of both headings put an
+  invisible character into their anchors. A test now checks that every link inside the README leads to a heading.
+
+### Security
+
+- **On Linux and macOS, new decrypted files and the temp files used for decrypting are no longer readable by other
+  local users** (`src/crypto-manager.ts`).
+  The temp file that receives plaintext before its authentication tag has been checked, and a new decrypted file, were
+  created with the usual umask mode, and decrypting over a `0600` file made it `0644`. They are now `0600`, and an
+  existing file's permissions are applied only after authentication.
+- **The temp file is always a new one** (`src/crypto-manager.ts`). If its name is already taken, also by a symbolic
+  link, the call fails instead of writing through it, and does not delete what is there. Outside Windows, a failed
+  rename is no longer answered by a copy, which followed a symbolic link at `outputPath`.
+- **The release workflow keeps the npm publish identity away from all dependency code. This takes effect only
+  together with settings on GitHub and npm** (`.github/workflows/release.yml`,
+  `SECURITY.md`, `README.md`, `src/__tests__/workflow-hardening.test.ts`, `package.json`,
+  `package-lock.json`). The release ran as one job in which install scripts, the test toolchain, an
+  in-place npm upgrade and a third-party release action could all reach the publish credential. It is now four jobs: `build`
+  verifies and packs, `rebuild-check` rebuilds the tag without install scripts and requires an identical
+  tarball, `publish` runs in the `npm-publish` environment and only uploads that verified
+  tarball, and `github-release` writes the release notes. Every action in it is pinned to a commit SHA. A
+  manual run no longer takes a tag; it is started on the tag itself and rehearses by default. The new
+  "Release integrity" section of `SECURITY.md` describes the model and lists the settings: until they are
+  applied, the workflow alone restricts nothing. The compiled code and the library's behaviour do not change.
+- **The CI and CodeQL workflows no longer trust movable action tags, and the Codecov token is kept away
+  from dependency code** (`.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, `SECURITY.md`,
+  `codecov.yml`, `src/__tests__/workflow-hardening.test.ts`). Every action is pinned to a commit SHA, and
+  no checkout leaves its credential on disk. The coverage report is now sent by a separate
+  `coverage-upload` job that installs no package; before, the token was handed to the job that had already
+  run `npm ci`. That job starts only when every leg of the test matrix has passed, so a failed leg now
+  means no report on Codecov. `actions/cache` moves from v4 to v5, which ends GitHub's Node.js 20
+  deprecation warning. Two comments that gave an old branch-coverage threshold now give the current one.
+  Triggers, the test matrix and the names of the existing checks do not change.
+- **`npm audit` no longer reports a critical or high advisory in this repository** (`package.json`,
+  `package-lock.json`, `src/__tests__/gate-surface.test.ts`). It reported 3 critical and 3 high packages.
+  `cross-spawn`, `handlebars`, `source-map-js`, `tinyexec`, `vite` and `ws` now have minimum versions in
+  `overrides`; `vitest`, `@vitest/browser`, `@vitest/browser-playwright`, `playwright`, `prettier`, `eslint`
+  and the two `@typescript-eslint` packages have higher declared ranges; `brace-expansion` and `semver` are
+  fixed in the lockfile. Four moderate advisories in `glob` and `minimatch` remain, because the newest
+  `jest` still requires the affected majors. Some development tools (`glob`, `jiti`, `playwright`,
+  `prettier`, `tinyexec`, `vite`, `vitest`) also carry older copies of such packages, or code taken from
+  them, inside their own code, some with a high advisory. `npm audit` cannot see those, and only a newer
+  release of the tool replaces them. All of these tools run only while this repository is built and tested,
+  on its own files and on local connections.
+  **The compiled code does not change**, and this repository's lockfile and overrides do not reach an
+  installation. `cross-spawn` is the one package named here that is also installed with the optional
+  `argon2`. A fresh install already gets the fixed 7.1.2; if your own lockfile still holds an older 7.x,
+  `npm audit fix` updates it. The flaw affects Windows only.
+- **Documented that AES-GCM is not key-committing, and the deployment rule for a service that decrypts
+  untrusted input with a passphrase it holds** (`README.md`, `SECURITY.md`, and a documentation
+  comment in `src/core.ts` that ships in the type declarations). One crafted ciphertext can
+  authenticate under several candidate passwords at once, so such a service, if it reveals whether a
+  decrypt succeeded, answers several guesses per query. The README's "Decrypting untrusted ciphertext"
+  gains the subsections "AES-GCM is not key-committing" and "Deployment rule: a held passphrase facing
+  untrusted input": a random passphrase of at least 128 bits (with Node and browser recipes), floors at
+  the manager's own cost, `legacyMode: 'strict'`, rate limiting, no visible difference between success
+  and failure, and a per-application `aad`. The floors subsection no longer calls its guarantee complete: a floor
+  bounds the cost of each derivation, not the number of passwords one query tests. `SECURITY.md` "Scope" lists this
+  as an in-scope construction property and reconciles it with the weak-password and primitive-attack exclusions; the
+  key-committing format is described under "Added". **No executable code, default or wire byte changes.**
+- **Options found only on `Object.prototype` are now ignored** (`src/core.ts`, `src/format-core.ts`,
+  `src/utils.ts`, `src/crypto-manager.ts`, `src/codec.ts`, `src/engine.node.ts`, `src/engine.web.ts`). If
+  other code in the application let an attacker write to `Object.prototype` (prototype pollution), options the
+  caller never passed took the attacker's value: a new `CryptoManager` could lose its header binding, accept a
+  4 GiB key-derivation cost or use an injected default passphrase, and a file method could report success on a
+  damaged output. Constructor options, `decryptKdfLimits`,
+  container metadata, the `retryWithBackoff` settings and `validatePath`'s `allowedRoot` now ignore a value
+  found only on `Object.prototype`, and `decryptContainer` no longer copies one into the metadata it returns.
+  The option objects that the library itself passes to Node, to Web Crypto and to the Argon2 packages now state
+  every setting that those read, so an inherited value can no longer change a derived key, the content, the place or
+  the permissions of an output file, or how text is decoded. `encryptFile` and `decryptFile` now also fail, instead
+  of reporting success, when Node ends the stream before all data was written. Own properties, class instances with
+  getters and objects that inherit from another object work as before. Each constructor option, decrypt limit and
+  retry setting is now read once per call.
+  **Not covered:** the optional `overrides` argument of `deriveKey` when a field is left out; names that Node looks
+  up on objects it creates itself, which can still make a file method fail, never finish or end the process, as they
+  do for any Node stream; and your own reads of an object this library returns, so while the pollution lasts check
+  `Object.hasOwn(meta, 'filename')` (or `'mime'`) before trusting container metadata.
+- **Writing to the exported `MAGIC_BYTES` no longer affects the library in the browser build**
+  (`src/format-core.ts`, `src/core.ts`). The browser entry exported the very array that the parser and the
+  encoder use, so one write made every v1 ciphertext unrecognisable. It is now a copy, as it already was
+  on the Node entry. No export, default or wire byte changes.
+- **An empty password can no longer unlock data sealed under a held passphrase** (`src/core.ts`,
+  `src/crypto-manager.ts`). All ten places that choose between the `password` argument and
+  `defaultPassphrase` treated any falsy argument as absent. A service that held a default passphrase and
+  forwarded a password from its callers would therefore answer an empty or `null` one by decrypting with
+  its own passphrase and returning the plaintext. One helper now makes that choice for every method, in
+  the Node and the browser build, and refuses such a value before it derives a key or creates a file.
+  **Not covered:** a missing password, such as an absent JSON property, arrives as `undefined`, cannot be
+  told apart from an omitted argument and still selects the default. Do not pass caller-supplied passwords
+  to a manager that holds a `defaultPassphrase`; use a second manager without one (README, "Using Default
+  Passphrase").
+- **`sanitizeFilename` now disarms the names it used to let through, and the documentation says that container metadata
+  is untrusted** (`src/utils.ts`, `src/types.ts`, `src/core.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/container-metadata-names.test.ts`). `decryptContainer` returns the file name and the MIME type exactly as
+  the sender wrote them, and still does. The README showed them only as confidential and authenticated. It now says to pass
+  such a value through `sanitizeFilename` before it names a file, and what to do in a browser, where that function is not
+  available. Null bytes, terminal escape sequences, characters that reverse the displayed text, Windows device names and
+  `.` passed through `sanitizeFilename` unchanged until now. The changes to `src/types.ts` and `src/core.ts` are
+  documentation comments.
+- **Copies of keys and decrypted data that stayed in memory are now zeroed, and every AES-GCM call requires a
+  16-byte tag** (`src/engine.node.ts`, `src/crypto-manager.ts`, `src/core.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/secret-hygiene.test.ts`, `src/__tests__/option-pollution.test.ts`,
+  `src/__tests__/container.test.ts`, `src/__tests__/streaming-cleanup.test.ts`). The README said keys and plaintext are cleared after use, but some
+  copies were missed: the buffer an Argon2id provider returned the key in; what the decipher released, a
+  container's data key included, both on success and when authentication then failed; the plaintext
+  `decryptFileSync` had written; and a container's plaintext digest, file name and MIME type. The README's
+  "Memory Security" section now states what is cleared, what is left to the caller and what cannot be
+  reached: the chunks `encryptFile` and `decryptFile` stream, strings, and what the underlying packages keep,
+  such as the password copies `argon2` and `hash-wasm` make. `SECURITY.md` names the same limits.
+  Node 22 and 24 accept a shortened GCM tag unless told its length, so the library now states it wherever it
+  creates a cipher. No public method let a short tag through before; this is a second line of defence.
+  **No wire byte or public signature changes.**
+
 ## [1.9.1] - 2026-09-28
 
 Closes the two open CodeQL code-scanning alerts on the Argon2id provider cache, and pins the one branch

@@ -47,6 +47,9 @@ import type { CryptoEngine } from './engine.js';
 /** AES-GCM algorithm name for the Web Crypto `subtle` API. */
 const AES_GCM = 'AES-GCM';
 
+/** HMAC algorithm name for the Web Crypto `subtle` API. */
+const HMAC = 'HMAC';
+
 /**
  * GCM authentication-tag length. MUST stay 128 bits / 16 bytes: the wire
  * format splits and re-joins the tag at a fixed 16-byte offset, and Web Crypto
@@ -92,6 +95,7 @@ type HashWasmArgon2id = (options: {
   memorySize: number;
   hashLength: number;
   outputType: 'binary';
+  secret: undefined;
 }) => Promise<Uint8Array>;
 
 /**
@@ -136,7 +140,8 @@ async function loadArgon2id(): Promise<HashWasmArgon2id> {
         'in browsers and Node. ' +
         `Import error: ${error instanceof Error ? error.message : String(error)}.`,
       CryptoErrorType.MEMORY_ERROR,
-      'ARGON2_NOT_AVAILABLE'
+      'ARGON2_NOT_AVAILABLE',
+      { cause: error }
     );
   }
 }
@@ -177,12 +182,15 @@ async function webDeriveArgon2id(
     memorySize: params.memoryCost,
     hashLength: params.hashLength,
     outputType: 'binary',
+    // Stated as absent so that `hash-wasm` cannot pick it up from a polluted
+    // `Object.prototype` and silently derive a different key.
+    secret: undefined,
   });
 }
 
 /**
- * Import a raw 32-byte AES-256 key into an opaque Web Crypto {@link CryptoKey}
- * for the given usage, then SCRUB the transient raw-key copy the engine holds.
+ * Import a raw key into an opaque Web Crypto {@link CryptoKey} for one usage,
+ * then SCRUB the transient raw-key copy the engine holds.
  *
  * `subtle.importKey('raw', …)` copies the key bytes into a `CryptoKey` we can
  * no longer reach — and therefore can never zero. To bound the lifetime of the
@@ -200,22 +208,50 @@ async function webDeriveArgon2id(
  * across calls, a browser-only footgun. The engine's job is to leave behind no
  * key material OF ITS OWN; the raw key's owner scrubs the original.
  */
-async function importAesGcmKey(
+async function importRawKey(
   key: Uint8Array,
-  usage: 'encrypt' | 'decrypt'
+  algorithm: { name: string } | { name: string; hash: string; length: number },
+  usage: 'encrypt' | 'decrypt' | 'sign' | 'verify'
 ): Promise<CryptoKey> {
   const rawKey = new Uint8Array(key);
   try {
     return await globalThis.crypto.subtle.importKey(
       'raw',
       rawKey,
-      { name: AES_GCM },
+      algorithm,
       false,
       [usage]
     );
   } finally {
     rawKey.fill(0);
   }
+}
+
+/** {@link importRawKey} for a 32-byte AES-256-GCM key. */
+function importAesGcmKey(
+  key: Uint8Array,
+  usage: 'encrypt' | 'decrypt'
+): Promise<CryptoKey> {
+  return importRawKey(key, { name: AES_GCM }, usage);
+}
+
+/**
+ * {@link importRawKey} for an HMAC-SHA-256 key.
+ *
+ * `length` (in bits) is optional, and by default the whole key is used. It is
+ * stated because Web Crypto would otherwise pick it up from a polluted
+ * `Object.prototype`: with 249 there, the last 7 bits of a 32-byte key are dropped
+ * and every MAC silently comes out different.
+ */
+function importHmacKey(
+  key: Uint8Array,
+  usage: 'sign' | 'verify'
+): Promise<CryptoKey> {
+  return importRawKey(
+    key,
+    { name: HMAC, hash: 'SHA-256', length: key.length * 8 },
+    usage
+  );
 }
 
 /**
@@ -303,7 +339,8 @@ async function webAeadDecrypt(
     throw new CryptoError(
       `Decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
       CryptoErrorType.DECRYPTION_FAILED,
-      'DECRYPTION_FAILED'
+      'DECRYPTION_FAILED',
+      { cause: error }
     );
   }
 }
@@ -320,9 +357,38 @@ async function webSha256(data: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(digest);
 }
 
+/** {@link CryptoEngine.hmacSha256} — HMAC-SHA-256 via `subtle.sign`. */
+async function webHmacSha256(
+  key: Uint8Array,
+  data: Uint8Array
+): Promise<Uint8Array> {
+  const cryptoKey = await importHmacKey(key, 'sign');
+  return new Uint8Array(
+    await globalThis.crypto.subtle.sign(HMAC, cryptoKey, asBufferSource(data))
+  );
+}
+
+/**
+ * {@link CryptoEngine.hmacSha256Verify} — via `subtle.verify`, which compares in
+ * constant time and answers `false` for a MAC of another length.
+ */
+async function webHmacSha256Verify(
+  key: Uint8Array,
+  data: Uint8Array,
+  expected: Uint8Array
+): Promise<boolean> {
+  const cryptoKey = await importHmacKey(key, 'verify');
+  return globalThis.crypto.subtle.verify(
+    HMAC,
+    cryptoKey,
+    asBufferSource(expected),
+    asBufferSource(data)
+  );
+}
+
 /**
  * The Web {@link CryptoEngine}, backed by Web Crypto (`globalThis.crypto`) for
- * AES-256-GCM, SHA-256, and the CSPRNG, and by the lazily-loaded `hash-wasm`
+ * AES-256-GCM, SHA-256, HMAC, and the CSPRNG, and by the lazily-loaded `hash-wasm`
  * Argon2id. Runs unchanged in the browser (secure context) and in Node 22+
  * (which also exposes `globalThis.crypto`), so it is fully testable without a
  * browser.
@@ -333,4 +399,6 @@ export const webEngine: CryptoEngine = {
   aeadEncrypt: webAeadEncrypt,
   aeadDecrypt: webAeadDecrypt,
   sha256: webSha256,
+  hmacSha256: webHmacSha256,
+  hmacSha256Verify: webHmacSha256Verify,
 };

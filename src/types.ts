@@ -1,5 +1,5 @@
 /**
- * Behaviour when a ciphertext is missing the v1 magic header
+ * Behaviour when a ciphertext is missing the magic header
  * (i.e. it is in the legacy v0 format produced by versions prior
  * to the introduction of the versioned ciphertext format).
  *
@@ -8,7 +8,7 @@
  * - `'strict'` — reject v0 ciphertexts (error code `LEGACY_FORMAT_REJECTED`).
  * - `'reject'` — reject v0 ciphertexts (error code `UNSUPPORTED_FORMAT`).
  *
- * Encryption always produces v1 output regardless of this option.
+ * This option has no effect on the format of new ciphertexts.
  */
 export type LegacyMode = 'auto' | 'strict' | 'reject';
 
@@ -19,8 +19,8 @@ export type LegacyMode = 'auto' | 'strict' | 'reject';
  * Per-instance ceilings (and optional floors) on the KDF cost this manager is
  * willing to honour from a ciphertext's own header when DECRYPTING.
  *
- * **Why this is separate from the wire-format caps.** Every v1 ciphertext and
- * v2 container carries the Argon2id / PBKDF2 parameters that produced it, and
+ * **Why this is separate from the wire-format caps.** Every v1 or v3 ciphertext
+ * and v2 container carries the Argon2id / PBKDF2 parameters that produced it, and
  * those bytes are UNAUTHENTICATED at the moment they are read: the AES-GCM tag
  * covering them cannot be verified until a key has been derived, and deriving
  * that key is precisely the expensive step the header controls. The `MAX_*`
@@ -34,10 +34,10 @@ export type LegacyMode = 'auto' | 'strict' | 'reject';
  *
  * Every field is optional. An omitted ceiling resolves to
  * `max(runtime default, this instance's own corresponding cost)` — so a manager
- * can **always** decrypt its own output, whatever it was configured with, and
- * no stored ciphertext becomes unreadable by upgrading. A ceiling you set
- * explicitly is honoured exactly and never widened, because an explicit limit
- * is a deliberate policy statement. One consequence worth knowing: an instance
+ * can always decrypt its own output, unless you set a ceiling below its own
+ * cost or a floor above it. An omitted floor is off. A limit you set explicitly
+ * is honoured exactly and never widened, because it is a deliberate policy
+ * statement. One consequence worth knowing: an instance
  * deliberately configured at the wire-format caps widens its own defaults to
  * those caps, and the policy becomes a no-op for it.
  *
@@ -190,8 +190,16 @@ export interface CryptoManagerOptions {
   /** Custom AAD (Additional Authenticated Data) */
   aad?: string;
   /**
-   * Default passphrase to use when no password is provided to
-   * encryption/decryption methods.
+   * Default passphrase to use when the `password` argument of an
+   * encryption/decryption method is omitted or `undefined`.
+   *
+   * Any other argument is taken as the caller's password: `''`, `null` and
+   * non-strings are refused with `INVALID_PASSWORD` and never select this value.
+   *
+   * **Do not pass caller-supplied passwords to a manager that holds a
+   * default.** A missing JSON property arrives as `undefined`, which cannot be
+   * told apart from an omitted argument and selects the default. Use a second
+   * manager without a `defaultPassphrase` for those calls.
    *
    * **Memory-retention caveat (defence-in-depth gap).** The library stores
    * this value on the instance as `this.defaultPassphrase: string`. V8
@@ -217,14 +225,14 @@ export interface CryptoManagerOptions {
   defaultPassphrase?: string;
   /**
    * Controls how legacy (pre-v1) ciphertexts are handled during decryption.
-   * Defaults to `'auto'` (accept and decrypt). New ciphertexts are always
-   * produced in v1 format regardless of this setting.
+   * Defaults to `'auto'` (accept and decrypt). It has no effect on the format of
+   * new ciphertexts.
    */
   legacyMode?: LegacyMode;
   /**
    * PBKDF2 iteration count used by all sync encrypt/derive paths (default:
    * 600000 — matches the OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256).
-   * The chosen value is embedded in every v1 ciphertext header produced by
+   * The chosen value is embedded in every ciphertext header produced by
    * the sync paths, so future decryption uses the embedded value rather than
    * the constructor default. Must be a positive integer.
    */
@@ -236,8 +244,8 @@ export interface CryptoManagerOptions {
    * value baked into every v0 sync ciphertext produced by versions of this
    * library prior to 0.11.0. Override this only if you have legacy data that
    * was produced with a non-default iteration count. Must be a positive
-   * integer. Has no effect on v1 ciphertexts (which carry the iteration
-   * count embedded in their header).
+   * integer. Has no effect on v1 and v3 ciphertexts (which carry the
+   * iteration count embedded in their header).
    */
   legacyPbkdf2Iterations?: number;
   /**
@@ -247,11 +255,11 @@ export interface CryptoManagerOptions {
    *
    * Use this only when you need to decrypt legacy data that was encrypted
    * under a password that does not meet the current strength rules. It does
-   * NOT relax password validation on encryption — calls to `encryptText` /
-   * `encryptFile` (and their sync siblings) still enforce the strength rules
-   * on whatever password they end up using. It also does NOT affect Unicode
-   * normalisation: passwords are still NFC-normalised before key derivation
-   * regardless of this flag.
+   * NOT relax password validation on encryption — `encryptText`,
+   * `encryptBytes`, `encryptContainer`, `encryptFile` and the sync siblings
+   * still enforce the strength rules on whatever password they end up using. It
+   * also does NOT affect Unicode normalisation: passwords are still
+   * NFC-normalised before key derivation regardless of this flag.
    */
   skipPasswordValidation?: boolean;
   /**
@@ -279,6 +287,66 @@ export interface CryptoManagerOptions {
    * `legacyHeaderAad: backward-compat decrypt of v1.0.0 ciphertexts`.
    */
   legacyHeaderAad?: boolean;
+  /**
+   * If `true`, `decryptText` and `decryptTextSync` accept only the exact form
+   * of a ciphertext string that encrypting produces: base64url without padding,
+   * line breaks or other additions. Anything else is refused with
+   * `INVALID_BASE64URL` before a key is derived. Defaults to `false`.
+   *
+   * By default the two methods ignore characters that do not belong to the
+   * encoding, stop at `=`, read `+` and `/` as `-` and `_`, and read some
+   * non-ASCII characters as a letter (`U+0141` as `A`). A ciphertext that
+   * was line-wrapped or converted on its way still opens, but anyone can also
+   * rewrite it into any number of other strings that open, without knowing the
+   * password. Set this option if your application recognises a ciphertext by
+   * its string, for example in a list of used tokens or as a cache key.
+   *
+   * Limits:
+   *
+   * - Text encrypted by version 0.9.0 or older is standard base64, and most of
+   *   it is refused. Convert the stored strings once with
+   *   `bytesToBase64url(base64urlToBytes(text))`. Do not convert each string
+   *   as it arrives and then look up the original: that brings the other forms
+   *   back. Convert the entries of an existing list of used tokens too.
+   * - With `legacyHeaderAad: true` the header is not authenticated: it can be
+   *   changed, and sometimes removed, and the ciphertext still opens.
+   * - Methods that take bytes or files, and `inspectHeader`, are not affected;
+   *   `inspectHeader` always requires the exact form.
+   */
+  strictEncoding?: boolean;
+  /**
+   * If `true`, the text, byte and file methods, async and synchronous, write the
+   * key-committing format v3 (`FORMAT_VERSION_COMMITTED`): 32 bytes longer, and it
+   * opens under one password only. Defaults to `false`, which writes v1.
+   *
+   * AES-GCM alone does not commit to its key. Someone who knows two passwords can
+   * build a v1 ciphertext that opens under both, and so test two guesses with one
+   * decryption attempt. See {@link requireKeyCommitment}, the option that keeps
+   * such a ciphertext out.
+   *
+   * Every manager opens v3, with or without this option. Version 1.9.1 of this
+   * library and older ones do not: upgrade every reader first.
+   *
+   * Containers have a format of their own, which this option does not change.
+   */
+  keyCommitment?: boolean;
+  /**
+   * If `true`, the methods that decrypt text, bytes and files, async and
+   * synchronous, open only v3 ciphertexts and refuse everything else before a key
+   * is derived, normally with `KEY_COMMITMENT_REQUIRED` (`legacyMode` `'strict'` and `'reject'` keep their own
+   * code for input without a readable header).
+   * Defaults to `false`. Needs `keyCommitment: true`, so that the manager can open
+   * what it writes; otherwise the constructor throws
+   * `INVALID_KEY_COMMITMENT_OPTIONS`.
+   *
+   * Set it on a manager that decrypts input from strangers. `keyCommitment` alone
+   * does not protect it, because a stranger can still send v1. Encrypt stored v1
+   * data again before you turn it on.
+   *
+   * **`decryptContainer` does not apply it**, and neither does the low-level
+   * `decryptData`. Do not give them such input in the belief that they do.
+   */
+  requireKeyCommitment?: boolean;
   /**
    * Ceilings (and optional floors) on the KDF cost this manager will honour
    * from a ciphertext's own header when decrypting. See
@@ -344,12 +412,16 @@ export interface ProgressCallback {
  * controlling whether a particular error should be retried at all.
  */
 export interface RetryConfig {
-  /** Number of retries after the initial attempt (so total attempts = `maxRetries + 1`). */
+  /**
+   * Number of retries after the initial attempt (so total attempts =
+   * `maxRetries + 1`): an integer from 0 to 30.
+   */
   maxRetries: number;
   /**
-   * Base delay in milliseconds for the exponential backoff schedule.
-   * The actual delay before retry attempt `n` (zero-indexed) is
-   * `baseDelay * 2 ** n`.
+   * Base delay in milliseconds for the exponential backoff schedule: a
+   * finite number, 0 or more. The actual delay before retry attempt `n`
+   * (zero-indexed) is `baseDelay * 2 ** n`, and at most `2 ** 31 - 1` (about 25
+   * days), the longest delay a timer can hold.
    */
   baseDelay: number;
   /**
@@ -361,12 +433,15 @@ export interface RetryConfig {
    * Return `true` to allow the next retry, `false` to abort
    * immediately and re-throw the captured error to the caller. If the
    * predicate is omitted, `retryWithBackoff` falls back to a built-in
-   * default policy that retries every error EXCEPT `CryptoError`s
-   * with code `WEAK_PASSWORD` or `INVALID_PASSWORD` (these are
-   * surfaced from password-strength / wrong-password failures and
-   * retrying them only burns CPU on doomed work). Pass an explicit
-   * predicate (`() => true`) to opt back in to the pre-v1.0.0
-   * "retry everything" behaviour.
+   * default policy: a `CryptoError` is retried only when its `cause` has
+   * the `code` `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or
+   * `ETIMEDOUT`, or when its own `code` is `ARGON2_NOT_AVAILABLE`; every
+   * error that is not a `CryptoError` is retried. A predicate replaces that
+   * policy completely: `() => true` retries everything, a wrong password
+   * included.
+   *
+   * If the function threw something that is not an `Error`, `error` is a new
+   * `Error` with the thrown value as its `cause`.
    */
   shouldRetry?: (error: Error, attempt: number) => boolean;
 }
@@ -420,11 +495,16 @@ export interface ContainerMetadataInput {
  * {@link ContainerMetadataInput} the producer supplied, plus the authenticated
  * `size` (the original plaintext byte length embedded in the container and
  * cross-checked against the decrypted payload during the integrity verify).
+ *
+ * Whoever sealed the container chose `filename` and `mime`, and both are returned
+ * unchanged. Authenticated means that nobody altered them since, not that they are
+ * safe to use: `filename` can be `../../x`, `CON` or hold control characters. Pass
+ * a value through `sanitizeFilename` (Node build) before it names a file.
  */
 export interface ContainerMetadata {
-  /** Original filename, if the producer supplied one. */
+  /** Filename as the producer wrote it, if any. Not safe to use as a path. */
   filename?: string;
-  /** MIME type, if the producer supplied one. */
+  /** MIME type as the producer wrote it, if any. Not checked against the data. */
   mime?: string;
   /** Original plaintext length in bytes (authenticated; equals `data.length`). */
   size: number;
@@ -483,7 +563,15 @@ export enum CryptoErrorType {
 }
 
 /**
- * Custom error class for crypto operations
+ * Custom error class for crypto operations.
+ *
+ * When the library turns another error into a `CryptoError` (a system error, an
+ * OpenSSL or Web Crypto error, a failure of an Argon2 package), `cause` holds
+ * the original, so `(error.cause as { code?: string } | undefined)?.code` tells
+ * `ENOSPC` from `EACCES`. It is absent when the library itself found the problem, and
+ * always when a v3 ciphertext fails to authenticate, because it would tell that the
+ * password was right. It is not enumerable, so `JSON.stringify` leaves it out, but `console.log` and many
+ * loggers print it, with its stack.
  */
 export class CryptoError extends Error {
   public readonly type: CryptoErrorType;
@@ -492,9 +580,12 @@ export class CryptoError extends Error {
   constructor(
     message: string,
     type: CryptoErrorType = CryptoErrorType.VALIDATION_ERROR,
-    code: string = 'CRYPTO_ERROR'
+    code: string = 'CRYPTO_ERROR',
+    options?: { cause?: unknown }
   ) {
-    super(message);
+    // `cause` is deliberately not declared as a field: a field without an
+    // initialiser would set it back to `undefined` after this call.
+    super(message, options);
     this.name = 'CryptoError';
     this.type = type;
     this.code = code;

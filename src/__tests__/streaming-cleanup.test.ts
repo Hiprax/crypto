@@ -8,7 +8,8 @@
  *     `fs.rename` fails because the target file is locked but the
  *     destination directory is still writeable. The fallback then runs
  *     `fs.copyFile + fs.unlink` to maximise the chance the operation
- *     completes.
+ *     completes. On every other platform there is no fallback: the rename
+ *     error reaches the caller and nothing is copied.
  *
  *  2. Drain-backpressure handling in async streams — fires when the
  *     write stream's `write()` returns `false` (its internal buffer
@@ -48,6 +49,7 @@ import os from 'node:os';
 import nodeCrypto from 'node:crypto';
 import { Writable } from 'node:stream';
 import {
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -59,6 +61,12 @@ import {
   statSync,
 } from 'node:fs';
 import { writeFile, unlink, readFile } from 'node:fs/promises';
+
+// The first import of the library compiles it. It happens here and not inside a
+// test, so that the compile time does not count against the time limit of that
+// test. The registry is reset before every test that relies on a module mock, so
+// each of those still loads a fresh copy.
+await import('../crypto-manager');
 
 // mkdtempSync creates the directory atomically with a random suffix —
 // the CodeQL-approved secure pattern for temp-directory creation.
@@ -112,14 +120,49 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('atomicRename copy-fallback (Task 18)', () => {
+  // The three fallback cases below used to run on whatever platform the suite
+  // ran on, and asserted a copy on Linux too. The fallback exists for one
+  // Windows situation, a target that is locked against renaming, and elsewhere
+  // it wrote through a symbolic link at the output path. It is now limited to
+  // Windows, so those cases say they are on Windows, and the POSIX cases after
+  // them state the other half: the rename error is reported and nothing is
+  // copied.
+  const realPlatform = Object.getOwnPropertyDescriptor(
+    process,
+    'platform'
+  ) as PropertyDescriptor;
+
+  /**
+   * Import a fresh manager and only then change `process.platform`: the native
+   * Argon2 package looks at it while it loads.
+   */
+  async function managerOn(
+    platform: typeof process.platform
+  ): Promise<InstanceType<typeof import('../crypto-manager').CryptoManager>> {
+    const { CryptoManager, getArgon2Provider } =
+      await import('../crypto-manager');
+    await getArgon2Provider();
+    Object.defineProperty(process, 'platform', {
+      ...realPlatform,
+      value: platform,
+    });
+    return new CryptoManager({
+      memoryCost: 2 ** 12, // 4 MiB — keep test fast
+      timeCost: 1,
+      parallelism: 1,
+      pbkdf2Iterations: 1000, // Fast
+    });
+  }
+
   beforeEach(() => {
     jest.resetModules();
   });
   afterEach(() => {
+    Object.defineProperty(process, 'platform', realPlatform);
     jest.resetModules();
   });
 
-  it('async: encryptFile uses copyFile fallback when rename fails', async () => {
+  it('async, Windows: encryptFile uses copyFile fallback when rename fails', async () => {
     // Capture the unmocked `node:fs/promises` BEFORE installing the
     // mock so we can delegate from the mock to the real implementation
     // for everything except `rename` (which we want to fail).
@@ -154,12 +197,7 @@ describe('atomicRename copy-fallback (Task 18)', () => {
       }),
     }));
 
-    const { CryptoManager } = await import('../crypto-manager');
-    const cm = new CryptoManager({
-      memoryCost: 2 ** 12, // 4 MiB — keep test fast
-      timeCost: 1,
-      parallelism: 1,
-    });
+    const cm = await managerOn('win32');
 
     const inputPath = path.join(TEST_DIR, 'rename-fallback-input.txt');
     const outputPath = path.join(TEST_DIR, 'rename-fallback-output.bin');
@@ -188,7 +226,7 @@ describe('atomicRename copy-fallback (Task 18)', () => {
     }
   });
 
-  it('sync: encryptFileSync uses copyFileSync fallback when renameSync fails', async () => {
+  it('sync, Windows: encryptFileSync uses copyFileSync fallback when renameSync fails', async () => {
     const realFs = jest.requireActual<typeof import('node:fs')>('node:fs');
 
     let renameSyncCalls = 0;
@@ -217,10 +255,7 @@ describe('atomicRename copy-fallback (Task 18)', () => {
       }),
     }));
 
-    const { CryptoManager } = await import('../crypto-manager');
-    const cm = new CryptoManager({
-      pbkdf2Iterations: 1000, // Fast
-    });
+    const cm = await managerOn('win32');
 
     const inputPath = path.join(TEST_DIR, 'rename-fallback-sync-input.txt');
     const outputPath = path.join(TEST_DIR, 'rename-fallback-sync-output.bin');
@@ -247,7 +282,7 @@ describe('atomicRename copy-fallback (Task 18)', () => {
     }
   });
 
-  it('async: surfaces ORIGINAL rename error when copyFile ALSO fails', async () => {
+  it('async, Windows: surfaces ORIGINAL rename error when copyFile ALSO fails', async () => {
     // The fallback is best-effort: if BOTH rename AND copyFile fail, the
     // catch block re-throws the original rename error. We exercise that
     // path so the line `throw error;` inside the inner catch is covered.
@@ -264,12 +299,7 @@ describe('atomicRename copy-fallback (Task 18)', () => {
       }),
     }));
 
-    const { CryptoManager } = await import('../crypto-manager');
-    const cm = new CryptoManager({
-      memoryCost: 2 ** 12,
-      timeCost: 1,
-      parallelism: 1,
-    });
+    const cm = await managerOn('win32');
 
     const inputPath = path.join(TEST_DIR, 'rename-double-fail-input.txt');
     const outputPath = path.join(TEST_DIR, 'rename-double-fail-output.bin');
@@ -278,19 +308,86 @@ describe('atomicRename copy-fallback (Task 18)', () => {
     try {
       await expect(
         cm.encryptFile(inputPath, outputPath, TEST_PASSWORD)
-      ).rejects.toThrow();
-      // The output never lands at the canonical path.
-      expect(existsSync(outputPath)).toBe(false);
+      ).rejects.toMatchObject({
+        code: 'FILE_ENCRYPTION_FAILED',
+        message: expect.stringContaining('rename boom'),
+      });
+      // Neither an output nor a temp file is left.
+      expect(
+        readdirSync(TEST_DIR).filter(e =>
+          e.startsWith('rename-double-fail-output.bin')
+        )
+      ).toEqual([]);
     } finally {
       if (existsSync(inputPath)) await unlink(inputPath);
-      // Clean up temp files left behind because both rename + copyFile
-      // throwing means our safeUnlink never ran on the success path.
-      const stray = readdirSync(TEST_DIR).filter(
-        e => e.startsWith('rename-double-fail-') && e.endsWith('.tmp')
-      );
-      for (const e of stray) unlinkSync(path.join(TEST_DIR, e));
     }
   });
+
+  it.each(['encryptFile', 'encryptFileSync'] as const)(
+    'POSIX: %s reports the rename error, copies nothing and keeps the existing output',
+    async method => {
+      const realFs = jest.requireActual<typeof import('node:fs')>('node:fs');
+      const realFsPromises =
+        jest.requireActual<typeof import('node:fs/promises')>(
+          'node:fs/promises'
+        );
+      let renames = 0;
+      let copies = 0;
+      const failingRename = (): never => {
+        renames += 1;
+        throw Object.assign(new Error('EBUSY: simulated rename failure'), {
+          code: 'EBUSY',
+        });
+      };
+      const copy = (): void => {
+        copies += 1;
+      };
+      jest.unstable_mockModule('node:fs', () => ({
+        ...realFs,
+        renameSync: failingRename,
+        copyFileSync: copy,
+      }));
+      jest.unstable_mockModule('node:fs/promises', () => ({
+        ...realFsPromises,
+        rename: async (): Promise<void> => failingRename(),
+        copyFile: async (): Promise<void> => copy(),
+      }));
+
+      // The real platform, unless this runs on Windows.
+      const cm = await managerOn(
+        process.platform === 'win32' ? 'linux' : process.platform
+      );
+      const inputPath = path.join(TEST_DIR, `posix-rename-${method}-in.txt`);
+      const outputPath = path.join(TEST_DIR, `posix-rename-${method}-out.bin`);
+      writeFileSync(inputPath, 'the rename will fail');
+      writeFileSync(outputPath, 'written earlier');
+
+      try {
+        await expect(
+          (async (): Promise<void> =>
+            cm[method](inputPath, outputPath, TEST_PASSWORD))()
+        ).rejects.toMatchObject({
+          code:
+            method === 'encryptFile'
+              ? 'FILE_ENCRYPTION_FAILED'
+              : 'SYNC_FILE_ENCRYPTION_FAILED',
+          message: expect.stringContaining('EBUSY: simulated rename failure'),
+        });
+        expect({ renames, copies }).toEqual({ renames: 1, copies: 0 });
+        expect(readFileSync(outputPath, 'utf8')).toBe('written earlier');
+        // No temp file is left beside it.
+        expect(
+          readdirSync(TEST_DIR).filter(e =>
+            e.startsWith(path.basename(outputPath))
+          )
+        ).toEqual([path.basename(outputPath)]);
+      } finally {
+        for (const p of [inputPath, outputPath]) {
+          if (existsSync(p)) unlinkSync(p);
+        }
+      }
+    }
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -949,7 +1046,12 @@ describe('decryptFile short front-matter read (Phase 5)', () => {
     jest.unstable_mockModule('node:fs/promises', () => ({
       ...realFsPromises,
       open: jest.fn(async () => ({
-        stat: jest.fn(async () => ({ size: 1000 })),
+        // A regular file: decryptFile reads the type from `mode` and refuses
+        // anything else before it reads a byte.
+        stat: jest.fn(async () => ({
+          size: 1000,
+          mode: fsConstants.S_IFREG | 0o644,
+        })),
         read: jest.fn(async () => ({ bytesRead: 0 })),
         close: jest.fn(async () => {}),
       })),
@@ -1294,9 +1396,8 @@ describe('Phase 1 — async 0-byte file end-to-end round-trip (Task 1.3)', () =>
 // `if (chunk !== null) { this.secureClear(chunk); }` runs at the top of the
 // `catch` block (alongside the existing `secureClear(key)` call).
 //
-// Note: this scope covers only `encryptFileSync`'s plaintext chunk.
-// `decryptFileSync`'s chunk holds ciphertext, not plaintext, and is
-// deliberately left unmodified.
+// Note: this scope covers only `encryptFileSync`'s plaintext chunk. The
+// buffers of `decryptFileSync` are pinned in `secret-hygiene.test.ts`.
 
 describe('Phase 3 — encryptFileSync plaintext-chunk scrub on error path (Task 3.1)', () => {
   beforeEach(() => {
@@ -2160,4 +2261,156 @@ describe('Phase 5 (v1.6.0) — file-open-once handle discipline', () => {
       }
     }
   }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// A progress callback may throw anything
+// ---------------------------------------------------------------------------
+//
+// JavaScript allows `throw` with any value, also with an object that cannot be
+// turned into a string or inspected. The async methods used to try exactly that
+// inside a stream event: the exception escaped there, the stream was never
+// stopped, and the call neither resolved nor rejected.
+
+describe('a progress callback that throws an unusual value', () => {
+  const METHODS = [
+    'encryptFile',
+    'decryptFile',
+    'encryptFileSync',
+    'decryptFileSync',
+  ] as const;
+
+  const AS_IT_IS = 'the value itself';
+  const AS_CAUSE = 'the cause of a plain Error';
+
+  /** Each event throws a new value: the library marks the ones it can. */
+  const VALUES: [name: string, create: () => unknown, arrivesAs: string][] = [
+    ['an ordinary object', (): unknown => ({ reason: 'cancelled' }), AS_IT_IS],
+    [
+      'an object without a prototype',
+      (): unknown => Object.create(null),
+      AS_IT_IS,
+    ],
+    [
+      'an object whose toString() throws',
+      (): unknown => ({
+        toString: (): never => {
+          throw new Error('no text for this');
+        },
+      }),
+      AS_IT_IS,
+    ],
+    [
+      'an Error whose stack cannot be read',
+      (): unknown =>
+        Object.defineProperty(new Error('cancelled'), 'stack', {
+          get: (): never => {
+            throw new Error('no stack for this');
+          },
+        }),
+      AS_IT_IS,
+    ],
+    [
+      'a frozen Error',
+      (): unknown => Object.freeze(new Error('cancelled')),
+      AS_CAUSE,
+    ],
+    [
+      'a frozen object without a prototype',
+      (): unknown => Object.freeze(Object.create(null)),
+      AS_CAUSE,
+    ],
+    [
+      'an object that cannot be inspected',
+      (): unknown => {
+        const { proxy, revoke } = Proxy.revocable({}, {});
+        revoke();
+        return proxy;
+      },
+      AS_CAUSE,
+    ],
+    ['a function', (): unknown => (): void => undefined, AS_CAUSE],
+    ['a string', (): unknown => 'cancelled', AS_CAUSE],
+    ['a symbol', (): unknown => Symbol('cancelled'), AS_CAUSE],
+    ['undefined', (): unknown => undefined, AS_CAUSE],
+  ];
+
+  it.each(
+    METHODS.flatMap(method => VALUES.map(value => [method, ...value] as const))
+  )(
+    '%s, %s: aborts in every event and hands the value to the caller',
+    async (method, _name, create, arrivesAs) => {
+      const { CryptoManager } = await import('../crypto-manager');
+      const cm = new CryptoManager({
+        memoryCost: 64,
+        timeCost: 1,
+        parallelism: 1,
+        pbkdf2Iterations: 1000,
+      });
+      const dir = mkdtempSync(path.join(TEST_DIR, 'thrown-value-'));
+      const plain = path.join(dir, 'plain');
+      const sealed = path.join(dir, 'sealed');
+      const output = path.join(dir, 'output');
+      writeFileSync(plain, nodeCrypto.randomBytes(200 * 1024));
+      if (method === 'decryptFile') {
+        await cm.encryptFile(plain, sealed, TEST_PASSWORD);
+      } else {
+        cm.encryptFileSync(plain, sealed, TEST_PASSWORD);
+      }
+      const input = method.startsWith('encrypt') ? plain : sealed;
+
+      /** Run the method and throw `value` in event number `throwAt`. */
+      const run = async (throwAt: number, value?: unknown): Promise<number> => {
+        let events = 0;
+        await cm[method](input, output, TEST_PASSWORD, () => {
+          events += 1;
+          if (events === throwAt) {
+            throw value;
+          }
+        });
+        return events;
+      };
+      /** Compares only: a failure message must not read a hostile value. */
+      const describeCaught = (caught: unknown, value: unknown): unknown => {
+        if (caught === value) {
+          return AS_IT_IS;
+        }
+        const isPlainCarrier =
+          caught instanceof Error &&
+          Object.getPrototypeOf(caught) === Error.prototype &&
+          Object.hasOwn(caught, 'cause') &&
+          caught.cause === value;
+        return isPlainCarrier ? AS_CAUSE : caught;
+      };
+      const eventCount = await run(0);
+      // The first, the last, and what lies between where a method has that.
+      expect(eventCount).toBeGreaterThanOrEqual(
+        method === 'encryptFileSync' ? 2 : 4
+      );
+
+      for (let throwAt = 1; throwAt <= eventCount; throwAt += 1) {
+        const value = create();
+        writeFileSync(output, 'written earlier');
+        let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+        const caught = await Promise.race([
+          run(throwAt, value).then(
+            () => 'returned',
+            (error: unknown) => error
+          ),
+          new Promise(resolve => {
+            timer = globalThis.setTimeout(resolve, 10_000, 'never settled');
+          }),
+        ]);
+        globalThis.clearTimeout(timer);
+
+        expect(describeCaught(caught, value)).toBe(arrivesAs);
+        expect(readdirSync(dir).sort()).toEqual(['output', 'plain', 'sealed']);
+        // Only the last event comes after the rename.
+        expect(readFileSync(output, 'latin1') === 'written earlier').toBe(
+          throwAt < eventCount
+        );
+      }
+    },
+    60_000
+  );
 });

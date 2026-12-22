@@ -32,6 +32,10 @@ import {
   KDF_ID_ARGON2ID,
   KDF_ID_PBKDF2_SHA256,
   FORMAT_VERSION,
+  MAX_ARGON2_MEMORY_COST,
+  MAX_ARGON2_TIME_COST,
+  MAX_ARGON2_PARALLELISM,
+  MAX_PBKDF2_ITERATIONS,
   resolveDecryptKdfLimits,
   assertKdfWithinDecryptLimits,
   DEFAULT_DECRYPT_KDF_LIMITS,
@@ -69,15 +73,18 @@ const KNOWN_PARSE_ERROR_TYPES = new Set<CryptoErrorType>([
  * (e.g. fast-check generated valid magic + valid params); we still want
  * to assert the returned object is well-formed.
  */
-function assertWellFormedParseResult(result: ParsedHeader): void {
-  // version is a u8; value must equal FORMAT_VERSION (parser rejects
-  // others).
-  expect(result.version).toBe(FORMAT_VERSION);
+function assertWellFormedParseResult(
+  result: ParsedHeader,
+  input: Uint8Array
+): void {
+  // The parser reads exactly two versions, and reports the one on the wire.
+  expect([FORMAT_VERSION, 0x03]).toContain(result.version);
+  expect(result.version).toBe(input[4]);
   // kdfId is one of the two documented values.
   expect(
     result.kdfId === KDF_ID_ARGON2ID || result.kdfId === KDF_ID_PBKDF2_SHA256
   ).toBe(true);
-  // headerLen is fixed for v1.
+  // headerLen is the same for both versions.
   expect(result.headerLen).toBe(HEADER_LENGTH);
   // params discriminant matches the kdfId.
   if (result.kdfId === KDF_ID_ARGON2ID) {
@@ -175,7 +182,7 @@ describe('parseHeader fuzzing harness (Task 12)', () => {
           // Most random buffers fail magic / version / KDF; a tiny
           // fraction may sneak through if all bytes happen to be
           // valid. When they do, the result must be well-formed.
-          assertWellFormedParseResult(outcome.value);
+          assertWellFormedParseResult(outcome.value, buf);
         } else {
           expect(outcome.error).toBeInstanceOf(CryptoError);
           const err = outcome.error as CryptoError;
@@ -193,7 +200,7 @@ describe('parseHeader fuzzing harness (Task 12)', () => {
         const buf = Buffer.from(bytes);
         const outcome = safelyRun(() => parseHeader(buf));
         if (outcome.ok) {
-          assertWellFormedParseResult(outcome.value);
+          assertWellFormedParseResult(outcome.value, buf);
         } else {
           expect(outcome.error).toBeInstanceOf(CryptoError);
           const err = outcome.error as CryptoError;
@@ -203,6 +210,83 @@ describe('parseHeader fuzzing harness (Task 12)', () => {
       }),
       FUZZ_CONFIG
     );
+  });
+
+  // Random bytes after the magic almost never form a header the parser accepts,
+  // so the two properties above exercise its refusals. This one starts from fields
+  // near their limits, and states exactly when the parser has to accept.
+  it('parseHeader accepts a header of version 1 or 3 exactly when its costs are in bounds', () => {
+    const accepted = new Map<number, number>();
+    const arbField = (max: number): fc.Arbitrary<number> =>
+      fc.oneof(
+        fc.integer({ min: 0, max: max * 2 }),
+        fc.constantFrom(0, 1, max - 1, max, max + 1)
+      );
+    fc.assert(
+      fc.property(
+        fc.constantFrom(0x00, FORMAT_VERSION, 0x02, 0x03, 0x04),
+        fc.constantFrom(KDF_ID_ARGON2ID, KDF_ID_PBKDF2_SHA256),
+        arbField(MAX_ARGON2_MEMORY_COST),
+        arbField(MAX_ARGON2_TIME_COST),
+        arbField(MAX_ARGON2_PARALLELISM),
+        arbField(MAX_PBKDF2_ITERATIONS),
+        fc.uint8Array({ minLength: 12, maxLength: 12 }),
+        (
+          version,
+          kdfId,
+          memoryCost,
+          timeCost,
+          parallelism,
+          iterations,
+          rest
+        ) => {
+          const buf = Buffer.alloc(HEADER_LENGTH);
+          buf.write('HPCR', 'ascii');
+          buf[4] = version;
+          buf[5] = kdfId;
+          buf.set(rest, 10);
+          let inBounds: boolean;
+          if (kdfId === KDF_ID_ARGON2ID) {
+            buf.writeUInt32BE(memoryCost, 6);
+            buf.writeUInt32BE(timeCost, 10);
+            buf.writeUInt16BE(parallelism, 14);
+            inBounds =
+              timeCost >= 1 &&
+              parallelism >= 1 &&
+              memoryCost >= 8 * parallelism &&
+              memoryCost <= MAX_ARGON2_MEMORY_COST &&
+              timeCost <= MAX_ARGON2_TIME_COST &&
+              parallelism <= MAX_ARGON2_PARALLELISM;
+          } else {
+            buf.writeUInt32BE(iterations, 6);
+            inBounds = iterations >= 1 && iterations <= MAX_PBKDF2_ITERATIONS;
+          }
+          const readable = version === FORMAT_VERSION || version === 0x03;
+
+          const outcome = safelyRun(() => parseHeader(buf));
+          expect(outcome.ok).toBe(readable && inBounds);
+          if (outcome.ok) {
+            assertWellFormedParseResult(outcome.value, buf);
+            accepted.set(version, (accepted.get(version) ?? 0) + 1);
+            return;
+          }
+          const error = outcome.error as CryptoError;
+          expect(error).toBeInstanceOf(CryptoError);
+          if (readable) {
+            expect([
+              'INVALID_HEADER_PARAM',
+              'KDF_PARAMS_OUT_OF_BOUNDS',
+            ]).toContain(error.code);
+          } else {
+            expect(error.code).toBe('UNSUPPORTED_VERSION');
+          }
+        }
+      ),
+      FUZZ_CONFIG
+    );
+    // Both versions really were accepted, and more than now and then.
+    expect(accepted.get(FORMAT_VERSION)).toBeGreaterThan(20);
+    expect(accepted.get(0x03)).toBeGreaterThan(20);
   });
 
   it('parseHeader on tiny buffers (<HEADER_LENGTH): always throws TRUNCATED_HEADER', () => {
@@ -258,7 +342,7 @@ describe('parseHeader fuzzing harness (Task 12)', () => {
             if (outcome.value === null) {
               return;
             }
-            assertWellFormedParseResult(outcome.value);
+            assertWellFormedParseResult(outcome.value, buf);
           } else {
             expect(outcome.error).toBeInstanceOf(CryptoError);
             const err = outcome.error as CryptoError;
@@ -289,7 +373,7 @@ describe('parseHeader fuzzing harness (Task 12)', () => {
               expect(buf.length).toBeLessThan(4);
               return;
             }
-            assertWellFormedParseResult(outcome.value);
+            assertWellFormedParseResult(outcome.value, buf);
           } else {
             expect(outcome.error).toBeInstanceOf(CryptoError);
             const err = outcome.error as CryptoError;
@@ -313,7 +397,10 @@ describe('parseHeader fuzzing harness (Task 12)', () => {
           const outcome = safelyRun(() => cm.inspectHeader(str));
           if (outcome.ok) {
             if (outcome.value === null) return;
-            assertWellFormedParseResult(outcome.value);
+            assertWellFormedParseResult(
+              outcome.value,
+              Buffer.from(str, 'base64url')
+            );
           } else {
             expect(outcome.error).toBeInstanceOf(CryptoError);
             const err = outcome.error as CryptoError;

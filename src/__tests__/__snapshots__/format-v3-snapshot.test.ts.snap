@@ -1,0 +1,13 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`v3 ciphertext layout encryptFile: header, salt, IV, commitment, ciphertext, tag 1`] = `"48504352030000004000000000010001000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbb1863204182fdee77f2c6ce6edc354a8b26cf15c4bb85e70fd76bce0f926bb8cf6e24adb255537aaa11be3f302cb62544d1e4f6712377fbee60221a4901dc10d578b1fd8fc3175ef5"`;
+
+exports[`v3 ciphertext layout encryptFileSync: header, salt, IV, commitment, ciphertext, tag 1`] = `"485043520301000003e8000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbb81125c8a405138182f627d014fa46585dcb955bc9c29d7b8a645fd9351dc0d9c5660ec90d43cf438bf5d183d2f5c96c96783c2d1235b50fb7944bf9e9857d0be90417e8c849c0a06"`;
+
+exports[`v3 ciphertext layout encryptTextSync: as in memory 1`] = `"485043520301000003e8000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbb81125c8a405138182f627d014fa46585dcb955bc9c29d7b8a645fd9351dc0d9c7944bf9e9857d0be90417e8c849c0a065660ec90d43cf438bf5d183d2f5c96c96783c2d1235b50fb"`;
+
+exports[`v3 ciphertext layout in memory: header, salt, IV, commitment, tag, ciphertext 1`] = `"48504352030000004000000000010001000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbb1863204182fdee77f2c6ce6edc354a8b26cf15c4bb85e70fd76bce0f926bb8cf60221a4901dc10d578b1fd8fc3175ef56e24adb255537aaa11be3f302cb62544d1e4f6712377fbee"`;
+
+exports[`v3 header layout Argon2id 1`] = `"48504352030000020304000000050006000000000000"`;
+
+exports[`v3 header layout PBKDF2-SHA256 1`] = `"485043520301000927c0000000000000000000000000"`;

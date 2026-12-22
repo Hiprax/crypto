@@ -718,6 +718,17 @@ describe('base64url codec seam — the Node override cannot change a wire byte',
       expect(recorder.encodedLengths).toEqual([]);
     });
 
+    it('decryptTextSync decodes through the seam exactly once, and encodes nothing', () => {
+      const text = 'routed through the seam';
+      const ciphertext = node.encryptTextSync(text, PASSWORD);
+
+      const recorder = new RecordingSeam(LOW_COST);
+      expect(recorder.decryptTextSync(ciphertext, PASSWORD)).toBe(text);
+
+      expect(recorder.decodedInputs).toEqual([ciphertext]);
+      expect(recorder.encodedLengths).toEqual([]);
+    });
+
     it('inspectHeader decodes through the seam, on a prefix of the ciphertext string', async () => {
       const ciphertext = await node.encryptText('inspected', PASSWORD);
 

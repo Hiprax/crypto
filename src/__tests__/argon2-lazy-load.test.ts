@@ -50,6 +50,12 @@
 import { jest } from '@jest/globals';
 import crypto from 'node:crypto';
 
+// The first import of the library compiles it. It happens here and not inside a
+// test, so that the compile time does not count against the time limit of that
+// test. The registry is reset before every test that relies on a module mock, so
+// each of those still loads a fresh copy.
+await import('../crypto-manager');
+
 /**
  * Run `fn` with Node's built-in `crypto.argon2` temporarily absent, restoring
  * it in a `finally` whatever happens.
@@ -762,8 +768,9 @@ describe('argon2 fallback: hash-wasm (Task 17)', () => {
       jest.unstable_mockModule('argon2', () => {
         throw new Error("Cannot find module 'argon2'");
       });
+      const wasmError = new Error("Cannot find module 'hash-wasm'");
       jest.unstable_mockModule('hash-wasm', () => {
-        throw new Error("Cannot find module 'hash-wasm'");
+        throw wasmError;
       });
 
       const { CryptoManager, __resetArgon2ModuleCacheForTesting } =
@@ -786,6 +793,8 @@ describe('argon2 fallback: hash-wasm (Task 17)', () => {
         expect(e.message).toContain('argon2 native module unavailable');
         expect(e.message).toContain('hash-wasm');
         expect(e.message).toContain('PBKDF2');
+        // The last provider's failure is the cause; the message names all three.
+        expect(e.cause).toBe(wasmError);
       }
     });
   });

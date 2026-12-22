@@ -86,7 +86,11 @@ treated as security incidents:
 - **Cryptographic correctness.** Wrong algorithm parameters, incorrect padding,
   authentication-tag verification bypasses, malleable ciphertexts, KDF usage
   bugs, or any deviation from the documented constructions (AES-256-GCM,
-  Argon2id, PBKDF2-HMAC-SHA256).
+  Argon2id, PBKDF2-HMAC-SHA256, and the HMAC-SHA-256 key schedule of the v3
+  format). That `decryptText` and `decryptTextSync`
+  accept the same ciphertext bytes written as different strings is documented
+  behaviour; the `strictEncoding` option turns it off (see `README.md`, "One
+  ciphertext, many strings").
 - **Key handling.** Keys derived from the wrong inputs, key material reused
   unsafely (e.g. AES-GCM `(key, iv)` reuse from the high-level API), keys
   leaking through error messages or unexpected return values, or key material
@@ -96,8 +100,8 @@ treated as security incidents:
   generic `DECRYPTION_FAILED` is intentional — see the README "Error Handling"
   section).
 - **Authenticity bypass.** Any path that lets ciphertext be modified without
-  the GCM auth tag flagging it, including header tampering on v1 ciphertexts.
-- **Format / parser issues.** Bugs in the ciphertext header parsers — the v1
+  the GCM auth tag flagging it, including header tampering on v1 and v3 ciphertexts.
+- **Format / parser issues.** Bugs in the ciphertext header parsers — the v1 and v3
   header parser (`format.ts` / the pure `format-core.ts`) and the v2 container
   parser (`core.ts`) — that allow malformed input to cause crashes, infinite
   loops, out-of-bounds reads, or the wrong KDF / parameters being applied.
@@ -109,9 +113,47 @@ treated as security incidents:
   wire-format caps together with the per-instance `decryptKdfLimits` budget.
   This is distinct from the large-input exclusion below: the concern is
   amplification relative to input size, not cost proportional to it.
-- **Path traversal in the file APIs.** Any path that lets an attacker-supplied
-  string write outside the intended directory tree, beyond the documented
-  syntactic guarantees of `validatePath`.
+- **Guessing amplification from the construction.** AES-GCM is not
+  key-committing: one crafted ciphertext can authenticate under several
+  candidate passwords at once, so a service that decrypts attacker-supplied
+  input with a passphrase it holds, and reveals whether the decrypt succeeded,
+  answers several guesses per query (a partitioning oracle; Len, Grubbs and
+  Ristenpart, USENIX Security 2021). This is a property of the construction this
+  library composes, not of any particular password, and it is **in scope**.
+  This property is already acknowledged and needs no new report; what is
+  treated as a security issue is a way to test more passwords per query or per
+  derivation than this property allows, or to bring the cost of a guess below
+  this library's configured KDF policy. For v0, v1 and containers it is
+  mitigated by documentation: the README sections "AES-GCM is not
+  key-committing" and "Deployment rule: a held passphrase facing untrusted
+  input" give the rule, whose first item, a random passphrase of at least
+  128 bits, is the one that makes the multiplier harmless. A manager created with
+  `keyCommitment` and `requireKeyCommitment` removes the multiplier from every
+  method that decrypts text, bytes or files, async or synchronous: they then accept
+  only the key-committing format v3. A v3 ciphertext that opens under two
+  passwords, or an input that is not v3 and that one of these methods decrypts all
+  the same, is a security issue. The exceptions are passwords that are the same key
+  by design: Unicode spellings of one password with the same NFC form (every
+  method), and, in the synchronous methods only, passwords that PBKDF2 itself does
+  not tell apart, such as one with and without a NUL character at its end (see
+  `README.md`, "Key-committing format (v3)"). The low-level `decryptData` and containers are not covered by these
+  options; for containers see "Containers and key commitment" below.
+- **Path handling.** In scope: a path that `validatePath` accepts although its
+  documented rules exclude it, for example one that resolves outside
+  `allowedRoot`; a string that `sanitizeFilename` turns into a name that leaves
+  the directory it is joined to; and a file method that reads or writes anything
+  other than the paths it was given, its temp file and the directories it has to
+  create. Documented behaviour, and not a vulnerability: `encryptFile`,
+  `decryptFile` and their synchronous forms use both paths exactly as they are
+  given. They do not check them, they follow symbolic links on the way, and they
+  create missing output directories. `validatePath` looks only at the text of a
+  path and does not see symbolic links. An application that takes a path from
+  someone else has to check it first; `README.md` "Input Validation" shows how.
+  That `decryptContainer` returns the file name and MIME type exactly as the
+  sender wrote them is documented behaviour too.
+- **Exposure of decrypted files.** A decrypted file, or the temp file it is
+  written to, that other local users can read contrary to the rules in "Files
+  written by the library" below.
 - **Vulnerabilities in `argon2` or other runtime dependencies that materially
   weaken the library's guarantees.** These will be fixed by bumping the
   affected dep; please report them privately the same way. Note that as of
@@ -129,10 +171,10 @@ The following are **not** treated as security issues by this project. Please
 file them as regular GitHub issues instead — we still want the bug reports,
 just through the normal channel:
 
-- **Denial of service via large _legitimate_ input.** Encrypting a 100 GiB
-  file is going to use a lot of disk and memory; that's not a vulnerability,
-  that's how encryption works. The library streams inputs where possible (see
-  the README "File Encryption" section), but a caller that passes
+- **Denial of service via large _legitimate_ input.** Encrypting a 50 GiB
+  file is going to use a lot of disk and CPU time; that's not a vulnerability,
+  that's how encryption works. The file methods stream, so their memory use stays
+  bounded (see the README "File Encryption" section), but a caller that passes
   pathologically large inputs is responsible for their own resource limits.
   **This exclusion is about cost proportional to input size only.** Resource
   _amplification_ — a small attacker-controlled ciphertext causing
@@ -159,13 +201,20 @@ just through the normal channel:
   library validates password strength on encryption (see README "Password
   Requirements"), but if a caller bypasses that or chooses a weak password,
   the resulting ciphertext is no stronger than the password. This is a
-  limitation of the underlying construction, not a bug.
+  limitation of the underlying construction, not a bug. The exclusion covers
+  guessing one password per attempt at the cost the configured KDF policy
+  intends; a way to test several passwords with one attempt, such as the AEAD
+  non-commitment described under Scope, is not a weak-password report and stays
+  in scope.
 - **Theoretical attacks against AES-256-GCM, Argon2id, or PBKDF2-HMAC-SHA256
   themselves.** If a generic break of one of these primitives is published,
   we will respond. Generic "quantum computers will eventually break this"
   reports are answered by the documented
   [post-quantum posture](#post-quantum-posture) below and are not actionable
-  unless they present a concrete new attack that invalidates it.
+  unless they present a concrete new attack that invalidates it. Known
+  properties of these primitives that this library's composition exposes, such
+  as AES-GCM's lack of key commitment, are not covered by this exclusion; see
+  Scope.
 - **Missing best-practice hardening that has no documented impact** (e.g.
   "the library should also support XChaCha20"). File those as feature
   requests through GitHub Issues.
@@ -189,10 +238,12 @@ reports and audits can reference it directly.
    excludes the symmetric standards (block ciphers, hash functions, HMAC,
    KDFs) from the PQC transition; BSI TR-02102-1 recommends 256-bit
    symmetric keys for long-term protection, which is what the library uses.
+   HMAC-SHA-256, which the key-committing format v3 uses to make its encryption key
+   and its commitment from the KDF output, is one of the standards that stay.
    Grover's algorithm yields only a quadratic speedup that parallelizes
    poorly and is gate-depth limited — NIST's own FAQ states it will provide
    "little or no advantage in attacking AES". The browser build introduces
-   **no new primitive**: it uses the same AES-256-GCM, Argon2id, and SHA-256
+   **no new primitive**: it uses the same AES-256-GCM, Argon2id, HMAC-SHA-256, and SHA-256
    (via Web Crypto and WebAssembly `hash-wasm`) over the same wire format, so
    this posture applies unchanged across runtimes. The only cross-runtime
    difference is the Argon2id default memory cost (32 MiB in the browser vs
@@ -206,13 +257,13 @@ reports and audits can reference it directly.
    Callers with harvest-now-decrypt-later threat models should use the
    async (Argon2id) path with a high-entropy passphrase — see the README
    "Post-Quantum Security" section for caller-facing guidance.
-4. **Crypto-agility is built into the wire format.** Each v1 ciphertext
+4. **Crypto-agility is built into the wire format.** Each v1 and v3 ciphertext
    embeds its KDF identifier and full KDF parameters, so defaults can be
    raised (or a KDF added) in a minor release while old ciphertexts remain
    decryptable; the header's version byte reserves a clean escape hatch
    should guidance ever require a cipher change — `0x01` is the v1
-   ciphertext and `0x02` the additive v2 container, leaving `0x03` onward
-   free. None is needed or foreseen.
+   ciphertext, `0x02` the additive v2 container and `0x03` the key-committing
+   v3 ciphertext, leaving `0x04` onward free. No change of cipher is needed or foreseen.
 5. **Hybrid PQC modes (ML-KEM/ML-DSA) are deliberately absent** because the
    library performs no key exchange and no signing; there is nothing to
    hybridize, and adding those primitives would add attack surface without
@@ -316,18 +367,46 @@ please call that out explicitly in the report.
   whose _threshold_ (16 MiB / `t=2`) does sit below that minimum; the browser
   default itself does not. This is a runtime-specific default, not a
   format change; each ciphertext embeds the exact KDF parameters used, so a
-  ciphertext decrypts anywhere that can afford its embedded `memoryCost`.
+  ciphertext decrypts wherever `decryptKdfLimits` accepts them and there is enough memory.
 - **Default PBKDF2 iterations** (sync paths, Node only): `600000`. Matches the
   OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256, still current in 2026.
-- **Ciphertext format**: v1 (22-byte versioned header with embedded KDF
+- **Ciphertext format**: v1, or with `keyCommitment: true` v3, in the text, bytes
+  and file methods (22-byte versioned header with embedded KDF
   parameters). Legacy v0 ciphertexts are accepted under
   `legacyMode: 'auto'` (the default) and rejected under `'strict'` /
   `'reject'`. The optional v2 **container** format (magic `HPCR`, version
   `0x02`) is a separate, additive envelope — a two-layer KEK/DEK hierarchy,
   confidential encrypted metadata, and an embedded plaintext SHA-256 that is
   re-verified on decrypt (`CONTAINER_INTEGRITY_FAILED` on mismatch). It does
-  not touch the v0/v1 paths and each format rejects the other's blobs.
+  not touch the v0, v1 and v3 paths and each format rejects the other's blobs.
+- **Containers and key commitment**: `keyCommitment` and `requireKeyCommitment` do
+  not apply to containers, by decision. The password of a container only unlocks a
+  wrapped key of fixed size, so one crafted container can test at most three
+  candidate passwords, not a number that grows with its length. That small
+  multiplier remains, and the deployment rule in `README.md` applies to it: a random
+  passphrase of at least 128 bits makes it harmless. If you need one password per
+  query, use the text, bytes or file methods of a manager with both options on;
+  without them, those methods accept v1, where the number is not even limited to
+  three. The three encrypted parts of a
+  container (the wrapped key, the metadata and the payload) also share the same
+  additional data, so none of them carries a label that says which part it is.
+  Someone without the password can therefore exchange the metadata and the payload
+  of a container, and AES-GCM accepts both. The checks behind it refuse the result:
+  the payload must then be a valid metadata block, and the SHA-256 in it must match.
+  Commitment and such labels both need a new container version; they are deferred
+  until there is one.
+- **Default passphrase**: none. If you configure a `defaultPassphrase`, every
+  method that encrypts or decrypts with a password uses it when the password is
+  omitted or `undefined`. An empty string, `null` or any other unusable value is refused
+  with `INVALID_PASSWORD`. A missing JSON property arrives as `undefined`, so a
+  manager that holds a default passphrase must not be given passwords that come
+  from callers: a request without one would be answered with yours. Use a second
+  manager without a default for those (`README.md`, "Using Default Passphrase").
 - **AAD**: `"secure-crypto-tool-v2"` by default, configurable per instance.
+  The default is shared by every application that keeps it, so a service that
+  decrypts untrusted input should set its own (README "Deployment rule: a held
+  passphrase facing untrusted input"); it separates applications, but it is
+  not a secret and does not provide key commitment (the `keyCommitment` option does).
 - **Argon2id providers** (async paths, Node build): three, tried in a fixed
   order — the optional native [`argon2`](https://www.npmjs.com/package/argon2)
   addon, then Node's own `crypto.argon2` (built into the runtime from **Node
@@ -369,17 +448,207 @@ please call that out explicitly in the report.
   Argon2id provider blocks the calling thread and enforces no memory ceiling of
   its own. Note that the Node ceilings bound ONE invocation: with the four-slot
   libuv threadpool the process worst case is four concurrent derivations. Each omitted ceiling widens to the instance's own configured cost, so
-  a manager can always decrypt its own output. The optional `minWork` /
-  `minPbkdf2Iterations` floors default to off.
+  a manager can always decrypt its own output, unless you set a ceiling below that
+  cost or a floor above it. The optional `minWork` / `minPbkdf2Iterations` floors default to off.
 
 See the [README](README.md) for the full parameter reference.
+
+## Files written by the library
+
+This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
+`decryptFileSync` (Node only). `README.md` "Output files" has every detail.
+
+- **Decrypted files are private on POSIX systems.** A new decrypted file has the
+  mode `0600`, or less if the umask takes away even that. So does the temp file
+  that receives the data before it is authenticated. A mount that shows the same
+  fixed permissions for every file is an exception. New encrypted files follow the
+  umask.
+- **A replaced file passes its permissions on**, if it is a regular file of the
+  same user. When decrypting, they are set only after the contents have been
+  authenticated. A decrypted file that an earlier version left at `0644` stays at
+  `0644` until you change it. Owner, group and ACLs are not kept.
+- **The temp file is always a new one**, next to the output. If its name is taken,
+  also by a symbolic link, the call fails. A symbolic link at `outputPath` is
+  replaced, not followed (see Windows below).
+- **The output gets its name only when it is complete.** The data is written, the
+  tag is checked when decrypting, the temp file is flushed to the disk, and then
+  it is renamed. The directory is not flushed, so after a power failure either the
+  old or the new file can be there.
+- **Windows differs.** It has no such permission bits, so access depends on the
+  folder. If the rename fails there, the data is copied to `outputPath` instead. A
+  crash or a full disk during that copy can leave the output incomplete, and the
+  copy follows a symbolic link at `outputPath`.
+- **The directory has to be yours.** Someone else who can write to it can replace
+  files in it, also between two steps of a call.
+
+## Known limitations
+
+These are known and documented. A report that only repeats one of them is not
+needed; a way to do more with it than is described here is welcome.
+
+- **A killed process can leave a temp file** (`<output>.<random>.tmp`) next to the
+  output. After a decrypt it holds plaintext that may not have been
+  authenticated. On POSIX systems it is `0600` until then; once authenticated, it
+  can already have the permissions of the file it was about to replace. Delete it,
+  and do not use it. Keeping unauthenticated data off the disk needs a format that
+  authenticates a file in parts, which this library does not have.
+- **Error messages are for logs.** `message` can contain input and output paths,
+  the configured KDF budget, the text of system errors and, with
+  `ARGON2_NOT_AVAILABLE`, what went wrong with each Argon2id provider. `cause` can
+  add a stack trace. Do not send either to an end user.
+- **A container shows whether its password was right**, even one that is refused:
+  `CONTAINER_METADATA_MALFORMED` and `CONTAINER_INTEGRITY_FAILED` occur only after
+  the password has unlocked it. With one crafted container this answers for at
+  most three candidate passwords (see "Containers and key commitment" above).
+- **`decryptContainer` has no size limit of its own.** A payload of 4 GiB or more
+  cannot open, because its length has to match a 32-bit field, but it is refused
+  only after it has been decrypted. Limit the size of what you accept.
+- **`legacyMode: 'auto'` spends a key derivation on malformed input.** A blob of
+  60 bytes or more without a readable header is tried as the legacy v0 format, at
+  the manager's own Argon2id cost, or `legacyPbkdf2Iterations` in the synchronous
+  methods. `legacyMode: 'strict'` refuses it before that.
+- **`legacyHeaderAad: true` leaves the header of v1 ciphertexts unauthenticated.**
+  The reserved header bytes are not checked to be zero, and in this mode nothing
+  else covers them: the header can be changed, and sometimes removed, and the
+  ciphertext still opens. The option exists only for data written by v1.0.0.
+- **Prototype pollution.** Options that exist only on `Object.prototype` are
+  ignored, except in the `overrides` of `deriveKey` if you leave a field out. The
+  `meta` object that `decryptContainer` returns is an ordinary object, so while
+  `Object.prototype` is polluted, a file name or MIME type that was never sealed
+  reads as the planted value; `Object.hasOwn(meta, 'filename')` tells them apart.
+  Node's own streams also look names up on their objects, which can make a file
+  method fail or never finish, or crash the process.
+- **The passphrase rule counts before normalisation.** The 20 characters are
+  UTF-16 units of the string as it was passed in, while the key is derived from its
+  NFC form, which can be shorter. This does not weaken a key; it only means that the
+  number is not a measure of entropy.
+- **`validatePath` with `allowedRoot: '/'`** refuses every path except `/` itself
+  on POSIX systems. It fails closed.
+- **Some arguments have no upper limit**, because they are the caller's own:
+  the cost parameters of `deriveKey` and `deriveKeySync`, and the `width` of
+  `createProgressBar`, which throws a `RangeError` when the string would be too
+  long. Do not take them from untrusted input.
+- **Two functions for tests are reachable** through the
+  `@hiprax/crypto/crypto-manager` subpath: `__resetArgon2ModuleCacheForTesting` and
+  `__peekArgon2ProviderForTesting`. They reveal no secret and change no key. They are
+  not supported API.
+- **Installing from a git URL runs the build on your machine.** npm then also
+  installs the development dependencies, and there is no registry signature or
+  provenance to check. Install from the npm registry instead.
+
+The default `aad` that all applications share, and the commitment options that are
+off by default, are described under "Security-relevant configuration defaults". The
+limits of the input checks when encrypting a file are in `README.md` "Input files".
+
+## Release integrity
+
+**This section takes effect only together with the settings under "Maintainer
+setup".** They live outside this repository, on GitHub and npmjs.com, and are made
+by hand. Until steps 1 to 3 there are done, the workflow restricts nothing. No file
+in this repository can show whether the settings are in place.
+
+With them in place, versions are published by the
+[`release.yml`](https://github.com/Hiprax/crypto/blob/main/.github/workflows/release.yml)
+workflow, which runs on a `vX.Y.Z` tag. In its present form, new after version
+1.9.1, it is split into four jobs so that the code of the development toolchain
+never runs beside the identity that can publish.
+
+| Job              | What it does                                                                                                                                 | What it may do                   |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| `build`          | Checks that the tag is the checked-out commit and matches `package.json`, runs `npm run verify`, packs the tarball and records its SHA-512   | Read the repository              |
+| `rebuild-check`  | Builds the same tag again without install scripts and requires an identical tarball: the same files, the same bytes, `package.json` included | Read the repository              |
+| `publish`        | Waits for the owner's approval, checks the SHA-512 again and publishes that tarball. It checks out no source and installs no package         | Request the npm publish identity |
+| `github-release` | Creates the GitHub Release from the matching `CHANGELOG.md` section                                                                          | Write to the repository          |
+
+- **No long-lived npm token is used.** The `publish` job exchanges a short-lived
+  GitHub identity for a publish credential
+  ([trusted publishing](https://docs.npmjs.com/trusted-publishers/)). The job
+  runs in the `npm-publish` environment, which waits for the owner's approval
+  once step 1 of the setup is done.
+- **Provenance is mandatory.** `npm publish` runs with `--provenance` and fails
+  if the attestation cannot be produced. You can check the registry signatures
+  and attestations of what you installed with `npm audit signatures`.
+- **Every action in this workflow is pinned to a commit SHA**, and only first-party `actions/*`
+  are used. The CI and CodeQL workflows are pinned in the same way. The one stored
+  secret they use, the Codecov upload token, is held by a job that installs no
+  package.
+- `src/__tests__/workflow-hardening.test.ts` pins these properties, so a change
+  that weakens one of them fails the test suite.
+
+**What this does not cover.** The Codecov action in CI downloads its
+command-line tool on every run and checks its signature; the pin does not cover
+that tool. The TypeScript compiler runs in both builds, so a
+compromised `typescript` would alter both in the same way and the comparison
+would not notice. GitHub's runners, GitHub's own actions and the npm registry
+are trusted. The browser tests in CI take Chromium from the GitHub Actions cache
+if it is there, and do not verify that copy again; that job can only read the
+repository, and no release job uses the cache. The steps below
+close the route through GitHub Actions. A maintainer who is signed in to
+npm, or a write token if one exists, can still publish directly; the npm setting
+in step 5 closes the token route.
+
+### Maintainer setup
+
+These settings are changed by hand, in this order. Steps 1, 4 and 5 are safe at
+any time, so do not hold them back for the second part of step 3. Step 3 must
+come after step 2, and step 6 comes last.
+
+1. **Create the `npm-publish` environment** in the repository settings. Add the
+   owner as required reviewer (self-review allowed) and limit deployments to
+   tags matching `v*`. If the environment is missing when the workflow runs,
+   GitHub creates one with no protection at all.
+2. **Merge the workflow into `main`.**
+3. **Replace the npm trusted publisher**, in the package settings on npmjs.com or
+   with `npm trust`. This has two parts, at two different times.
+   - **Right after step 2, delete the existing one.** It names no environment, so
+     while it exists a workflow on any branch can publish without the approval.
+     It cannot be edited, and npm accepts several side by side, so adding a new
+     one does not replace it. No release can publish until the second part is
+     done, which is the safe state between releases.
+   - **When a release is ready, create the new one** for repository
+     `Hiprax/crypto`, workflow `release.yml`, environment `npm-publish`, with
+     direct `npm publish` allowed (`--allow-publish` with `npm trust github`).
+     Without that permission a new trusted publisher can only stage a version.
+     Do not create it in advance: it expires if it does not complete a publish
+     within 2 days.
+4. **Create a separate tag ruleset** for `refs/tags/v*` with the single rule
+   "Restrict creations" and "Repository admin" as its only bypass. Do not add
+   the rule, or any bypass, to the existing `release-tags` ruleset: a bypass
+   covers every rule of its ruleset, so it would also allow release tags to be
+   moved and deleted.
+5. **Recommended:** make `Browser tests (real Chromium)` a required check on
+   `main`, and set the default workflow token permissions to read-only. On
+   npmjs.com, set the publishing access of the package to "Require two-factor
+   authentication and disallow tokens".
+6. **Rehearse on the next tag.** Pushing the tag starts the real release, which
+   stops at the `npm-publish` approval. Do not approve it yet.
+   - Run `gh workflow run release.yml --ref vX.Y.Z -f dry_run=true` and approve
+     that run. It publishes nothing. It fails if npm does not accept the workflow
+     as a trusted publisher.
+   - When it is green, approve the real run.
+
+**If the order is wrong.** Replacing the trusted publisher before the workflow is
+merged makes npm reject the old workflow, so every release fails until the merge.
+Leaving the old trusted publisher in place keeps the unapproved route open, and a
+rehearsal can then pass through it without testing the new one. Running the new
+workflow before the environment exists removes the approval.
+Approving the real run before the rehearsal means the first test of the setup is
+a real publish. Release tags cannot be moved, so a fault in the workflow itself,
+whichever run finds it, can only be fixed under a new version. A wrong
+trusted-publisher setting does not cost the version: delete it, create it again
+and re-run the failed job.
+
+A rehearsal proves the tag, the tarball and the npm identity. It does not
+exercise the provenance attestation, the upload or the GitHub Release, and it may
+not reveal that direct `npm publish` was left out in step 3.
 
 ## Memory-retention caveats
 
 `secureClear` zeroes Buffer-backed allocations holding key material and
-plaintext after use, on a best-effort basis. Two known retention paths
-are NOT closed by `secureClear` and are documented here so callers can
-make informed decisions:
+plaintext after use, on a best-effort basis. README "Memory Security" lists
+which buffers are cleared and which are left to the caller. These known
+retention paths are NOT closed by `secureClear` and are documented here so
+callers can make informed decisions:
 
 - **V8 internal string copies.** Password and plaintext strings passed to
   the library (and any intermediate copies V8 creates for hashing,
@@ -399,6 +668,16 @@ make informed decisions:
   password's V8-string lifetime to the call frame. See the README
   "Default Passphrase" / "Password Requirements" sections for the
   caller-facing version of this guidance.
+- **Streamed file data.** `encryptFile` and `decryptFile` pass the file
+  through Node streams, and Node owns the chunks, so the plaintext in them is
+  not cleared. The derived key is. The synchronous file methods clear their
+  chunks.
+- **Copies made by the code underneath.** Whatever Node's `crypto` and
+  OpenSSL, the `argon2` and `hash-wasm` packages or Web Crypto (its
+  `CryptoKey` included) still hold after a call cannot be reached from here.
+  Part of it is on the JavaScript heap: both packages copy the password into
+  byte arrays that they do not clear, and `hash-wasm` leaves working data
+  there from which the derived key can be computed.
 
 Reports about additional retention paths (e.g. compiler-emitted register
 spills, OS-level swap leaking sensitive pages to disk, debugger

@@ -9,9 +9,9 @@
  *   npm <= 11:  [ { id, name, version, files: [...], ... } ]        // array
  *   npm >= 12:  { "<pkg name>": { id, name, version, files: [...] } } // keyed object
  *
- * This bit the 1.6.1 release: `release.yml` upgrades npm to `^12` immediately
- * before `npm publish`, `npm publish` runs `prepublishOnly` (`npm run verify`),
- * and `verify` ends with `check:tarball`. The standalone "Verify tarball
+ * This bit the 1.6.1 release: `release.yml` then upgraded npm to `^12`
+ * immediately before `npm publish`, which ran `prepublishOnly` (`npm run
+ * verify`), and `verify` ends with `check:tarball`. The standalone "Verify tarball
  * contents" step had already passed minutes earlier under the runner's npm 10,
  * so the gate was green and red in the same job, against the same tree, purely
  * because of the npm version in scope. The gate failed CLOSED, which is the

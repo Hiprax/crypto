@@ -21,7 +21,13 @@ import {
   packHeader as corePackHeader,
   parseHeader as coreParseHeader,
 } from './format-core.js';
-import type { KdfHeaderParams, KdfId, ParsedHeader } from './format-core.js';
+import type {
+  FORMAT_VERSION,
+  FORMAT_VERSION_COMMITTED,
+  KdfHeaderParams,
+  KdfId,
+  ParsedHeader,
+} from './format-core.js';
 import { CryptoError, CryptoErrorType } from './types.js';
 
 // Re-export all constants unchanged (identical values and types).
@@ -32,6 +38,7 @@ export {
   KDF_PARAMS_LENGTH,
   HEADER_LENGTH,
   FORMAT_VERSION,
+  FORMAT_VERSION_COMMITTED,
   KDF_ID_ARGON2ID,
   KDF_ID_PBKDF2_SHA256,
   MAX_ARGON2_MEMORY_COST,
@@ -87,7 +94,7 @@ export type {
 } from './format-core.js';
 
 /**
- * ASCII "HPCR" — magic bytes that identify v1 ciphertext.
+ * ASCII "HPCR" — magic bytes that identify a ciphertext with a header.
  *
  * A `Buffer` copy of the core magic bytes, preserved for backward
  * compatibility with callers that use `Buffer` methods (`.copy`,
@@ -96,7 +103,7 @@ export type {
 export const MAGIC_BYTES: Buffer = Buffer.from(CORE_MAGIC_BYTES);
 
 /**
- * Detect whether a buffer begins with the v1 magic bytes ("HPCR").
+ * Detect whether a buffer begins with the magic bytes ("HPCR").
  *
  * Performs a bounds-checked, O(MAGIC_LENGTH) compare and never reads past
  * the end of the buffer, so it is safe to call on arbitrarily small inputs.
@@ -116,7 +123,7 @@ export const MAGIC_BYTES: Buffer = Buffer.from(CORE_MAGIC_BYTES);
  *
  * @param buf - candidate ciphertext buffer; a non-`Buffer` yields `false`
  *   rather than an error, including a `Uint8Array` that does carry the magic
- * @returns true if `buf` is a `Buffer` starting with the v1 magic, false
+ * @returns true if `buf` is a `Buffer` starting with the magic, false
  *   otherwise
  */
 export function hasMagic(buf: Buffer): boolean {
@@ -139,15 +146,22 @@ export function hasMagic(buf: Buffer): boolean {
  *
  * @param kdfId - 0 (Argon2id) or 1 (PBKDF2-SHA256)
  * @param params - KDF parameters; must match the `kdfId`
+ * @param version - format version to write; `FORMAT_VERSION` when omitted
  * @returns 22-byte header buffer
- * @throws CryptoError if `kdfId` is unknown or params are out of range
+ * @throws CryptoError if `kdfId` or `version` is unknown or params are out of
+ *   range
  */
-export function packHeader(kdfId: KdfId, params: KdfHeaderParams): Buffer {
-  return Buffer.from(corePackHeader(kdfId, params));
+export function packHeader(
+  kdfId: KdfId,
+  params: KdfHeaderParams,
+  version?: typeof FORMAT_VERSION | typeof FORMAT_VERSION_COMMITTED
+): Buffer {
+  return Buffer.from(corePackHeader(kdfId, params, version));
 }
 
 /**
- * Parse a v1 header from the start of a buffer.
+ * Parse a v1 or v3 header from the start of a buffer. The returned `version` says
+ * which; what follows the header differs between the two.
  *
  * The buffer is read with bounds-checked methods so any truncated input
  * fails fast with a CryptoError rather than producing garbage.
@@ -161,7 +175,7 @@ export function packHeader(kdfId: KdfId, params: KdfHeaderParams): Buffer {
  * **Argon2id cross-field floor.** For Argon2id headers, the parser also
  * enforces RFC 9106 §3.1's mandatory `memoryCost >= 8 * parallelism` floor.
  *
- * @param buf - buffer that begins with the v1 header (must contain the magic)
+ * @param buf - buffer that begins with the header (must contain the magic)
  * @returns parsed header (version, kdfId, params, total bytes consumed)
  * @throws CryptoError on missing/short header, unknown version, unknown KDF,
  *   KDF parameters that exceed the documented upper bounds, or an Argon2id

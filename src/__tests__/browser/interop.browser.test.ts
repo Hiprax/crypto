@@ -31,6 +31,15 @@
  *      password, a bit flipped in any of the three GCM ciphertext segments, a
  *      structurally invalid header, and a foreign `aad`. This is the only place
  *      the container's portability is proven outside a Node process.
+ *   7. A manager holding a `defaultPassphrase` refuses an explicit `''` or `null`
+ *      password instead of silently using the held one, on all six methods.
+ *   8. With `strictEncoding`, `decryptText` opens the exact string that encrypting
+ *      produced and refuses the same ciphertext written in another way.
+ *   9. Format v3, the key-committing one: every committed Node-produced vector
+ *      (`fixtures/node-vectors-v3.json`) opens here, what this build writes round-trips,
+ *      a changed commitment is refused, and `requireKeyCommitment` keeps v1 out.
+ *  10. The HMAC-SHA-256 of the web engine gives the published values in a real
+ *      browser. The engine is not exported, so it is imported from its own file.
  *
  * Unlike the Node suite, this one does NOT gate on Argon2id availability: the
  * browser IS the target runtime, so if hash-wasm cannot derive here that is a
@@ -55,11 +64,15 @@ import {
   bytesToBase64url,
   base64urlToBytes,
   packHeader,
+  parseHeader,
+  FORMAT_VERSION_COMMITTED,
   KDF_ID_ARGON2ID,
   DEFAULT_DECRYPT_KDF_LIMITS,
 } from '../../../dist/index.browser.js';
+import { webEngine } from '../../../dist/engine.web.js';
 // Committed Node-produced golden vectors. Bundled by Vite as a JSON module.
 import nodeVectors from '../fixtures/node-vectors.json';
+import nodeVectorsV3 from '../fixtures/node-vectors-v3.json';
 
 // Test-only low-cost Argon2id profile — shared with the Node suite and the
 // fixture generator (`memoryCost = 2**14` KiB = 16 MiB, t=1, p=1) so browser
@@ -110,6 +123,10 @@ interface NodeVectorsFixture {
 
 // The JSON import is typed loosely by the bundler; assert the shape we rely on.
 const fixture = nodeVectors as unknown as NodeVectorsFixture;
+/** Goldens of format v3. `aad` is given where it is not the default. */
+const v3Vectors = nodeVectorsV3.vectors as ReadonlyArray<
+  NodeVector & { aad?: string }
+>;
 
 /** Pure byte-equality (no `Buffer` — this runs in the browser). */
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -406,9 +423,14 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
   describe('negatives reject inside the browser', () => {
     it('a wrong password fails to decrypt', async () => {
       const ct = await cm.encryptBytes(fillerBytes(64), PASSWORD);
-      await expect(cm.decryptBytes(ct, WRONG_PASSWORD)).rejects.toThrow(
-        CryptoError
-      );
+      const error: unknown = await cm
+        .decryptBytes(ct, WRONG_PASSWORD)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(CryptoError);
+      // SubtleCrypto's own error is kept as the cause.
+      expect((error as CryptoError).cause).toMatchObject({
+        name: 'OperationError',
+      });
     });
 
     it('a single-bit tamper of the auth tag or an AAD-bound header byte fails', async () => {
@@ -494,6 +516,240 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
 
       // A buffer with no HPCR magic is treated as a legacy (v0) ciphertext.
       expect(cm.inspectHeader(new Uint8Array(64))).toBeNull();
+    });
+  });
+
+  describe('format v3 (key-committing)', () => {
+    const committing = new CryptoManager({ ...LOW_COST, keyCommitment: true });
+    const requiring = new CryptoManager({
+      ...LOW_COST,
+      keyCommitment: true,
+      requireKeyCommitment: true,
+    });
+
+    it('the fixture has all its vectors', () => {
+      expect(v3Vectors).toHaveLength(6);
+    });
+
+    for (const vector of v3Vectors) {
+      it(`opens Node-produced golden: ${vector.description}`, async () => {
+        const context = vector.aad === undefined ? {} : { aad: vector.aad };
+        const reader = new CryptoManager({
+          ...LOW_COST,
+          ...context,
+          keyCommitment: true,
+          requireKeyCommitment: true,
+        });
+        expect(reader.inspectHeader(vector.ciphertext)?.version).toBe(3);
+        expect(
+          await reader.decryptText(vector.ciphertext, vector.password)
+        ).toBe(vector.plaintext);
+        await expect(
+          reader.decryptText(vector.ciphertext, WRONG_PASSWORD)
+        ).rejects.toMatchObject({
+          type: CryptoErrorType.DECRYPTION_FAILED,
+          code: 'DECRYPTION_FAILED',
+        });
+      });
+    }
+
+    it('writes v3 with keyCommitment and opens it with or without the option', async () => {
+      for (const length of [0, 1, 16, 17, 5000]) {
+        const plain = fillerBytes(length);
+        const blob = await committing.encryptBytes(plain, PASSWORD);
+        expect(blob[4]).toBe(FORMAT_VERSION_COMMITTED);
+        expect(blob).toHaveLength(114 + length);
+        for (const reader of [committing, requiring, cm]) {
+          expect(
+            bytesEqual(await reader.decryptBytes(blob, PASSWORD), plain)
+          ).toBe(true);
+        }
+      }
+    });
+
+    it('refuses a changed commitment, tag or ciphertext', async () => {
+      const blob = await committing.encryptBytes(fillerBytes(20), PASSWORD);
+      for (const offset of [66, 97, 98, 113, 114, 133]) {
+        const changed = Uint8Array.from(blob);
+        changed[offset] = (changed[offset] ?? 0) ^ 1;
+        await expect(
+          committing.decryptBytes(changed, PASSWORD)
+        ).rejects.toMatchObject({
+          type: CryptoErrorType.DECRYPTION_FAILED,
+          code: 'DECRYPTION_FAILED',
+        });
+      }
+    });
+
+    it('requireKeyCommitment refuses the v1 goldens, which open without it', async () => {
+      const vector = fixture.vectors[1] as NodeVector;
+      expect(
+        await committing.decryptText(vector.ciphertext, vector.password)
+      ).toBe(vector.plaintext);
+      await expect(
+        requiring.decryptText(vector.ciphertext, vector.password)
+      ).rejects.toMatchObject({
+        type: CryptoErrorType.INVALID_INPUT,
+        code: 'KEY_COMMITMENT_REQUIRED',
+      });
+    });
+
+    it('a v1 ciphertext relabelled as v3 is inspected as v3 and not opened', async () => {
+      const params = { kind: 'argon2id', ...LOW_COST } as const;
+      const header = packHeader(
+        KDF_ID_ARGON2ID,
+        params,
+        FORMAT_VERSION_COMMITTED
+      );
+      const expected = { version: 3, kdfId: 0, params, headerLen: 22 };
+      expect(parseHeader(header)).toEqual(expected);
+      expect(cm.inspectHeader(header)).toEqual(expected);
+
+      // Without an authenticated header the version byte can be replaced, and a
+      // method that ignored it would open the result.
+      const unbound = { ...LOW_COST, legacyHeaderAad: true };
+      const blob = await new CryptoManager(unbound).encryptBytes(
+        utf8Encode('labelled v3, and long enough to hold a commitment'),
+        PASSWORD
+      );
+      const strict = new CryptoManager({ ...unbound, legacyMode: 'strict' });
+      expect(utf8Decode(await strict.decryptBytes(blob, PASSWORD))).toBe(
+        'labelled v3, and long enough to hold a commitment'
+      );
+      blob[4] = FORMAT_VERSION_COMMITTED;
+      for (const run of [
+        (): Promise<unknown> => strict.decryptBytes(blob, PASSWORD),
+        (): Promise<unknown> =>
+          strict.decryptText(bytesToBase64url(blob), PASSWORD),
+      ]) {
+        await expect(run()).rejects.toMatchObject({
+          type: CryptoErrorType.DECRYPTION_FAILED,
+          code: 'DECRYPTION_FAILED',
+        });
+      }
+    });
+  });
+
+  describe('HMAC-SHA-256 of the web engine', () => {
+    const fromHex = (hex: string): Uint8Array =>
+      Uint8Array.from(hex.match(/../g) ?? [], byte => parseInt(byte, 16));
+
+    // RFC 4231 test cases 1 and 4, and RFC 5869 A.1 (first block of the Expand step).
+    const VECTORS = [
+      {
+        key: '0b'.repeat(20),
+        data: '4869205468657265',
+        mac: 'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7',
+      },
+      {
+        key: '0102030405060708090a0b0c0d0e0f10111213141516171819',
+        data: 'cd'.repeat(50),
+        mac: '82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b',
+      },
+      {
+        // In two halves, because in one piece a secret scanner takes it for a key.
+        key: [
+          '077709362c2e32df0ddc3f0dc47bba63',
+          '90b6c73bb50f9c3122ec844ad7c2b3e5',
+        ].join(''),
+        data: 'f0f1f2f3f4f5f6f7f8f901',
+        mac: '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf',
+      },
+    ];
+
+    it('computes and accepts the published values, and nothing else', async () => {
+      for (const vector of VECTORS) {
+        const key = fromHex(vector.key);
+        const data = fromHex(vector.data);
+        const mac = fromHex(vector.mac);
+        expect(await webEngine.hmacSha256(key, data)).toEqual(mac);
+        expect(await webEngine.hmacSha256Verify(key, data, mac)).toBe(true);
+
+        const wrong = Uint8Array.from(mac);
+        wrong[31] = (wrong[31] ?? 0) ^ 1;
+        const longer = new Uint8Array(33);
+        longer.set(mac);
+        for (const bad of [
+          wrong,
+          mac.subarray(0, 31),
+          longer,
+          mac.subarray(32),
+        ]) {
+          expect(await webEngine.hmacSha256Verify(key, data, bad)).toBe(false);
+        }
+      }
+    });
+  });
+
+  describe('password argument on a manager that holds a defaultPassphrase', () => {
+    const holding = new CryptoManager({
+      ...LOW_COST,
+      defaultPassphrase: PASSWORD,
+    });
+    const bytes = utf8Encode('sealed under the held passphrase');
+
+    it('refuses an explicit empty or null password on all six methods, and opens the same data when it is omitted', async () => {
+      const text = await holding.encryptText('sealed text');
+      const sealed = await holding.encryptBytes(bytes);
+      const container = await holding.encryptContainer(bytes);
+
+      for (const unusable of ['', null as unknown as string]) {
+        const attempts: Record<string, () => Promise<unknown>> = {
+          encryptText: () => holding.encryptText('x', unusable),
+          decryptText: () => holding.decryptText(text, unusable),
+          encryptBytes: () => holding.encryptBytes(bytes, unusable),
+          decryptBytes: () => holding.decryptBytes(sealed, unusable),
+          encryptContainer: () => holding.encryptContainer(bytes, unusable),
+          decryptContainer: () => holding.decryptContainer(container, unusable),
+        };
+        for (const [method, attempt] of Object.entries(attempts)) {
+          const outcome = await attempt().then(
+            () => 'resolved',
+            (error: unknown) => error
+          );
+          expect(outcome, method).toBeInstanceOf(CryptoError);
+          expect(outcome, method).toMatchObject({
+            type: CryptoErrorType.INVALID_INPUT,
+            code: 'INVALID_PASSWORD',
+          });
+        }
+      }
+
+      expect(await holding.decryptText(text)).toBe('sealed text');
+      expect(bytesEqual(await holding.decryptBytes(sealed), bytes)).toBe(true);
+      const opened = await holding.decryptContainer(container);
+      expect(bytesEqual(opened.data, bytes)).toBe(true);
+    });
+  });
+
+  describe('strictEncoding', () => {
+    it('refuses a rewritten ciphertext string that the default manager opens, and opens the original', async () => {
+      const text = 'one token, one string';
+      const lenient = new CryptoManager(LOW_COST);
+      const strict = new CryptoManager({ ...LOW_COST, strictEncoding: true });
+      const sealed = await lenient.encryptText(text, PASSWORD);
+      const rewritten = {
+        'an inserted line break': `${sealed.slice(0, 40)}\n${sealed.slice(40)}`,
+        'text after an =': `${sealed}=NOT-PART-OF-IT`,
+        // The header holds zero bytes, so there is always an A.
+        'U+0141 for A': sealed.replace('A', '\u0141'),
+      };
+
+      for (const [name, other] of Object.entries(rewritten)) {
+        expect(other, name).not.toBe(sealed);
+        expect(await lenient.decryptText(other, PASSWORD), name).toBe(text);
+        const outcome = await strict.decryptText(other, PASSWORD).then(
+          () => 'resolved',
+          (error: unknown) => error
+        );
+        expect(outcome, name).toBeInstanceOf(CryptoError);
+        expect(outcome, name).toMatchObject({
+          type: CryptoErrorType.INVALID_INPUT,
+          code: 'INVALID_BASE64URL',
+        });
+      }
+
+      expect(await strict.decryptText(sealed, PASSWORD)).toBe(text);
     });
   });
 

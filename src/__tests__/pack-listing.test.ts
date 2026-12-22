@@ -3,8 +3,8 @@
  *
  * WHY THIS FILE EXISTS. The v1.6.1 release failed in `npm publish` because npm
  * changed this output at its 12.0.0 major, from an array of package entries to
- * an object keyed by package name. `release.yml` upgrades npm to `^12`
- * immediately before publishing, and `npm publish` runs `prepublishOnly` ->
+ * an object keyed by package name. `release.yml` then upgraded npm to
+ * `^12` immediately before publishing, and `npm publish` ran `prepublishOnly` ->
  * `npm run verify` -> `check:tarball`, so the gate ran under a different npm
  * than the standalone "Verify tarball contents" step that had passed minutes
  * earlier in the same job. It failed closed, which was correct, but it blocked

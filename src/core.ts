@@ -51,6 +51,8 @@ import {
   KDF_ID_ARGON2ID,
   KDF_ID_PBKDF2_SHA256,
   hasMagic,
+  FORMAT_VERSION,
+  FORMAT_VERSION_COMMITTED,
   packHeader,
   parseHeader,
   MAX_ARGON2_MEMORY_COST,
@@ -128,7 +130,7 @@ export const SECURITY_THRESHOLDS = Object.freeze({
 
 /**
  * Default PBKDF2 iteration count for sync key derivation when producing new
- * v1 ciphertexts. Matches the OWASP 2023+ recommendation for
+ * v1 and v3 ciphertexts. Matches the OWASP 2023+ recommendation for
  * PBKDF2-HMAC-SHA256 (still current in 2026). Consumed only by the
  * constructor when defaulting `pbkdf2Iterations`; the Node sync paths read
  * the resolved instance field.
@@ -138,7 +140,7 @@ const PBKDF2_DEFAULT_ITERATIONS = 600000;
 /**
  * Iteration count assumed for legacy v0 sync ciphertexts (those produced by
  * versions of this library prior to 0.11.0, which used 100k iterations and
- * did not embed the iteration count in the ciphertext). v1 ciphertexts
+ * did not embed the iteration count in the ciphertext). v1 and v3 ciphertexts
  * carry the iteration count in their header and ignore this constant.
  */
 const PBKDF2_LEGACY_ITERATIONS = 100000;
@@ -215,6 +217,112 @@ const ARGON2_ID = 2;
  * every branch above.
  */
 const HEADER_B64URL_PREFIX_CHARS = 32;
+
+/** Length of the commitment field of a v3 ciphertext: one HMAC-SHA-256. */
+export const COMMITMENT_LENGTH = 32;
+
+/**
+ * HMAC input that turns the derived key of a v3 ciphertext into its AES key. This
+ * is HKDF-Expand (RFC 5869) for a single block: the label, then the counter 0x01.
+ */
+export const V3_ENCRYPTION_KEY_INFO = utf8Encode('@hiprax/crypto v3 enc\x01');
+
+/**
+ * Start of the HMAC input that gives the commitment of a v3 ciphertext. It differs
+ * from {@link V3_ENCRYPTION_KEY_INFO} within the label, so whatever follows it, the
+ * commitment, which is public, can never be the AES key.
+ */
+const V3_COMMITMENT_LABEL = utf8Encode('@hiprax/crypto v3 commit\x00');
+
+/** What a decrypt method takes its input for: headerless, v1, or key-committing. */
+export type CiphertextFormat = 'v0' | 'v1' | 'v3';
+
+/**
+ * The one error of a v3 ciphertext that cannot be authenticated, whether the
+ * password is wrong (noticed at the commitment) or the data was changed (noticed
+ * there or at the tag). Two different errors would tell which of the two it was,
+ * and so would a `cause`, which only a rejected tag has: never add one.
+ */
+export function authenticationFailed(): CryptoError {
+  return new CryptoError(
+    'Decryption failed: unable to authenticate data',
+    CryptoErrorType.DECRYPTION_FAILED,
+    'DECRYPTION_FAILED'
+  );
+}
+
+/**
+ * Read one option from a caller-supplied object, ignoring a value that exists
+ * only because `Object.prototype` carries it.
+ *
+ * Every plain object inherits from `Object.prototype`. If code elsewhere in the
+ * host lets an attacker write a property there (prototype pollution), a plain
+ * read of an option the caller never passed returns the attacker's value. For
+ * this library that would mean header binding switched off, a decrypt budget
+ * raised to 4 GiB, or a passphrase of the attacker's choosing.
+ *
+ * Any other source is honoured: an own property, a getter on a class prototype,
+ * a value inherited from another object. While `Object.prototype` has no such
+ * key there is nothing to ignore, and the read is exactly a plain one. The
+ * value is always read through `source`, never through the prototype that holds
+ * it, because a getter needs the instance as its receiver.
+ *
+ * The same few lines live in `format-core.ts` and `utils.ts`: exporting the
+ * helper from `format-core.ts` would publish it, since the browser entry
+ * re-exports that whole module. Keep the three copies identical.
+ */
+function readOption<T extends object, K extends keyof T>(
+  source: T,
+  key: K
+): T[K] | undefined {
+  if (!Object.hasOwn(Object.prototype, key)) {
+    return source[key];
+  }
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    if (Object.hasOwn(holder, key)) {
+      return source[key];
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return undefined;
+}
+
+/** Every constructor option, always present as an OWN key. */
+type ManagerOptionsSnapshot = {
+  readonly [K in keyof Required<CryptoManagerOptions>]:
+    CryptoManagerOptions[K] | undefined;
+};
+
+/**
+ * Read every constructor option exactly once.
+ *
+ * Two properties matter. An omitted option becomes an own key holding
+ * `undefined`, so a later plain read of the snapshot cannot fall through to
+ * `Object.prototype`; do not turn this into conditional assignments. And a
+ * getter cannot pass validation with one value and be used with another. The
+ * mapped type makes an option missing from this list a compile error.
+ */
+function snapshotOptions(
+  supplied: CryptoManagerOptions
+): ManagerOptionsSnapshot {
+  return {
+    memoryCost: readOption(supplied, 'memoryCost'),
+    timeCost: readOption(supplied, 'timeCost'),
+    parallelism: readOption(supplied, 'parallelism'),
+    aad: readOption(supplied, 'aad'),
+    defaultPassphrase: readOption(supplied, 'defaultPassphrase'),
+    legacyMode: readOption(supplied, 'legacyMode'),
+    pbkdf2Iterations: readOption(supplied, 'pbkdf2Iterations'),
+    legacyPbkdf2Iterations: readOption(supplied, 'legacyPbkdf2Iterations'),
+    skipPasswordValidation: readOption(supplied, 'skipPasswordValidation'),
+    legacyHeaderAad: readOption(supplied, 'legacyHeaderAad'),
+    strictEncoding: readOption(supplied, 'strictEncoding'),
+    keyCommitment: readOption(supplied, 'keyCommitment'),
+    requireKeyCommitment: readOption(supplied, 'requireKeyCommitment'),
+    decryptKdfLimits: readOption(supplied, 'decryptKdfLimits'),
+  };
+}
 
 /**
  * Pure (static) password-strength validator. Does NOT depend on any
@@ -322,6 +430,13 @@ const CONTAINER_IV_LENGTH = 12;
 /** GCM tag length for every container segment (matches the v1 tag length). */
 const CONTAINER_TAG_LENGTH = 16;
 
+/**
+ * This module's private copy of the magic bytes, taken while the modules load
+ * and so before any consumer can hold the exported {@link MAGIC_BYTES}. Writing
+ * to that export cannot change the containers produced here.
+ */
+const CONTAINER_MAGIC = new Uint8Array(MAGIC_BYTES);
+
 /** Width of the big-endian u32 length prefix in front of the encrypted meta block. */
 const CONTAINER_META_LENGTH_FIELD_BYTES = 4;
 
@@ -413,7 +528,7 @@ function packContainerHeader(params: {
   parallelism: number;
 }): Uint8Array {
   const header = new Uint8Array(HEADER_LENGTH);
-  header.set(MAGIC_BYTES, 0);
+  header.set(CONTAINER_MAGIC, 0);
   const view = viewOf(header);
   view.setUint8(MAGIC_LENGTH, CONTAINER_VERSION);
   view.setUint8(MAGIC_LENGTH + VERSION_LENGTH, KDF_ID_ARGON2ID);
@@ -459,7 +574,10 @@ export function serializeV2Meta(input: {
     viewOf(lenField).setUint16(0, input.mime.length, false);
     parts.push(lenField, input.mime);
   }
-  return concatBytes(...parts);
+  const block = concatBytes(...parts);
+  // `prefix` held a second copy of the digest.
+  prefix.fill(0);
+  return block;
 }
 
 /** Parsed container metadata (from a decrypted, authenticated meta block). */
@@ -497,16 +615,6 @@ export function parseV2Meta(meta: Uint8Array): ParsedV2Meta {
   const view = viewOf(meta);
   const flags = view.getUint8(0);
   const size = view.getUint32(1, false);
-  // Copy, explicitly: `Buffer.prototype.slice` SHADOWS
-  // `Uint8Array.prototype.slice` and returns an aliasing VIEW, so a bare
-  // `.slice(...)` here would be a copy in the browser and a view in Node —
-  // where `meta` is always a `Buffer`, because `nodeAeadDecrypt` returns
-  // `Buffer.concat(...)`. Wrapping the subarray in `new Uint8Array(...)`
-  // copies in both runtimes, so the caller can scrub the block without
-  // blanking the digest. (Do NOT read that as `new Uint8Array(view)`: `view`
-  // is the DataView bound above, and a DataView is neither a TypedArray nor
-  // iterable, so that spelling would yield an EMPTY array.)
-  const sha256 = new Uint8Array(meta.subarray(5, META_FIXED_PREFIX_BYTES));
   let offset = META_FIXED_PREFIX_BYTES;
 
   const readString = (): string => {
@@ -549,6 +657,17 @@ export function parseV2Meta(meta: Uint8Array): ParsedV2Meta {
     );
   }
 
+  // Copy, explicitly: `Buffer.prototype.slice` SHADOWS
+  // `Uint8Array.prototype.slice` and returns an aliasing VIEW, so a bare
+  // `.slice(...)` here would be a copy in the browser and a view in Node —
+  // where `meta` is always a `Buffer`, because that is what `nodeAeadDecrypt`
+  // returns. Wrapping the subarray in `new Uint8Array(...)` copies in both
+  // runtimes, so the caller can scrub the block without blanking the digest.
+  // (Do NOT read that as `new Uint8Array(view)`: `view` is the DataView bound
+  // above, and a DataView is neither a TypedArray nor iterable, so that
+  // spelling would yield an EMPTY array.) Taken last, after every check above,
+  // so that a malformed block leaves no copy of the digest behind.
+  const sha256 = new Uint8Array(meta.subarray(5, META_FIXED_PREFIX_BYTES));
   const result: ParsedV2Meta = { size, sha256 };
   if (filename !== undefined) {
     result.filename = filename;
@@ -781,6 +900,18 @@ export abstract class CryptoCore {
    */
   protected readonly legacyHeaderAad: boolean;
   /**
+   * When true, a ciphertext string must be in the exact form encrypting
+   * produces; see {@link decodeEncryptedText}. Default false.
+   */
+  protected readonly strictEncoding: boolean;
+  /** When true, the encrypt methods write v3 instead of v1. Default false. */
+  protected readonly keyCommitment: boolean;
+  /**
+   * When true, a decrypt method refuses every format but v3; see
+   * {@link assertCommitmentPolicy}. Default false.
+   */
+  protected readonly requireKeyCommitment: boolean;
+  /**
    * The runtime-specific cryptographic engine (Node `node:crypto` or the
    * browser SubtleCrypto + hash-wasm). Injected by the concrete subclass so
    * the shared core can perform its crypto without importing any runtime
@@ -797,7 +928,9 @@ export abstract class CryptoCore {
   protected readonly decryptKdfLimits: ResolvedDecryptKdfLimits;
 
   /**
-   * @param options - user-supplied manager options (validated here).
+   * @param suppliedOptions - user-supplied manager options (validated here).
+   *   Read once into a snapshot; a value inherited only from
+   *   `Object.prototype` is ignored.
    * @param engine - the runtime cryptographic engine.
    * @param defaultProfile - the runtime's default Argon2id cost profile,
    *   used when the corresponding `options` field is omitted (Node injects
@@ -809,7 +942,7 @@ export abstract class CryptoCore {
    *   `DEFAULT_DECRYPT_KDF_LIMITS`.
    */
   constructor(
-    options: CryptoManagerOptions,
+    suppliedOptions: CryptoManagerOptions,
     engine: CryptoEngine,
     defaultProfile: {
       memoryCost: number;
@@ -818,6 +951,9 @@ export abstract class CryptoCore {
       decryptKdfLimits: ResolvedDecryptKdfLimits;
     }
   ) {
+    // The only read of the caller's object. Everything below uses the snapshot.
+    const options = snapshotOptions(suppliedOptions);
+
     this.engine = engine;
     this.algorithm = EncryptionAlgorithm.AES_256_GCM;
     this.keyLength = 32; // 256 bits
@@ -1061,15 +1197,51 @@ export abstract class CryptoCore {
     // alone (they have no header to bind).
     this.legacyHeaderAad = options.legacyHeaderAad === true;
 
+    // Refused rather than read as "off": a caller who passes `'true'` asked for
+    // the protection and must not be left without it.
+    if (
+      options.strictEncoding !== undefined &&
+      typeof options.strictEncoding !== 'boolean'
+    ) {
+      throw new CryptoError(
+        'strictEncoding must be a boolean',
+        CryptoErrorType.INVALID_INPUT,
+        'INVALID_STRICT_ENCODING'
+      );
+    }
+    this.strictEncoding = options.strictEncoding ?? false;
+
+    // Both refused rather than read as "off", for the same reason.
+    for (const name of ['keyCommitment', 'requireKeyCommitment'] as const) {
+      const value = options[name];
+      if (value !== undefined && typeof value !== 'boolean') {
+        throw new CryptoError(
+          `${name} must be a boolean`,
+          CryptoErrorType.INVALID_INPUT,
+          'INVALID_KEY_COMMITMENT'
+        );
+      }
+    }
+    this.keyCommitment = options.keyCommitment ?? false;
+    this.requireKeyCommitment = options.requireKeyCommitment ?? false;
+    if (this.requireKeyCommitment && !this.keyCommitment) {
+      throw new CryptoError(
+        'requireKeyCommitment needs keyCommitment: true. Otherwise this ' +
+          'manager could not decrypt what it encrypts itself.',
+        CryptoErrorType.INVALID_INPUT,
+        'INVALID_KEY_COMMITMENT_OPTIONS'
+      );
+    }
+
     // Resolve the decrypt-side KDF budget LAST, because an omitted ceiling
     // widens to this instance's own cost and that is only known once
     // `argon2Options` and the PBKDF2 counts above have been defaulted. This is
-    // what guarantees a manager can always decrypt its own output, whatever it
-    // was configured with, so upgrading cannot render stored data unreadable.
+    // what guarantees that a manager without limits of its own can always
+    // decrypt its own output, whatever cost it was configured with.
     //
     // Precisely: that guarantee is about the CEILINGS, which widen. It does not
     // extend to an explicit ceiling set below this instance's own cost, nor to
-    // a `minWork` set above this instance's own `memoryCost * timeCost` — both
+    // a floor (`minWork`, `minPbkdf2Iterations`) set above that cost — both
     // are deliberate policy statements the resolver honours verbatim, and
     // neither is caught by the satisfiability check below, which compares the
     // floors only against the resolved ceilings.
@@ -1146,14 +1318,17 @@ export abstract class CryptoCore {
    * the other inputs that reach this branch — a v2 container or a
    * KDF-mismatched v1 ciphertext under `legacyMode: 'auto'` — because those are
    * about to be derived at exactly the same fallback cost. The message says
-   * "no v1 header **this path can use**" rather than "carries no header" for
+   * "no header **this path can use**" rather than "carries no header" for
    * exactly that reason: those inputs do carry a header, it is simply not one
    * this path will honour, and a message claiming otherwise would misdiagnose
    * the most common case (a ciphertext handed to the wrong sync/async method).
    *
-   * Together with {@link assertDecryptKdfPolicy} this delivers the complete
-   * invariant the option promises: **every** derivation this manager performs
-   * costs at least the floor.
+   * Together with {@link assertDecryptKdfPolicy} this delivers the invariant
+   * the option promises, which is per DERIVATION: **every** derivation a
+   * decrypt method performs costs at least the floor. It is not an invariant per
+   * password guess: AES-GCM is not key-committing, so one crafted ciphertext
+   * can authenticate under several candidate passwords and a single derivation
+   * can answer for all of them (README "AES-GCM is not key-committing").
    *
    * Called from the same position as its counterpart, OUTSIDE the `legacyMode`
    * header-parse `try`/`catch`, so `'auto'` cannot swallow it. It needs no
@@ -1180,7 +1355,7 @@ export abstract class CryptoCore {
       const work = this.argon2Options.memoryCost * this.argon2Options.timeCost;
       if (work < minWork) {
         throw new CryptoError(
-          `This input has no v1 header this path can use, so it would be ` +
+          `This input has no header this path can use, so it would be ` +
             `decrypted at this manager's own Argon2id cost of ${work} ` +
             `KiB-passes ` +
             `(memoryCost ${this.argon2Options.memoryCost} x timeCost ` +
@@ -1203,7 +1378,7 @@ export abstract class CryptoCore {
     }
     if (this.legacyPbkdf2Iterations < minPbkdf2Iterations) {
       throw new CryptoError(
-        `This input has no v1 header this path can use, so it would be ` +
+        `This input has no header this path can use, so it would be ` +
           `decrypted at this manager's legacyPbkdf2Iterations of ` +
           `${this.legacyPbkdf2Iterations}, ` +
           `which is below the configured decryptKdfLimits.minPbkdf2Iterations ` +
@@ -1222,7 +1397,7 @@ export abstract class CryptoCore {
    * Get the decrypt-side KDF budget actually in force on this instance.
    *
    * Returns a copy, so a caller mutating the result cannot alter the manager's
-   * policy. These are the RESOLVED values: an omitted option was widened to
+   * policy. These are the RESOLVED values: an omitted ceiling was widened to
    * this instance's own cost, and the runtime baseline differs between Node and
    * the browser, so this — not the exported `DEFAULT_DECRYPT_KDF_LIMITS` table —
    * is the answer to "what will this manager accept?".
@@ -1256,12 +1431,28 @@ export abstract class CryptoCore {
   }
 
   /**
-   * Build the v1 header that should be prepended to every newly produced
+   * The AAD of a v3 ciphertext. The header is always authenticated: unlike
+   * {@link aadForV1}, this does not look at `legacyHeaderAad`.
+   */
+  protected aadForV3(headerBytes: Uint8Array): Uint8Array {
+    return concatBytes(this.aad, headerBytes);
+  }
+
+  /**
+   * Build the header that should be prepended to every newly produced
    * ciphertext, parameterised for the given KDF. Shared by the isomorphic
    * byte path and every Node subclass construction site so all paths emit
    * byte-identical headers.
+   *
+   * The version is v1 unless the caller says otherwise. It must not be taken from
+   * `this.keyCommitment` here: only the caller knows which body it puts behind the
+   * header, and a v1 body labelled v3 could not be opened.
    */
-  protected buildHeader(kdfId: KdfId): Uint8Array {
+  protected buildHeader(
+    kdfId: KdfId,
+    version:
+      typeof FORMAT_VERSION | typeof FORMAT_VERSION_COMMITTED = FORMAT_VERSION
+  ): Uint8Array {
     if (kdfId === KDF_ID_ARGON2ID) {
       const params: KdfHeaderParams = {
         kind: 'argon2id',
@@ -1269,13 +1460,132 @@ export abstract class CryptoCore {
         timeCost: this.argon2Options.timeCost,
         parallelism: this.argon2Options.parallelism,
       };
-      return packHeader(KDF_ID_ARGON2ID, params);
+      return packHeader(KDF_ID_ARGON2ID, params, version);
     }
     const params: KdfHeaderParams = {
       kind: 'pbkdf2-sha256',
       iterations: this.pbkdf2Iterations,
     };
-    return packHeader(KDF_ID_PBKDF2_SHA256, params);
+    return packHeader(KDF_ID_PBKDF2_SHA256, params, version);
+  }
+
+  /**
+   * The bytes a v3 commitment is computed over: everything in front of it on the
+   * wire, exactly as it is there, then this manager's `aad`. The first three have
+   * a fixed length, so no two inputs give the same bytes.
+   */
+  protected commitmentInput(
+    headerBytes: Uint8Array,
+    salt: Uint8Array,
+    iv: Uint8Array
+  ): Uint8Array {
+    return concatBytes(V3_COMMITMENT_LABEL, headerBytes, salt, iv, this.aad);
+  }
+
+  /**
+   * Encrypt `data` into a complete v3 ciphertext,
+   * `[header:22][salt:32][iv:12][commitment:32][tag:16][ciphertext]`.
+   * `derivedKey` never keys AES itself; it stays the caller's to clear.
+   */
+  private async sealCommitted(
+    derivedKey: Uint8Array,
+    headerBytes: Uint8Array,
+    salt: Uint8Array,
+    iv: Uint8Array,
+    data: Uint8Array
+  ): Promise<Uint8Array> {
+    const commitment = await this.engine.hmacSha256(
+      derivedKey,
+      this.commitmentInput(headerBytes, salt, iv)
+    );
+    const encryptionKey = await this.engine.hmacSha256(
+      derivedKey,
+      V3_ENCRYPTION_KEY_INFO
+    );
+    try {
+      const { ciphertext, tag } = await this.engine.aeadEncrypt(
+        encryptionKey,
+        iv,
+        data,
+        this.aadForV3(headerBytes)
+      );
+      return concatBytes(headerBytes, salt, iv, commitment, tag, ciphertext);
+    } finally {
+      this.secureClear(encryptionKey);
+    }
+  }
+
+  /**
+   * Counterpart of {@link sealCommitted}. The commitment is checked first: if
+   * `derivedKey` is not the key it was made with, nothing is decrypted, so a
+   * ciphertext can be opened by one key only.
+   *
+   * Every failure to authenticate is {@link authenticationFailed}.
+   */
+  private async openCommitted(
+    derivedKey: Uint8Array,
+    headerBytes: Uint8Array,
+    salt: Uint8Array,
+    iv: Uint8Array,
+    commitment: Uint8Array,
+    tag: Uint8Array,
+    ciphertext: Uint8Array
+  ): Promise<Uint8Array> {
+    const committed = await this.engine.hmacSha256Verify(
+      derivedKey,
+      this.commitmentInput(headerBytes, salt, iv),
+      commitment
+    );
+    let plaintext: Uint8Array | null = null;
+    if (committed) {
+      const encryptionKey = await this.engine.hmacSha256(
+        derivedKey,
+        V3_ENCRYPTION_KEY_INFO
+      );
+      try {
+        plaintext = await this.engine.aeadDecrypt(
+          encryptionKey,
+          iv,
+          ciphertext,
+          tag,
+          this.aadForV3(headerBytes)
+        );
+      } catch {
+        // Reported below. The engine's own error has another message and a
+        // `cause`, which would tell that the password was right.
+      } finally {
+        this.secureClear(encryptionKey);
+      }
+    }
+    if (plaintext === null) {
+      throw authenticationFailed();
+    }
+    return plaintext;
+  }
+
+  /**
+   * Refuse an input that is not key-committing, if this manager requires it.
+   *
+   * Call it once per decrypt, when the format is settled and before anything is
+   * derived. Like {@link assertDecryptKdfPolicy} it belongs OUTSIDE the
+   * header-parse `try`/`catch`: inside, `legacyMode: 'auto'` would swallow the
+   * refusal and try the input as v0. Placed behind it, the one call also covers
+   * an input that is only tried as v0 because its header could not be read.
+   *
+   * @param format - what the input is about to be decrypted as
+   * @throws CryptoError `INVALID_INPUT` / `KEY_COMMITMENT_REQUIRED`
+   */
+  protected assertCommitmentPolicy(format: CiphertextFormat): void {
+    if (this.requireKeyCommitment && format !== 'v3') {
+      throw new CryptoError(
+        'This input has no key-committing (v3) header that this method can ' +
+          'read, and this manager was created with requireKeyCommitment. If ' +
+          'the data is your own, decrypt it with a manager without that ' +
+          'option and encrypt it again with keyCommitment.',
+        CryptoErrorType.INVALID_INPUT,
+        'KEY_COMMITMENT_REQUIRED'
+      );
+    }
   }
 
   /**
@@ -1303,7 +1613,34 @@ export abstract class CryptoCore {
   }
 
   /**
-   * Validate that a parsed v1 header matches the KDF expected by the calling
+   * Tell from a parsed header which body is behind it. Every decrypt method calls
+   * this right after `parseHeader`, because v1 and v3 are laid out and
+   * authenticated differently, and a v3 body read as v1 would skip the commitment.
+   *
+   * It names the versions it accepts, so that one added to the parser later is
+   * refused here until the methods can read it.
+   *
+   * Call it inside the header-parse `try`: `legacyMode: 'auto'` then retries the
+   * blob as v0, as it does for every version the parser itself refuses.
+   */
+  protected bodyFormatOf(parsed: ParsedHeader): 'v1' | 'v3' {
+    if (parsed.version === FORMAT_VERSION) {
+      return 'v1';
+    }
+    if (parsed.version === FORMAT_VERSION_COMMITTED) {
+      return 'v3';
+    }
+    throw new CryptoError(
+      `Unsupported ciphertext format version: 0x${parsed.version
+        .toString(16)
+        .padStart(2, '0')} (the decrypt methods read 0x01 and 0x03)`,
+      CryptoErrorType.DECRYPTION_FAILED,
+      'UNSUPPORTED_VERSION'
+    );
+  }
+
+  /**
+   * Validate that a parsed header matches the KDF expected by the calling
    * decryption path (async expects Argon2id, sync expects PBKDF2-SHA256).
    */
   protected assertKdfMatches(parsed: ParsedHeader, expected: KdfId): void {
@@ -1350,7 +1687,9 @@ export abstract class CryptoCore {
       return new CryptoError(
         error.message,
         CryptoErrorType.DECRYPTION_FAILED,
-        error.code
+        error.code,
+        // The original cause, not `error`: the retry policy looks one level deep.
+        { cause: readOption(error, 'cause') }
       );
     }
     return error;
@@ -1429,8 +1768,8 @@ export abstract class CryptoCore {
    * Node/browser split. With a host decoder in the wire path it could. The
    * exposure is narrow — canonical strings (everything this library emits)
    * have exactly one decoding, so a divergence could only appear on malformed
-   * or lenient input, which fails GCM authentication anyway — and it is
-   * guarded: the codec suite runs its leniency properties against the host
+   * or lenient input, and bytes that differ from the sealed ones fail GCM
+   * authentication — and it is guarded: the codec suite runs its leniency properties against the host
    * decoder as an oracle on whatever runtime the test tier uses, so a host
    * behaviour change surfaces there rather than in production.
    *
@@ -1442,15 +1781,42 @@ export abstract class CryptoCore {
   }
 
   /**
+   * Decode a ciphertext string that is about to be decrypted. The only way from
+   * a string to {@link decodeBase64url} for a decrypt method, so that
+   * `strictEncoding` holds for all of them.
+   *
+   * With `strictEncoding` the WHOLE string must be canonical (checked by
+   * {@link isValidBase64url}); otherwise the decoder's leniency applies. Call it
+   * before any key derivation. The error does not repeat the input.
+   *
+   * @param encryptedText - a non-empty ciphertext string
+   * @returns the decoded bytes, owned by the caller
+   * @throws CryptoError (`INVALID_INPUT` / `INVALID_BASE64URL`) if
+   *   `strictEncoding` is on and the string is not canonical
+   */
+  protected decodeEncryptedText(encryptedText: string): Uint8Array {
+    if (this.strictEncoding && !isValidBase64url(encryptedText)) {
+      throw new CryptoError(
+        'Encrypted text is not in the exact base64url form that encrypting ' +
+          'produces (no padding, whitespace or other characters), which ' +
+          'strictEncoding requires',
+        CryptoErrorType.INVALID_INPUT,
+        'INVALID_BASE64URL'
+      );
+    }
+    return this.decodeBase64url(encryptedText);
+  }
+
+  /**
    * Derive a raw AES key from a password using Argon2id via the injected
    * engine. Isomorphic counterpart of the Node subclass's `deriveKey`:
    * validates inputs, NFC-normalises the password, and applies embedded
-   * parameter overrides when decrypting v1 ciphertexts.
+   * parameter overrides when decrypting v1 and v3 ciphertexts.
    *
    * @param password - user password (non-empty string)
    * @param salt - random salt (`saltLength` bytes)
-   * @param overrides - optional Argon2 parameters embedded in a v1 header,
-   *   used so a ciphertext produced by an instance with different defaults
+   * @param overrides - optional Argon2 parameters embedded in a v1 or v3
+   *   header, used so a ciphertext produced by an instance with different defaults
    *   still decrypts.
    * @returns the derived key bytes (`keyLength` bytes)
    * @throws CryptoError if derivation fails (`INVALID_PASSWORD`,
@@ -1509,7 +1875,8 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Key derivation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'KEY_DERIVATION_FAILED'
+        'KEY_DERIVATION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -1518,17 +1885,21 @@ export abstract class CryptoCore {
    * Encrypt raw bytes with a password, producing a v1 Argon2id ciphertext in
    * the TEXT byte layout `[header:22][salt:32][iv:12][tag:16][ciphertext]`.
    *
+   * With the `keyCommitment` option it produces a v3 one, which has a 32-byte
+   * commitment to the key between the IV and the tag.
+   *
    * This is the isomorphic in-memory API: the exact same code (and the exact
    * same output bytes) runs in Node and the browser. The Node `encryptText`
    * and the browser build are both re-expressed on top of this method, so
-   * there is one wire format and one code path.
+   * both runtimes share one wire format and one code path.
    *
    * @param data - plaintext bytes (the empty `Uint8Array` is accepted and
    *   produces a valid authenticated ciphertext; only non-`Uint8Array`
    *   inputs are rejected). The caller's buffer is NOT mutated or scrubbed.
-   * @param password - encryption password (optional if a default passphrase
-   *   is configured)
-   * @returns the v1 ciphertext bytes
+   * @param password - encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
+   * @returns the ciphertext bytes
    * @throws CryptoError on invalid input, weak password, or an engine failure
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if
    *   `data.length` exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
@@ -1551,15 +1922,7 @@ export abstract class CryptoCore {
     // neither confidentiality nor authenticity. There is no opt-out.
     assertGcmPlaintextLimit(data.length, 'DATA_TOO_LARGE_FOR_GCM');
 
-    // Use provided password or default passphrase.
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Validate password strength.
     if (!this.validatePassword(finalPassword)) {
@@ -1578,6 +1941,16 @@ export abstract class CryptoCore {
 
       // Derive key from password (Argon2id, instance params).
       key = await this.deriveKeyBytes(finalPassword, salt);
+
+      if (this.keyCommitment) {
+        const header = this.buildHeader(
+          KDF_ID_ARGON2ID,
+          FORMAT_VERSION_COMMITTED
+        );
+        const sealed = await this.sealCommitted(key, header, salt, iv, data);
+        this.secureClear(key);
+        return sealed;
+      }
 
       // Build v1 header (Argon2id parameters that were used). We build it
       // BEFORE encrypting so we can include the on-disk header bytes in the
@@ -1613,26 +1986,35 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'ENCRYPTION_FAILED'
+        'ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
 
   /**
-   * Decrypt v1 (Argon2id) or legacy v0 ciphertext bytes with a password.
+   * Decrypt v1 or v3 (Argon2id) or legacy v0 ciphertext bytes with a password.
    *
-   * Mirrors the Node `decryptText` byte path exactly: v1 magic detection,
-   * header parse + `assertKdfMatches(Argon2id)`, embedded-parameter override,
-   * header-bound AAD, and the `legacyMode` v0 fallback (with the
-   * magic-collision recovery and the `KDF_PARAMS_OUT_OF_BOUNDS` re-throw).
+   * The header says which: magic detection, header parse +
+   * `assertKdfMatches(Argon2id)`, embedded-parameter override, header-bound AAD,
+   * and the `legacyMode` v0 fallback (with the magic-collision recovery and the
+   * `KDF_PARAMS_OUT_OF_BOUNDS` re-throw). For v3 the key is checked against the
+   * commitment before anything is decrypted. With `requireKeyCommitment`, only v3
+   * is accepted.
    *
    * @param data - the ciphertext bytes. NOT mutated or scrubbed.
-   * @param password - decryption password (optional if a default passphrase
-   *   is configured)
+   * @param password - decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns the recovered plaintext bytes (caller owns the buffer)
    * @throws CryptoError on invalid input, wrong password, tampering, or an
-   *   unsupported/mismatched format (all confidentiality-relevant failures
-   *   surface as the generic `DECRYPTION_FAILED`).
+   *   unsupported/mismatched format. A wrong password and a change behind the
+   *   header give the same generic `DECRYPTION_FAILED`; a changed header or a
+   *   shortened ciphertext can give a more specific code, whatever the password.
+   * @throws CryptoError `INVALID_INPUT` / `KEY_COMMITMENT_REQUIRED` if
+   *   `requireKeyCommitment` is on and the input is not v3 (in `legacyMode`
+   *   `'strict'` and `'reject'` a missing or unreadable header keeps its own
+   *   code). Checked before any key derivation.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   ciphertext body exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1) — such a body could only come from a counter-wrapped,
@@ -1650,22 +2032,15 @@ export abstract class CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase.
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     let key: Uint8Array | null = null;
     try {
       const combined = data;
 
-      // Detect format version. v1 starts with HPCR magic; otherwise we fall
-      // back to v0 if legacyMode allows it.
+      // Detect format version. v1 and v3 start with HPCR magic; otherwise we
+      // fall back to v0 if legacyMode allows it.
+      let format: CiphertextFormat = 'v0';
       let bodyOffset: number;
       // Non-null exactly when the KDF parameters came from a header, which is
       // the only case the decrypt cost policy applies to. The legacy v0
@@ -1674,7 +2049,7 @@ export abstract class CryptoCore {
       let argonOverrides:
         | { memoryCost: number; timeCost: number; parallelism: number }
         | undefined;
-      // For v1 ciphertexts, capture the on-disk header bytes VERBATIM so we
+      // For v1 and v3, capture the on-disk header bytes VERBATIM so we
       // can include them in the AES-GCM AAD. Re-serialising via packHeader
       // would zero-fill reserved regions, hiding any tampering with those
       // bytes — the goal of this binding is precisely to detect such
@@ -1682,16 +2057,17 @@ export abstract class CryptoCore {
       let headerForAad: Uint8Array | null = null;
 
       if (hasMagic(combined)) {
-        // Attempt to parse as v1. parseHeader + assertKdfMatches are wrapped
+        // Attempt to parse the header. parseHeader + assertKdfMatches are wrapped
         // so that a rare magic-collision on a v0 random salt (~2^-32 per
         // ciphertext) triggers the auto-mode recovery path rather than
-        // becoming permanent data loss. A genuine v1 ciphertext always has
+        // becoming permanent data loss. A genuine v1 or v3 ciphertext always has
         // a valid parseable header, so this catch is unreachable for
-        // well-formed v1 data — only colliding v0 blobs land here. We never
+        // well-formed data — only colliding v0 blobs land here. We never
         // catch AEAD tag failures (those happen later and indicate wrong
         // password or tampering, not misclassification).
         try {
           const parsed = parseHeader(combined);
+          const bodyFormat = this.bodyFormatOf(parsed);
           this.assertKdfMatches(parsed, KDF_ID_ARGON2ID);
           headerKdfParams = parsed.params;
           if (parsed.params.kind === 'argon2id') {
@@ -1705,6 +2081,8 @@ export abstract class CryptoCore {
           // Slice on-disk header bytes (a view over `combined`, which is the
           // caller's buffer — read-only here).
           headerForAad = combined.subarray(0, parsed.headerLen);
+          // Last, so that no failure above leaves it set for the v0 retry.
+          format = bodyFormat;
         } catch (headerParseErr) {
           // Header parse failed. In non-auto modes, re-throw so that
           // UNSUPPORTED_VERSION / UNSUPPORTED_KDF / KDF_MISMATCH remain
@@ -1731,6 +2109,10 @@ export abstract class CryptoCore {
         bodyOffset = 0;
       }
 
+      // The format is settled on every branch above. Same position as the cost
+      // policy below, and for the same reason.
+      this.assertCommitmentPolicy(format);
+
       // Refuse a header demanding more KDF work than this manager accepts,
       // before deriving a key. Deliberately placed OUTSIDE the header-parse
       // try/catch above: in `legacyMode: 'auto'` that catch swallows a parse
@@ -1750,8 +2132,11 @@ export abstract class CryptoCore {
         this.assertFallbackKdfMeetsFloor(KDF_ID_ARGON2ID);
       }
 
-      // Validate minimum size (after the header, the body is salt + iv + tag).
-      const minBodySize = this.saltLength + this.ivLength + this.tagLength;
+      // Validate minimum size (after the header, the body is salt + iv + tag,
+      // and in v3 a commitment between the last two).
+      const commitmentLength = format === 'v3' ? COMMITMENT_LENGTH : 0;
+      const minBodySize =
+        this.saltLength + this.ivLength + commitmentLength + this.tagLength;
       if (combined.length < bodyOffset + minBodySize) {
         throw new CryptoError(
           'Encrypted data is too small to be valid',
@@ -1772,11 +2157,12 @@ export abstract class CryptoCore {
       // Extract components. Each is a subarray view over `combined`.
       const saltStart = bodyOffset;
       const ivStart = saltStart + this.saltLength;
-      const tagStart = ivStart + this.ivLength;
+      const commitmentStart = ivStart + this.ivLength;
+      const tagStart = commitmentStart + commitmentLength;
       const dataStart = tagStart + this.tagLength;
 
       const salt = combined.subarray(saltStart, ivStart);
-      const iv = combined.subarray(ivStart, tagStart);
+      const iv = combined.subarray(ivStart, commitmentStart);
       const tag = combined.subarray(tagStart, dataStart);
       const encrypted = combined.subarray(dataStart);
 
@@ -1787,6 +2173,20 @@ export abstract class CryptoCore {
         key = await this.deriveKeyBytes(finalPassword, salt, argonOverrides);
       } catch (err) {
         throw this.remapKdfErrorForDecryption(err);
+      }
+
+      if (format === 'v3') {
+        const plaintext = await this.openCommitted(
+          key,
+          combined.subarray(0, bodyOffset),
+          salt,
+          iv,
+          combined.subarray(commitmentStart, tagStart),
+          tag,
+          encrypted
+        );
+        this.secureClear(key);
+        return plaintext;
       }
 
       // Decrypt with the matching AAD (header-bound for v1, `this.aad`-only
@@ -1816,19 +2216,20 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'DECRYPTION_FAILED'
+        'DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
 
   /**
    * Encrypt a string with a password, returning a base64url-encoded v1
-   * ciphertext.
+   * ciphertext (v3 with the `keyCommitment` option).
    *
    * Re-expressed as a thin base64url⇄bytes wrapper over {@link encryptBytes}:
    * `bytesToBase64url(await encryptBytes(utf8Encode(text), password))`. There
-   * is exactly ONE wire format and ONE code path — the identical bytes the
-   * isomorphic {@link encryptBytes} produces — so a string encrypted here in
+   * is exactly ONE code path — the identical bytes the isomorphic
+   * {@link encryptBytes} produces — so a string encrypted here in
    * Node decrypts in the browser and vice-versa.
    *
    * The empty string `''` is accepted and produces a valid authenticated
@@ -1840,9 +2241,10 @@ export abstract class CryptoCore {
    * already maps engine failures to `CryptoError`).
    *
    * @param text - text to encrypt
-   * @param password - encryption password (optional if a default passphrase
-   *   is configured)
-   * @returns base64url-encoded v1 ciphertext string
+   * @param password - encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
+   * @returns base64url-encoded ciphertext string
    * @throws CryptoError on invalid input, weak/missing password, or failure
    */
   public async encryptText(text: string, password?: string): Promise<string> {
@@ -1889,31 +2291,35 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Text encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'TEXT_ENCRYPTION_FAILED'
+        'TEXT_ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
 
   /**
-   * Decrypt a base64url-encoded v1 (or legacy v0) ciphertext string with a
+   * Decrypt a base64url-encoded v1 or v3 (or legacy v0) ciphertext string with a
    * password.
    *
    * Re-expressed as a thin base64url⇄bytes wrapper over {@link decryptBytes}:
    * `utf8Decode(await decryptBytes(base64urlToBytes(ct), password))`. All
-   * format handling (v1 header parse, embedded-parameter override,
+   * format handling (header parse, embedded-parameter override, v3 commitment,
    * header-bound AAD, and the `legacyMode` v0 fallback with the
    * magic-collision recovery and `KDF_PARAMS_OUT_OF_BOUNDS` re-throw) lives in
    * {@link decryptBytes}, so the text path and the byte path cannot drift.
    *
-   * Empty or non-string input is rejected with `INVALID_ENCRYPTED_TEXT`. A
-   * non-CryptoError that escapes {@link decryptBytes} is wrapped as
-   * `TEXT_DECRYPTION_FAILED`; every confidentiality-relevant failure (wrong
-   * password, tampering) surfaces as the generic `DECRYPTION_FAILED` produced
-   * by {@link decryptBytes} (no padding/auth oracle).
+   * Empty or non-string input is rejected with `INVALID_ENCRYPTED_TEXT`, and,
+   * with `strictEncoding`, a string that is not canonical base64url with
+   * `INVALID_BASE64URL`. A non-CryptoError that escapes {@link decryptBytes} is wrapped as
+   * `TEXT_DECRYPTION_FAILED`. A wrong password and a change behind the header
+   * give the same generic `DECRYPTION_FAILED`, produced by {@link decryptBytes};
+   * a changed header or a shortened ciphertext can give a more specific code,
+   * whatever the password.
    *
-   * @param encryptedText - base64url-encoded ciphertext (v0 or v1)
-   * @param password - decryption password (optional if a default passphrase
-   *   is configured)
+   * @param encryptedText - base64url-encoded ciphertext (v0, v1 or v3)
+   * @param password - decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns the decrypted text
    * @throws CryptoError on invalid input, wrong password, tampering, or an
    *   unsupported/mismatched format
@@ -1939,13 +2345,14 @@ export abstract class CryptoCore {
     let combinedBytes: Uint8Array | null = null;
     let plaintext: Uint8Array | null = null;
     try {
-      // Decoded through the {@link decodeBase64url} seam. The Node override
+      // Decoded through {@link decodeEncryptedText}, which applies
+      // `strictEncoding` and calls the decode seam. The Node override
       // returns a POOLED `Buffer` (a view at a non-zero `byteOffset`) for any
       // result up to half of `Buffer.poolSize`; every consumer below is
       // offset-safe, and
       // `secureClear` zeroes only this view's own range, never the rest of
       // the pool.
-      combinedBytes = this.decodeBase64url(encryptedText);
+      combinedBytes = this.decodeEncryptedText(encryptedText);
       plaintext = await this.decryptBytes(combinedBytes, password);
       const result = utf8Decode(plaintext);
       this.secureClear(plaintext);
@@ -1964,17 +2371,18 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Text decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'TEXT_DECRYPTION_FAILED'
+        'TEXT_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
 
   /**
-   * Inspect the format header on a v1 ciphertext (text or file) without
-   * decrypting. Returns `null` for legacy v0 ciphertexts that do not carry a
-   * header. Useful for tooling and tests.
+   * Inspect the format header on a v1 or v3 ciphertext (text or file) without
+   * decrypting; the returned `version` says which. Returns `null` for legacy v0
+   * ciphertexts that do not carry a header. Useful for tooling and tests.
    *
-   * **This is a v1 inspector, not a format sniffer.** A v2 container
+   * **This is not a format sniffer.** A v2 container
    * ({@link encryptContainer}) reuses the same 22-byte header SHAPE and the
    * same "HPCR" magic, so it passes {@link hasMagic} and reaches
    * {@link parseHeader}, which rejects its `0x02` version byte: inspecting a
@@ -1982,10 +2390,9 @@ export abstract class CryptoCore {
    * 'UNSUPPORTED_VERSION')` — it does not return `null`, and there is no
    * input for which this method reports "v2". Classify first when the input
    * may be either format: the byte at offset {@link MAGIC_LENGTH} is
-   * `FORMAT_VERSION` (0x01) for v1 and {@link CONTAINER_VERSION} (0x02) for a
-   * container. Both constants are re-exported from the package's Node and
-   * browser entry points; `FORMAT_VERSION` lives in `./format-core.js`, which
-   * this module does not import, hence the plain reference.
+   * {@link FORMAT_VERSION} (0x01) for v1, {@link CONTAINER_VERSION} (0x02) for
+   * a container and {@link FORMAT_VERSION_COMMITTED} (0x03) for v3. The constants
+   * are re-exported from the package's Node and browser entry points.
    *
    * String inputs are validated as well-formed base64url BEFORE decoding —
    * a base64url decode silently coerces invalid characters, which would make
@@ -2001,7 +2408,7 @@ export abstract class CryptoCore {
    * wire-format caps, via {@link parseHeader}, and those are inclusive — on
    * their own they still admit `memoryCost = 2 ** 22` (4 GiB). To pre-screen
    * against this manager's actual budget, apply the exported helper yourself,
-   * classifying the format first because this is a v1 inspector and a v2
+   * classifying the format first because a v2
    * container throws `UNSUPPORTED_VERSION` here:
    *
    * ```ts
@@ -2009,12 +2416,14 @@ export abstract class CryptoCore {
    *   MAGIC_BYTES,
    *   MAGIC_LENGTH,
    *   FORMAT_VERSION,
+   *   FORMAT_VERSION_COMMITTED,
    *   assertKdfWithinDecryptLimits,
    * } from '@hiprax/crypto';
    *
    * const isHpcr =
    *   blob.length > MAGIC_LENGTH && MAGIC_BYTES.every((b, i) => blob[i] === b);
-   * if (isHpcr && blob[MAGIC_LENGTH] === FORMAT_VERSION) {
+   * const version = isHpcr ? blob[MAGIC_LENGTH] : undefined;
+   * if (version === FORMAT_VERSION || version === FORMAT_VERSION_COMMITTED) {
    *   const header = cm.inspectHeader(blob); // never null on this branch
    *   if (header) {
    *     assertKdfWithinDecryptLimits(header.params, cm.getDecryptKdfLimits());
@@ -2033,16 +2442,16 @@ export abstract class CryptoCore {
    * @param input - either a base64url string (text format) or byte array
    *   (file contents). Strings are validated as base64url and decoded; byte
    *   arrays are read as-is.
-   * @returns the parsed header, or `null` when the input lacks the v1 magic
+   * @returns the parsed header, or `null` when the input lacks the magic
    * @throws CryptoError (`INVALID_INPUT` / `INVALID_INPUT`) if the input is an
    *   empty string, or is neither a string nor a `Uint8Array`.
    * @throws CryptoError (`INVALID_INPUT` / `INVALID_BASE64URL`) if the input
    *   string is not well-formed base64url.
    * @throws CryptoError (`DECRYPTION_FAILED` / `UNSUPPORTED_VERSION`) if the
-   *   input carries the "HPCR" magic but a version byte other than 0x01 —
+   *   input carries the "HPCR" magic but a version byte other than 0x01 or 0x03 —
    *   most commonly a v2 container, whose version byte is
    *   {@link CONTAINER_VERSION}.
-   * @throws CryptoError if the input begins with the v1 magic but is
+   * @throws CryptoError if the input begins with the magic but is
    *   otherwise malformed (`TRUNCATED_HEADER`, `UNSUPPORTED_KDF`,
    *   `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`).
    */
@@ -2135,6 +2544,42 @@ export abstract class CryptoCore {
     if (buffer && buffer instanceof Uint8Array) {
       buffer.fill(0);
     }
+  }
+
+  /**
+   * Decide which password a call uses. The only place where
+   * `defaultPassphrase` may stand in for the `password` argument: every method
+   * that takes an optional password calls this, and none reads
+   * `this.defaultPassphrase` itself.
+   *
+   * Only an absent argument (`undefined`) selects the default. Any other value
+   * is the caller's answer: `''`, `null`, `0`, `false` or another non-string is
+   * refused, never replaced by the held passphrase. Otherwise a service that
+   * forwards an empty form field would unlock data sealed under its own secret.
+   *
+   * The selected value is checked, not only the argument, because
+   * `skipPasswordValidation` lets a `defaultPassphrase` that is not a string
+   * past the constructor. Strength is not checked here; encrypt methods do that
+   * next, through {@link validatePassword}.
+   *
+   * @param password - the caller's `password` argument, exactly as received
+   * @returns the password to derive the key from (a non-empty string)
+   * @throws CryptoError `INVALID_INPUT` / `INVALID_PASSWORD` if the argument is
+   *   not a non-empty string, or is absent and no usable default is held. The
+   *   message never contains the value.
+   */
+  protected resolvePassword(password: unknown): string {
+    const resolved = password === undefined ? this.defaultPassphrase : password;
+    if (typeof resolved === 'string' && resolved !== '') {
+      return resolved;
+    }
+    throw new CryptoError(
+      password === undefined
+        ? 'Password is required. Either provide a password parameter or set a default passphrase in the constructor.'
+        : 'Password must be a non-empty string. If the constructor was given a default passphrase, omit the argument or pass undefined to use it.',
+      CryptoErrorType.INVALID_INPUT,
+      'INVALID_PASSWORD'
+    );
   }
 
   /**
@@ -2287,7 +2732,9 @@ export abstract class CryptoCore {
    *
    * @param data - plaintext bytes to seal (the empty array is accepted; the
    *   caller's buffer is not mutated or scrubbed)
-   * @param password - password (optional if a default passphrase is configured)
+   * @param password - password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @param meta - optional `{ filename?, mime? }`; stored confidentially
    * @returns the v2 container bytes
    * @throws CryptoError on invalid input (`INVALID_DATA`), a missing/weak
@@ -2309,14 +2756,7 @@ export abstract class CryptoCore {
       );
     }
 
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
     if (!this.validatePassword(finalPassword)) {
       throw new CryptoError(
         'Password does not meet security requirements',
@@ -2339,11 +2779,15 @@ export abstract class CryptoCore {
 
     // Validate + encode the optional metadata strings up front (before any
     // key derivation), so bad metadata fails fast.
+    const metaInput = meta ?? {};
     const filenameBytes = this.encodeContainerMetaField(
-      meta?.filename,
+      readOption(metaInput, 'filename'),
       'filename'
     );
-    const mimeBytes = this.encodeContainerMetaField(meta?.mime, 'mime');
+    const mimeBytes = this.encodeContainerMetaField(
+      readOption(metaInput, 'mime'),
+      'mime'
+    );
 
     let kek: Uint8Array | null = null;
     let dek: Uint8Array | null = null;
@@ -2437,8 +2881,17 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Container encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'CONTAINER_ENCRYPTION_FAILED'
+        'CONTAINER_ENCRYPTION_FAILED',
+        { cause: error }
       );
+    } finally {
+      // The encoded copies of the caller's metadata strings.
+      if (filenameBytes !== undefined) {
+        this.secureClear(filenameBytes);
+      }
+      if (mimeBytes !== undefined) {
+        this.secureClear(mimeBytes);
+      }
     }
   }
 
@@ -2452,21 +2905,32 @@ export abstract class CryptoCore {
    * SHA-256(payload) and compare it (in constant time) to the embedded digest.
    * Every segment is GCM-authenticated against the configured context string
    * (`aad`) bound to the verbatim header, so a wrong password, a mismatched
-   * `aad`, any single-bit tamper, or a swapped segment surfaces as a
-   * generic `DECRYPTION_FAILED`; a payload whose recomputed hash (or length)
-   * does not match the sealed-in values throws
-   * `CryptoError(DECRYPTION_FAILED, 'CONTAINER_INTEGRITY_FAILED')`.
+   * `aad` or a changed bit in an encrypted segment surfaces as a generic
+   * `DECRYPTION_FAILED`. A changed header or length field can be refused with a
+   * more specific code by the header parse, before any key derivation.
+   *
+   * The segments share one AAD and carry no label, so GCM does not notice when
+   * the metadata and the payload of a container are exchanged. That is refused
+   * afterwards: the payload is then parsed as the metadata block
+   * (`CONTAINER_METADATA_MALFORMED`), and the recomputed hash and length must
+   * match the values in it, as for any container
+   * (`CONTAINER_INTEGRITY_FAILED`). Both codes appear only after the password
+   * has unlocked the container.
    *
    * Version isolation: a v0/v1 blob (no "HPCR" magic, or a version byte other
    * than 0x02) is rejected by the pure header parse before any key derivation
    * runs, so `decryptContainer` never accepts a non-container.
    *
    * @param container - the v2 container bytes
-   * @param password - password (optional if a default passphrase is configured)
+   * @param password - password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns `{ data, meta }` — the plaintext bytes and their
-   *   `{ filename?, mime?, size }` metadata
+   *   `{ filename?, mime?, size }` metadata. Whoever sealed the container chose
+   *   `filename` and `mime`; they are returned unchanged, so do not use them in a
+   *   path as they are (see {@link ContainerMetadata})
    * @throws CryptoError on a non-container / foreign-version input (see
-   *   {@link parseV2Container}), a wrong password or any tamper
+   *   {@link parseV2Container}), a wrong password or changed encrypted data
    *   (`DECRYPTION_FAILED`), a malformed metadata block
    *   (`CONTAINER_METADATA_MALFORMED`), or a failed integrity check
    *   (`CONTAINER_INTEGRITY_FAILED`).
@@ -2483,14 +2947,7 @@ export abstract class CryptoCore {
       );
     }
 
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Pure, DoS-bounded structural parse. Throws a typed CryptoError (and
     // rejects any v0/v1 blob) BEFORE any Argon2id work — so a malformed or
@@ -2519,6 +2976,7 @@ export abstract class CryptoCore {
     let kek: Uint8Array | null = null;
     let dek: Uint8Array | null = null;
     let metaPlain: Uint8Array | null = null;
+    let sealedSha: Uint8Array | null = null;
     let dataPlain: Uint8Array | null = null;
     try {
       // Derive the KEK using the header-embedded Argon2id params, then unwrap
@@ -2553,6 +3011,7 @@ export abstract class CryptoCore {
         aad
       );
       const meta = parseV2Meta(metaPlain);
+      sealedSha = meta.sha256;
 
       dataPlain = await this.engine.aeadDecrypt(
         dek,
@@ -2568,11 +3027,13 @@ export abstract class CryptoCore {
       // must match what the producer sealed in. Constant-time digest compare.
       const actualSha = await this.engine.sha256(dataPlain);
       const integrityOk =
-        constantTimeEqualBytes(actualSha, meta.sha256) &&
+        constantTimeEqualBytes(actualSha, sealedSha) &&
         meta.size === dataPlain.length;
-      // Scrub the recomputed digest once the comparison is done (matches the
-      // kek/dek/metaPlain scrub discipline).
+      // Scrub both copies of the digest once the comparison is done (matches
+      // the kek/dek/metaPlain scrub discipline).
       this.secureClear(actualSha);
+      this.secureClear(sealedSha);
+      sealedSha = null;
       if (!integrityOk) {
         throw new CryptoError(
           'Container integrity check failed: the decrypted payload does not match its embedded SHA-256 digest.',
@@ -2588,11 +3049,16 @@ export abstract class CryptoCore {
       metaPlain = null;
 
       const resultMeta: ContainerMetadata = { size: meta.size };
-      if (meta.filename !== undefined) {
-        resultMeta.filename = meta.filename;
+      // `meta` lacks a field the producer did not seal, so a plain read could
+      // pick one up from a polluted `Object.prototype` and return it here as if
+      // it had been authenticated.
+      const filename = readOption(meta, 'filename');
+      if (filename !== undefined) {
+        resultMeta.filename = filename;
       }
-      if (meta.mime !== undefined) {
-        resultMeta.mime = meta.mime;
+      const mime = readOption(meta, 'mime');
+      if (mime !== undefined) {
+        resultMeta.mime = mime;
       }
       return { data: dataPlain, meta: resultMeta };
     } catch (error) {
@@ -2607,6 +3073,9 @@ export abstract class CryptoCore {
       if (metaPlain !== null) {
         this.secureClear(metaPlain);
       }
+      if (sealedSha !== null) {
+        this.secureClear(sealedSha);
+      }
       if (dataPlain !== null) {
         this.secureClear(dataPlain);
       }
@@ -2616,7 +3085,8 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Container decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'CONTAINER_DECRYPTION_FAILED'
+        'CONTAINER_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }

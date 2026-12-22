@@ -8,7 +8,12 @@ import {
 } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import {
+  constants as fsConstants,
   existsSync,
+  fchmod,
+  fchmodSync,
+  fsyncSync,
+  lstatSync,
   writeFileSync,
   mkdirSync,
   unlinkSync,
@@ -20,12 +25,18 @@ import {
   copyFileSync,
 } from 'node:fs';
 import { createWriteStream } from 'node:fs';
+import type { WriteStream } from 'node:fs';
+import { Transform } from 'node:stream';
+import type { TransformOptions } from 'node:stream';
+import type { DecipherGCM } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { dirname } from 'node:path';
+import { promisify } from 'node:util';
 import type { CryptoManagerOptions, ProgressCallback } from './types.js';
 import { CryptoError, CryptoErrorType } from './types.js';
-import type { KdfHeaderParams } from './format.js';
+import type { KdfHeaderParams, KdfId } from './format.js';
 import {
+  FORMAT_VERSION_COMMITTED,
   HEADER_LENGTH,
   KDF_ID_ARGON2ID,
   KDF_ID_PBKDF2_SHA256,
@@ -34,8 +45,24 @@ import {
   assertGcmPlaintextLimit,
   DEFAULT_DECRYPT_KDF_LIMITS,
 } from './format.js';
-import { CryptoCore, SECURITY_THRESHOLDS, isValidPassword } from './core.js';
-import { loadArgon2, nodeEngine } from './engine.node.js';
+import {
+  COMMITMENT_LENGTH,
+  CryptoCore,
+  SECURITY_THRESHOLDS,
+  V3_ENCRYPTION_KEY_INFO,
+  authenticationFailed,
+  isValidPassword,
+} from './core.js';
+import type { CiphertextFormat } from './core.js';
+import {
+  createGcmCipher,
+  createGcmDecipher,
+  hmacSha256Sync,
+  hmacSha256VerifySync,
+  loadArgon2,
+  nodeEngine,
+  openGcm,
+} from './engine.node.js';
 import type { Argon2Hasher, Argon2Provider } from './engine.node.js';
 
 // The Argon2 lazy-load implementation (native `argon2` → the runtime's built-in
@@ -84,10 +111,338 @@ export { CONTAINER_VERSION } from './core.js';
 const PROGRESS_THROW: unique symbol = Symbol('PROGRESS_THROW');
 
 /**
+ * Refuse to go on when `pipeline()` reports success although the cipher still
+ * holds output nobody has read. Node decides that a stream is done partly from
+ * properties it looks up on its own objects, so an inherited `readable: false`
+ * makes it stop waiting (measured on Node 24.22.3): the file would end up
+ * truncated and the call would still succeed.
+ */
+function assertStreamDrained(stream: {
+  readonly readableEnded: boolean;
+}): void {
+  if (!stream.readableEnded) {
+    throw new Error('The stream ended before all of its data was written');
+  }
+}
+
+/**
+ * Every setting Node reads from a file stream's options object, as an own
+ * `undefined`, which means "use the default".
+ *
+ * Node looks each of these up on the object it is given, so a value planted on
+ * `Object.prototype` elsewhere in the process would otherwise count as ours: an
+ * inherited `encoding` makes `encryptFile` seal the wrong bytes and report
+ * success (it later decrypts to other content), and an inherited `fd` sends
+ * decrypted plaintext to another open file. An own key ends the lookup. Spread
+ * this FIRST into the options of every file stream opened here, and give `mkdir`
+ * its `mode` and `pipeline` its `signal` the same way. It does not cover a
+ * `Transform`, which reads more names than these: give one an options object
+ * without a prototype instead, as `sizeGuard` does. Several names are missing
+ * from Node's type declarations; the list was measured, not read from them. Two
+ * are left out: `flags`, which the write streams set and a stream on an open
+ * handle ignores, and `decodeStrings`, which Node sets itself.
+ */
+const NO_INHERITED_STREAM_OPTIONS = Object.freeze({
+  autoClose: undefined,
+  autoDestroy: undefined,
+  captureRejections: undefined,
+  construct: undefined,
+  defaultEncoding: undefined,
+  destroy: undefined,
+  emitClose: undefined,
+  encoding: undefined,
+  end: undefined,
+  fd: undefined,
+  final: undefined,
+  flush: undefined,
+  fs: undefined,
+  highWaterMark: undefined,
+  mode: undefined,
+  objectMode: undefined,
+  read: undefined,
+  signal: undefined,
+  start: undefined,
+  windowsHandle: undefined,
+  write: undefined,
+  writev: undefined,
+});
+
+/**
+ * How an input file is opened: read-only and, where the platform has the flag,
+ * non-blocking. Opening a named pipe otherwise waits until something opens it
+ * for writing, which may be never, and the check that would refuse the pipe
+ * needs the open descriptor. The flag has no effect on reading a regular file.
+ * Windows has neither the flag nor the wait.
+ */
+function inputOpenFlags(): number {
+  return fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+}
+
+/**
+ * Give a failed open of the input its public form: a missing file becomes
+ * `INPUT_FILE_NOT_FOUND`, and everything else (`EACCES`, `ELOOP`, ...) stays as
+ * it is for the calling method to wrap as `FILE_*_FAILED`.
+ */
+function inputOpenError(error: unknown, inputPath: string): unknown {
+  return (error as Error & { code?: string }).code === 'ENOENT'
+    ? new CryptoError(
+        `Input file does not exist: ${inputPath}`,
+        CryptoErrorType.FILE_ERROR,
+        'INPUT_FILE_NOT_FOUND',
+        { cause: error }
+      )
+    : error;
+}
+
+/**
+ * Refuse an input that is not a regular file: a device, a named pipe, a
+ * directory. The size of such an input says nothing about how much can be read
+ * from it (`/dev/zero` reports 0 and never ends), and the AES-GCM bound is
+ * checked against that size.
+ */
+function assertRegularFile(
+  stats: { readonly mode: number },
+  inputPath: string
+): void {
+  if ((stats.mode & fsConstants.S_IFMT) !== fsConstants.S_IFREG) {
+    throw new CryptoError(
+      `Input is not a regular file: ${inputPath}`,
+      CryptoErrorType.FILE_ERROR,
+      'INPUT_FILE_NOT_REGULAR'
+    );
+  }
+}
+
+/**
+ * The error for an encrypt input that holds more or fewer bytes than its size
+ * said when it was opened. Usually another process is writing to it; a file
+ * under `/proc` reports size 0 whatever it holds.
+ */
+function inputFileChanged(inputPath: string): CryptoError {
+  return new CryptoError(
+    `Input file size changed or was reported incorrectly: ${inputPath}`,
+    CryptoErrorType.FILE_ERROR,
+    'INPUT_FILE_CHANGED'
+  );
+}
+
+/**
+ * A pass-through stage that fails unless exactly `size` bytes go through it.
+ *
+ * It belongs BEFORE the cipher: `size` is what was checked against the AES-GCM
+ * bound, so a chunk that goes past it must not be encrypted. The options object
+ * has no prototype because Node would also take settings from there (see
+ * {@link NO_INHERITED_STREAM_OPTIONS}).
+ */
+function sizeGuard(size: number, inputPath: string): Transform {
+  let seen = 0;
+  return new Transform(
+    Object.assign(Object.create(null) as TransformOptions, {
+      transform(chunk, _encoding, callback): void {
+        seen += (chunk as Buffer).length;
+        if (seen > size) {
+          callback(inputFileChanged(inputPath));
+        } else {
+          callback(null, chunk);
+        }
+      },
+      flush(callback): void {
+        callback(seen === size ? null : inputFileChanged(inputPath));
+      },
+    } satisfies TransformOptions)
+  );
+}
+
+/**
+ * Finish decrypting, which is when the tag is checked. For v3 a rejected tag
+ * becomes {@link authenticationFailed}, the error a wrong password gives too.
+ *
+ * Only this call is translated. When a file cannot be read or written, the error
+ * has to stay what it is: its `cause` is what a caller decides on whether to try
+ * again.
+ */
+function finishDecipher(
+  decipher: DecipherGCM,
+  format: CiphertextFormat
+): Buffer {
+  try {
+    return decipher.final();
+  } catch (error) {
+    throw format === 'v3' ? authenticationFailed() : error;
+  }
+}
+
+/**
+ * The decipher of a v3 file as a stage of a pipeline.
+ *
+ * A decipher is a stream itself, but used as one it calls its `final()` out of
+ * reach, and `pipeline()` passes the first error on to every stage, so afterwards
+ * a rejected tag cannot be told from a full disk. The options object has no
+ * prototype for the same reason as in {@link sizeGuard}.
+ */
+function committedDecipherStage(decipher: DecipherGCM): Transform {
+  return new Transform(
+    Object.assign(Object.create(null) as TransformOptions, {
+      transform(chunk, _encoding, callback): void {
+        callback(null, decipher.update(chunk as Buffer));
+      },
+      flush(callback): void {
+        let rest: Buffer;
+        try {
+          rest = finishDecipher(decipher, 'v3');
+        } catch (error) {
+          callback(error as Error);
+          return;
+        }
+        callback(null, rest);
+      },
+    } satisfies TransformOptions)
+  );
+}
+
+/**
+ * Permissions of a file that receives decrypted data: its owner and nobody else.
+ * They apply from the moment the temp file is created, when what goes into it
+ * has not even been authenticated.
+ */
+const PRIVATE_FILE_MODE = 0o600;
+
+/**
+ * The permissions the temp file open on `fd` has to take over from the file at
+ * `outputPath`, or `null` if there is nothing to take over:
+ *
+ * - there is no file, or it is not a regular one. In particular the rename
+ *   replaces a symbolic link itself, so neither the link nor its target says
+ *   anything about the new file;
+ * - the file belongs to another user. Otherwise somebody who can write to the
+ *   directory could decide who may read decrypted data, by putting a file of
+ *   their own there first. (They can still move one of the caller's files there;
+ *   nothing tells it from a file the caller wants to replace.)
+ * - the temp file has these permissions already. Some mounts refuse every change
+ *   of permissions, and replacing a file there has to work;
+ * - on Windows, which has no permission bits.
+ *
+ * Both options are stated because Node would take a missing one from
+ * `Object.prototype` (see {@link NO_INHERITED_STREAM_OPTIONS}).
+ */
+function modeToKeep(outputPath: string, fd: number): number | null {
+  if (process.platform === 'win32') {
+    return null;
+  }
+  const stats = lstatSync(outputPath, { bigint: false, throwIfNoEntry: false });
+  if (
+    stats === undefined ||
+    (stats.mode & fsConstants.S_IFMT) !== fsConstants.S_IFREG
+  ) {
+    return null;
+  }
+  const temp = fstatSync(fd);
+  const mode = stats.mode & 0o777;
+  return stats.uid === temp.uid && mode !== (temp.mode & 0o777) ? mode : null;
+}
+
+/** The temp file an async file method writes its output to. */
+interface TempOutput {
+  readonly path: string;
+  readonly stream: WriteStream;
+  /**
+   * Whether this call created the file, and so may delete it. Final once
+   * {@link closed} has settled; the reason an open failed cannot be read from
+   * the stream's error, which another failure may have replaced.
+   */
+  created: boolean;
+  /** The descriptor, from the moment the file is open. */
+  fd: number;
+  /** Settles when the stream has closed the file, or has failed to open it. */
+  readonly closed: Promise<void>;
+}
+
+/**
+ * Create the temp file at `path` and open a write stream on it. `encryptFile`
+ * and `decryptFile` create theirs only here; the synchronous methods do the same
+ * with `openSync(path, 'wx', mode)`.
+ *
+ * `wx` refuses a name that is taken, also by a symbolic link, so data can go
+ * into a new file only. With `flush` the stream calls `fsync` before it closes
+ * the file, and reports a failure of that as an `'error'` event: keep a listener
+ * attached until `closed` has settled.
+ */
+function openTempOutput(path: string, mode: number | undefined): TempOutput {
+  const stream = createWriteStream(path, {
+    ...NO_INHERITED_STREAM_OPTIONS,
+    flags: 'wx',
+    mode,
+    flush: true,
+  });
+  const temp: TempOutput = {
+    path,
+    stream,
+    created: false,
+    fd: -1,
+    closed: new Promise(resolve => {
+      stream.once('close', () => resolve());
+    }),
+  };
+  stream.once('open', fd => {
+    temp.created = true;
+    temp.fd = fd;
+  });
+  return temp;
+}
+
+/**
+ * Give the temp file the permissions of the file it is about to replace (see
+ * {@link modeToKeep}). Call it when everything has been written and, for
+ * decrypted data, authenticated: these permissions may be wider than the ones
+ * the file was created with.
+ */
+async function keepExistingMode(
+  temp: TempOutput,
+  outputPath: string
+): Promise<void> {
+  // An empty write completes when the file is open and all earlier writes are
+  // done. After an empty or a very short body, the open may still be pending.
+  const { stream } = temp;
+  await new Promise<void>((resolve, reject) => {
+    stream.write(Buffer.alloc(0), error => {
+      if (error) {
+        // If the stream failed before this, `error` only says that it is gone.
+        reject(stream.errored ?? error);
+      } else {
+        resolve();
+      }
+    });
+  });
+  const mode = modeToKeep(outputPath, temp.fd);
+  if (mode !== null) {
+    // On the descriptor, never on the path: `chmod` follows a symbolic link
+    // that somebody may have put in the place of the temp file.
+    await promisify(fchmod)(temp.fd, mode);
+  }
+}
+
+/**
+ * Close the temp file and wait until that has happened, so that it is on the
+ * disk before a rename and can be deleted on Windows. Never rejects: a failure
+ * reaches the stream's `'error'` listener, and throwing here could hide an
+ * exception that is already on its way.
+ */
+async function closeTempOutput(temp: TempOutput): Promise<void> {
+  // A destroyed stream is closing already, and `end()` would add an error of its
+  // own.
+  if (!temp.stream.destroyed) {
+    temp.stream.end();
+  }
+  await temp.closed;
+}
+
+/**
  * Tag a thrown value as originating from a user-supplied
  * {@link ProgressCallback}. The caller's identity is preserved when
- * possible (Error instances are mutated in place); non-Error throws are
- * wrapped into a fresh `Error` so we have a place to attach the marker.
+ * possible: an object, whether an Error or not, is marked in place. A value
+ * that cannot be marked (a primitive, a function, an object that cannot be
+ * extended, such as a frozen one) becomes the `cause` of a fresh `Error`, so we
+ * have a place to attach the marker.
  */
 function tagProgressThrow(thrown: unknown): unknown {
   if (thrown !== null && typeof thrown === 'object') {
@@ -243,8 +598,8 @@ export class CryptoManager extends CryptoCore {
    * consumer: `format-core.ts`'s `viewOf` and `core.ts`'s `viewOf` bind
    * `byteOffset`/`byteLength` explicitly, `CryptoCore.decryptBytes` extracts
    * its components with `subarray`, and `secureClear`'s `fill(0)` zeroes only
-   * this view's own range rather than the shared pool. `decryptTextSync` has
-   * always fed the same pooled buffer to the same parsing code.
+   * this view's own range rather than the shared pool. `decryptTextSync` feeds
+   * the same pooled memory to the same parsing code.
    *
    * @param s - the encoded string
    * @returns the decoded bytes (a pooled `Buffer` view for small results)
@@ -306,7 +661,7 @@ export class CryptoManager extends CryptoCore {
    * @param password - User password
    * @param salt - Random salt
    * @param overrides - Optional overrides for Argon2 parameters (used when
-   *   decrypting v1 ciphertexts that embed parameters that differ from this
+   *   decrypting v1 and v3 ciphertexts that embed parameters that differ from this
    *   CryptoManager's configured defaults). Unpoliced; see the security note.
    * @returns Derived key
    * @throws CryptoError if derivation fails
@@ -382,7 +737,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Key derivation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'KEY_DERIVATION_FAILED'
+        'KEY_DERIVATION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -404,7 +760,7 @@ export class CryptoManager extends CryptoCore {
    * @param password - User password
    * @param salt - Random salt
    * @param iterations - Optional iteration count (used when decrypting v1
-   *   ciphertexts that embed an iteration count that differs from the default).
+   *   and v3 ciphertexts that embed an iteration count that differs from the default).
    *   Unpoliced; see the security note.
    * @returns Derived key
    * @throws CryptoError if derivation fails
@@ -457,7 +813,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous key derivation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'SYNC_KEY_DERIVATION_FAILED'
+        'SYNC_KEY_DERIVATION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -512,7 +869,7 @@ export class CryptoManager extends CryptoCore {
    * @param iv - Initialization vector (12 bytes — caller-supplied, MUST be
    *   unique for every call under the same key)
    * @param aadOverride - Optional AAD to use instead of `this.aad`. Used
-   *   internally by the high-level v1 paths to bind the on-disk header
+   *   internally by the high-level methods to bind the on-disk header
    *   bytes to the auth tag (so any header tampering — including in
    *   reserved regions — flips the tag and decryption fails). External
    *   callers SHOULD NOT pass this argument unless they understand the
@@ -570,11 +927,7 @@ export class CryptoManager extends CryptoCore {
     assertGcmPlaintextLimit(data.length, 'DATA_TOO_LARGE_FOR_GCM');
 
     try {
-      const cipher = crypto.createCipheriv(
-        this.algorithm,
-        key,
-        iv
-      ) as crypto.CipherGCM;
+      const cipher = createGcmCipher(key, iv);
       cipher.setAAD(aadOverride ?? this.aad);
 
       let encrypted = cipher.update(data);
@@ -587,7 +940,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'ENCRYPTION_FAILED'
+        'ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -617,8 +971,8 @@ export class CryptoManager extends CryptoCore {
    *   to encrypt)
    * @param tag - Authentication tag (16 bytes — produced by encryption)
    * @param aadOverride - Optional AAD that must equal the AAD used at
-   *   encrypt time. Used internally by the high-level v1 paths to bind
-   *   the v1 header to the auth tag (any header tampering then flips the
+   *   encrypt time. Used internally by the high-level methods to bind
+   *   the header to the auth tag (any header tampering then flips the
    *   tag and decryption fails). External callers SHOULD NOT pass this
    *   argument unless they explicitly used a matching `aadOverride` at
    *   encrypt time. Mismatch surfaces as `DECRYPTION_FAILED`.
@@ -685,23 +1039,17 @@ export class CryptoManager extends CryptoCore {
     assertGcmPlaintextLimit(encryptedData.length, 'DATA_TOO_LARGE_FOR_GCM');
 
     try {
-      const decipher = crypto.createDecipheriv(
-        this.algorithm,
-        key,
-        iv
-      ) as crypto.DecipherGCM;
+      const decipher = createGcmDecipher(key, iv);
       decipher.setAAD(aadOverride ?? this.aad);
       decipher.setAuthTag(tag);
 
-      let decrypted = decipher.update(encryptedData);
-      decrypted = Buffer.concat([decrypted, decipher.final()]);
-
-      return decrypted;
+      return openGcm(decipher, encryptedData);
     } catch (error) {
       throw new CryptoError(
         `Decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'DECRYPTION_FAILED'
+        'DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -709,7 +1057,8 @@ export class CryptoManager extends CryptoCore {
   /**
    * Build a sibling temp-file path for atomic file output. Writers stream to
    * this path and rename to the final `outputPath` only on success; readers
-   * therefore never observe a half-written file at the canonical path.
+   * therefore do not observe a half-written file at the canonical path (except
+   * during the copy that replaces a failed rename on Windows).
    *
    * Using `crypto.randomBytes(8).toString('hex')` yields 64 bits of entropy in
    * the suffix — large enough to make collisions effectively impossible when
@@ -722,16 +1071,15 @@ export class CryptoManager extends CryptoCore {
   }
 
   /**
-   * Open `inputPath` for reading, mapping a missing file to the historical
-   * `CryptoError(FILE_ERROR, 'INPUT_FILE_NOT_FOUND')` contract.
-   *
-   * This is the async counterpart of the open-first pattern `encryptFileSync`
-   * and `decryptFileSync` already use, and it exists for two reasons:
+   * Open `inputPath` for reading, require a regular file, and return the handle
+   * with the file's size. `encryptFile` and `decryptFile` open their input only
+   * here; {@link openInputSync} does the same for the synchronous methods.
    *
    * 1. **No TOCTOU window.** An `existsSync` pre-check followed by a later
    *    open answers a question about a *name* at time T and then acts on
    *    whatever that name resolves to at time T+1. Opening directly asks the
-   *    kernel once and keeps the answer.
+   *    kernel once and keeps the answer; type and size are then read from the
+   *    open handle, so they describe the file that will be read.
    * 2. **One descriptor for the whole operation.** The returned handle serves
    *    every subsequent read — the small positional front-matter/tag reads
    *    AND the body stream, via {@link FileHandle.createReadStream} — so an
@@ -739,9 +1087,10 @@ export class CryptoManager extends CryptoCore {
    *    Previously the body was streamed by re-resolving `inputPath`, which
    *    could land on a different file than the one whose header was parsed.
    *
-   * Any error other than `ENOENT` propagates unchanged (`EACCES`, `EISDIR`,
-   * `ELOOP`, …) so the caller's outer catch wraps it as `FILE_*_FAILED`,
-   * exactly as before.
+   * A missing file is reported as `INPUT_FILE_NOT_FOUND`, one that opens but is
+   * not a regular file as `INPUT_FILE_NOT_REGULAR`. Other errors (`EACCES`,
+   * `ELOOP`, `ENXIO` for a UNIX socket, …) propagate unchanged so the caller's outer catch wraps them as
+   * `FILE_*_FAILED`. Whenever this throws, it has closed what it opened.
    *
    * **Lifecycle contract for callers:** close the returned handle
    * unconditionally in a `finally`. `FileHandle.close()` is idempotent (a
@@ -758,18 +1107,51 @@ export class CryptoManager extends CryptoCore {
    * close failure costs nothing, whereas letting it escape a `finally` would
    * discard already-completed output and mask the exception in flight.
    */
-  private async openInputHandle(inputPath: string): Promise<FileHandle> {
+  private async openInputHandle(
+    inputPath: string
+  ): Promise<{ fileHandle: FileHandle; size: number }> {
+    let fileHandle: FileHandle;
     try {
-      return await fsOpen(inputPath, 'r');
+      fileHandle = await fsOpen(inputPath, inputOpenFlags());
     } catch (openErr) {
-      if ((openErr as Error & { code?: string }).code === 'ENOENT') {
-        throw new CryptoError(
-          `Input file does not exist: ${inputPath}`,
-          CryptoErrorType.FILE_ERROR,
-          'INPUT_FILE_NOT_FOUND'
-        );
+      throw inputOpenError(openErr, inputPath);
+    }
+    try {
+      const stats = await fileHandle.stat();
+      assertRegularFile(stats, inputPath);
+      return { fileHandle, size: stats.size };
+    } catch (error) {
+      try {
+        await fileHandle.close();
+      } catch {
+        // ignore — the reason for the refusal matters, not this
       }
-      throw openErr;
+      throw error;
+    }
+  }
+
+  /**
+   * Synchronous companion to {@link openInputHandle}. The caller closes the
+   * returned descriptor.
+   */
+  private openInputSync(inputPath: string): { fd: number; size: number } {
+    let fd: number;
+    try {
+      fd = openSync(inputPath, inputOpenFlags());
+    } catch (openErr) {
+      throw inputOpenError(openErr, inputPath);
+    }
+    try {
+      const stats = fstatSync(fd);
+      assertRegularFile(stats, inputPath);
+      return { fd, size: stats.size };
+    } catch (error) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore — see openInputHandle
+      }
+      throw error;
     }
   }
 
@@ -779,10 +1161,13 @@ export class CryptoManager extends CryptoCore {
    * **Throw-propagation policy (Option A — "honest abort"):** if the supplied
    * callback throws, the error propagates out of the surrounding file
    * operation and aborts it. The temp file is then cleaned up in the calling
-   * method's `catch` block, leaving `outputPath` untouched (per the atomic
-   * rename contract). The error is wrapped in `CryptoError` only if it is not
-   * already one — application errors thrown from a progress callback come
-   * through unchanged so callers can identify their own throw site.
+   * method's `catch` block, leaving `outputPath` untouched, except when the
+   * callback throws in the final event: that one comes after the rename, so the
+   * new output is already in place. The error is never wrapped in a
+   * `CryptoError`: it comes through unchanged so callers can identify their own
+   * throw site. Only a value that cannot be marked (see
+   * {@link tagProgressThrow}), such as a string or a frozen object, arrives as
+   * the `cause` of a plain `Error`.
    *
    * Rationale: a throwing callback is a caller-side bug. Swallowing it would
    * mask the bug and hand back a "successful" encryption to a caller who
@@ -846,9 +1231,18 @@ export class CryptoManager extends CryptoCore {
    * the standard idiom used by atomic-write helpers (e.g. `write-file-atomic`
    * on npm) and is the right choice for our use case.
    *
-   * If rename fails, we fall back to copy-then-delete to maximize the chance
-   * the operation completes even in adversarial Windows scenarios. The
-   * fallback is non-atomic but only kicks in when the atomic path fails.
+   * If the rename fails on Windows, we fall back to copy-then-delete to
+   * maximize the chance the operation completes when the target is locked
+   * against renaming but not against writing. The fallback is non-atomic but
+   * only kicks in when the atomic path fails.
+   *
+   * On every other platform a failed rename is an error. No lock of that kind
+   * exists there, and a copy would do what the rename was refused: write
+   * through a symbolic link at `outputPath`, or into a file that another user
+   * owns in a sticky directory.
+   *
+   * The rename itself is not synced: after a crash `outputPath` holds either
+   * the previous file or the complete new one, not necessarily the new one.
    */
   private async atomicRename(
     tempPath: string,
@@ -857,6 +1251,9 @@ export class CryptoManager extends CryptoCore {
     try {
       await fsRename(tempPath, outputPath);
     } catch (error) {
+      if (process.platform !== 'win32') {
+        throw error;
+      }
       // Best-effort fallback for adversarial Windows cases (target locked
       // for renaming but not for opening). Copy + delete is non-atomic but
       // strictly better than leaving the temp file behind.
@@ -877,6 +1274,9 @@ export class CryptoManager extends CryptoCore {
     try {
       renameSync(tempPath, outputPath);
     } catch (error) {
+      if (process.platform !== 'win32') {
+        throw error;
+      }
       try {
         copyFileSync(tempPath, outputPath);
         this.safeUnlinkSync(tempPath);
@@ -887,12 +1287,131 @@ export class CryptoManager extends CryptoCore {
   }
 
   /**
+   * Synchronous companion to {@link keepExistingMode} and the `flush` of
+   * {@link openTempOutput}: call it when everything has been written and
+   * authenticated, before the descriptor is closed.
+   */
+  private completeTempSync(fd: number, outputPath: string): void {
+    const mode = modeToKeep(outputPath, fd);
+    if (mode !== null) {
+      fchmodSync(fd, mode);
+    }
+    fsyncSync(fd);
+  }
+
+  /**
+   * Write decrypted bytes to `fd`, then zero them, whether or not the write
+   * succeeds. The tag has not been checked when the first of them arrive.
+   */
+  private writeAndClearSync(fd: number, plaintext: Buffer): void {
+    try {
+      if (plaintext.length > 0) {
+        writeFileSync(fd, plaintext);
+      }
+    } finally {
+      this.secureClear(plaintext);
+    }
+  }
+
+  /**
+   * Turn a newly derived key into what a ciphertext starts with and is encrypted
+   * with: v3 with the `keyCommitment` option, v1 without it. The synchronous and
+   * the file methods all begin here.
+   *
+   * For v3 the derived key is replaced by the encryption key made from it and is
+   * cleared. Assign the returned `key` to the variable that held the derived one,
+   * so that the caller's cleanup covers it. If this throws, that variable still
+   * holds the derived key.
+   *
+   * @returns `front`, everything before the tag or the ciphertext, and the key and
+   *   AAD for AES-GCM
+   */
+  private prepareSeal(
+    kdfId: KdfId,
+    derivedKey: Buffer,
+    salt: Buffer,
+    iv: Buffer
+  ): { key: Buffer; front: Buffer; aad: Buffer } {
+    if (!this.keyCommitment) {
+      // The header is built before anything is encrypted, because it is
+      // authenticated with the data: changing any byte of it, reserved ones
+      // included, makes decryption fail.
+      const header = this.buildHeader(kdfId);
+      return {
+        key: derivedKey,
+        front: Buffer.concat([header, salt, iv]),
+        aad: Buffer.from(this.aadForV1(header)),
+      };
+    }
+    const header = this.buildHeader(kdfId, FORMAT_VERSION_COMMITTED);
+    const commitment = hmacSha256Sync(
+      derivedKey,
+      this.commitmentInput(header, salt, iv)
+    );
+    const front = Buffer.concat([header, salt, iv, commitment]);
+    const aad = Buffer.from(this.aadForV3(header));
+    // Last: nothing below can fail and leave the new key behind.
+    const encryptionKey = hmacSha256Sync(derivedKey, V3_ENCRYPTION_KEY_INFO);
+    this.secureClear(derivedKey);
+    return { key: encryptionKey, front, aad };
+  }
+
+  /**
+   * Counterpart of {@link prepareSeal}, with the same rule for the returned `key`.
+   * For v3 it checks the commitment, so call it before a decipher or an output
+   * file exists: a key that does not fit must not get that far.
+   *
+   * @param front - the ciphertext from its first byte to at least the end of the
+   *   IV, or of the commitment in v3, exactly as it was read. The header is
+   *   authenticated from here: written anew, it would hide a changed reserved byte.
+   * @param headerLength - 0 for v0, which has no header
+   * @throws CryptoError {@link authenticationFailed} if the commitment of a v3
+   *   ciphertext was not made with this key
+   */
+  private prepareOpen(
+    format: CiphertextFormat,
+    derivedKey: Buffer,
+    front: Buffer,
+    headerLength: number
+  ): { key: Buffer; aad: Buffer } {
+    const header = front.subarray(0, headerLength);
+    if (format !== 'v3') {
+      return {
+        key: derivedKey,
+        aad: Buffer.from(format === 'v0' ? this.aad : this.aadForV1(header)),
+      };
+    }
+    const ivStart = headerLength + this.saltLength;
+    const commitmentStart = ivStart + this.ivLength;
+    const committed = hmacSha256VerifySync(
+      derivedKey,
+      this.commitmentInput(
+        header,
+        front.subarray(headerLength, ivStart),
+        front.subarray(ivStart, commitmentStart)
+      ),
+      front.subarray(commitmentStart, commitmentStart + COMMITMENT_LENGTH)
+    );
+    if (!committed) {
+      throw authenticationFailed();
+    }
+    const aad = Buffer.from(this.aadForV3(header));
+    // Last, as in `prepareSeal`.
+    const encryptionKey = hmacSha256Sync(derivedKey, V3_ENCRYPTION_KEY_INFO);
+    this.secureClear(derivedKey);
+    return { key: encryptionKey, aad };
+  }
+
+  /**
    * Encrypt text with password (synchronous version)
    * @param text - Text to encrypt (the empty string `''` is accepted and
    *   produces a valid authenticated ciphertext; only `null` and `undefined`
    *   are rejected)
-   * @param password - Encryption password (optional if default passphrase is set)
-   * @returns Base64url encoded encrypted data (v1 format)
+   * @param password - Encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
+   * @returns Base64url encoded encrypted data (v1 format, or v3 with the
+   *   `keyCommitment` option)
    * @throws CryptoError if encryption fails
    */
   public encryptTextSync(text: string, password?: string): string {
@@ -904,15 +1423,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Validate password strength
     if (!this.validatePassword(finalPassword)) {
@@ -934,25 +1445,19 @@ export class CryptoManager extends CryptoCore {
 
       // Derive key from password (synchronous)
       key = this.deriveKeySync(finalPassword, salt);
+      const sealing = this.prepareSeal(KDF_ID_PBKDF2_SHA256, key, salt, iv);
+      key = sealing.key;
 
-      // Build v1 header for sync (PBKDF2 KDF identifier). Built BEFORE
-      // encryption so we can include its on-disk bytes in the AAD — see
-      // encryptText for the full rationale on header-binding.
-      const header = this.buildHeader(KDF_ID_PBKDF2_SHA256);
-
-      // Encrypt the text with header-bound AAD.
       textBuffer = Buffer.from(text, 'utf8');
       const { encrypted, tag } = this.encryptData(
         textBuffer,
         key,
         iv,
-        // `aadForV1` returns a `Uint8Array` (isomorphic core); `encryptData`
-        // keeps its public `Buffer.isBuffer(aadOverride)` guard, so wrap it.
-        Buffer.from(this.aadForV1(header))
+        sealing.aad
       );
 
-      // Combine: header + salt + iv + tag + encrypted data
-      const combined = Buffer.concat([header, salt, iv, tag, encrypted]);
+      // Combine: header + salt + iv (+ commitment in v3) + tag + encrypted data
+      const combined = Buffer.concat([sealing.front, tag, encrypted]);
 
       // Encode to base64url FIRST so we still have the bytes available, then
       // scrub every Buffer-backed view onto sensitive material. See the
@@ -979,17 +1484,23 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous text encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'SYNC_TEXT_ENCRYPTION_FAILED'
+        'SYNC_TEXT_ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
 
   /**
    * Decrypt text with password (synchronous version)
-   * @param encryptedText - Base64url encoded encrypted text (v0 or v1 format)
-   * @param password - Decryption password (optional if default passphrase is set)
+   * @param encryptedText - Base64url encoded encrypted text (v0, v1 or v3 format)
+   * @param password - Decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns Decrypted text
-   * @throws CryptoError if decryption fails
+   * @throws CryptoError if decryption fails, or, with `strictEncoding`, if the
+   *   string is not canonical base64url (`INVALID_BASE64URL`)
+   * @throws CryptoError `INVALID_INPUT` / `KEY_COMMITMENT_REQUIRED` if
+   *   `requireKeyCommitment` is on and the text is not v3, as in `decryptBytes`
    */
   public decryptTextSync(encryptedText: string, password?: string): string {
     if (!encryptedText || typeof encryptedText !== 'string') {
@@ -1000,38 +1511,36 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     let key: Buffer | null = null;
     // Hoisted so the catch block can scrub the decrypted buffer if the
     // operation fails in the narrow window after decryptData returns.
     let decrypted: Buffer | null = null;
+    // Hoisted for the same reason, as in `decryptText`.
+    let combined: Buffer | null = null;
     try {
-      // Decode base64url
-      const combined = Buffer.from(encryptedText, 'base64url');
+      // Decoded as in `decryptText`, `strictEncoding` included. The result is
+      // wrapped as a view of the same memory, because the Node header helpers
+      // below take only a `Buffer`; clearing `combined` clears both.
+      const decoded = this.decodeEncryptedText(encryptedText);
+      combined = Buffer.from(
+        decoded.buffer,
+        decoded.byteOffset,
+        decoded.byteLength
+      );
 
-      // Detect format version (v1 magic vs legacy v0).
-      // For v1 ciphertexts, the iteration count is read from the header.
-      // For v0 ciphertexts (no header), fall back to the configured legacy
+      // Detect the format (a header with v1 or v3 in it, or legacy v0).
+      // With a header, the iteration count is read from it. For v0
+      // ciphertexts (no header), fall back to the configured legacy
       // value (defaults to 100000 — what every old sync ciphertext used).
+      let format: CiphertextFormat = 'v0';
       let bodyOffset: number;
       let pbkdf2Iterations: number = this.legacyPbkdf2Iterations;
       // Non-null exactly when the KDF parameters came from a header, which is
       // the only case the decrypt cost policy applies to. The legacy v0
       // fallback leaves it null and derives from trusted instance config.
       let headerKdfParams: KdfHeaderParams | null = null;
-      // For v1 ciphertexts, capture on-disk header bytes verbatim for AAD
-      // binding (see decryptText for the deeper rationale on why
-      // re-serialising would defeat the purpose).
-      let headerForAad: Buffer | null = null;
 
       if (hasMagic(combined)) {
         // See decryptText for the full magic-collision recovery rationale.
@@ -1040,13 +1549,15 @@ export class CryptoManager extends CryptoCore {
         // needed in the catch block.
         try {
           const parsed = parseHeader(combined);
+          const bodyFormat = this.bodyFormatOf(parsed);
           this.assertKdfMatches(parsed, KDF_ID_PBKDF2_SHA256);
           headerKdfParams = parsed.params;
           if (parsed.params.kind === 'pbkdf2-sha256') {
             pbkdf2Iterations = parsed.params.iterations;
           }
           bodyOffset = parsed.headerLen;
-          headerForAad = combined.subarray(0, parsed.headerLen);
+          // Last, so that no failure above leaves it set for the v0 retry.
+          format = bodyFormat;
         } catch (headerParseErr) {
           if (this.legacyMode !== 'auto') {
             throw headerParseErr;
@@ -1057,7 +1568,7 @@ export class CryptoManager extends CryptoCore {
           ) {
             throw headerParseErr;
           }
-          // auto: v0 fallback — headerForAad stays null;
+          // auto: v0 fallback — format stays 'v0';
           // pbkdf2Iterations stays at this.legacyPbkdf2Iterations.
           bodyOffset = 0;
         }
@@ -1065,6 +1576,10 @@ export class CryptoManager extends CryptoCore {
         this.enforceLegacyMode();
         bodyOffset = 0;
       }
+
+      // The format is settled on every branch above. Outside the try/catch, as
+      // the cost policy below and for the same reason.
+      this.assertCommitmentPolicy(format);
 
       // Refuse a header demanding more KDF work than this manager accepts,
       // before deriving a key. Nothing has been allocated beyond the decoded
@@ -1090,7 +1605,9 @@ export class CryptoManager extends CryptoCore {
       }
 
       // Validate minimum size
-      const minBodySize = this.saltLength + this.ivLength + this.tagLength;
+      const commitmentLength = format === 'v3' ? COMMITMENT_LENGTH : 0;
+      const minBodySize =
+        this.saltLength + this.ivLength + commitmentLength + this.tagLength;
       if (combined.length < bodyOffset + minBodySize) {
         throw new CryptoError(
           'Encrypted data is too small to be valid',
@@ -1104,11 +1621,12 @@ export class CryptoManager extends CryptoCore {
       // zeroes salt/iv/tag/encrypted in one go.
       const saltStart = bodyOffset;
       const ivStart = saltStart + this.saltLength;
-      const tagStart = ivStart + this.ivLength;
+      const ivEnd = ivStart + this.ivLength;
+      const tagStart = ivEnd + commitmentLength;
       const dataStart = tagStart + this.tagLength;
 
       const salt = combined.subarray(saltStart, ivStart);
-      const iv = combined.subarray(ivStart, tagStart);
+      const iv = combined.subarray(ivStart, ivEnd);
       const tag = combined.subarray(tagStart, dataStart);
       const encrypted = combined.subarray(dataStart);
 
@@ -1120,15 +1638,13 @@ export class CryptoManager extends CryptoCore {
         throw this.remapKdfErrorForDecryption(err);
       }
 
-      // Decrypt the data with the matching AAD (header-bound for v1,
-      // `this.aad`-only for v0).
-      // `this.aad` / `aadForV1` return `Uint8Array` (isomorphic core);
-      // `decryptData` keeps its public `Buffer.isBuffer(aadOverride)` guard,
-      // so wrap the chosen AAD in a Buffer.
-      const aad = Buffer.from(
-        headerForAad === null ? this.aad : this.aadForV1(headerForAad)
-      );
-      decrypted = this.decryptData(encrypted, key, iv, tag, aad);
+      const opening = this.prepareOpen(format, key, combined, bodyOffset);
+      key = opening.key;
+      try {
+        decrypted = this.decryptData(encrypted, key, iv, tag, opening.aad);
+      } catch (error) {
+        throw format === 'v3' ? authenticationFailed() : error;
+      }
       const result = decrypted.toString('utf8');
 
       // Clear sensitive data from memory. `combined` is cleared *after*
@@ -1146,6 +1662,9 @@ export class CryptoManager extends CryptoCore {
       if (decrypted !== null) {
         this.secureClear(decrypted);
       }
+      if (combined !== null) {
+        this.secureClear(combined);
+      }
       if (key !== null) {
         this.secureClear(key);
       }
@@ -1155,28 +1674,37 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous text decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'SYNC_TEXT_DECRYPTION_FAILED'
+        'SYNC_TEXT_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
 
   /**
-   * Encrypt file with password (streaming for large files). Produces v1 format.
+   * Encrypt file with password (streaming for large files). Produces v1 format,
+   * or v3 with the `keyCommitment` option.
    *
    * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`)
    * and atomically renamed to `outputPath` only on success. Readers of
-   * `outputPath` therefore never observe a half-written ciphertext, and any
-   * failure mid-stream leaves no file at the canonical destination.
+   * `outputPath` therefore do not observe a half-written ciphertext (on Windows,
+   * if the rename fails, the data is copied instead, which is not atomic), and a
+   * failure before the rename leaves `outputPath` as it was. Both paths are used
+   * as given: nothing here calls `validatePath`. The temp
+   * file is flushed to the disk before the rename. A new output follows the
+   * umask; one that replaces a regular file of the same user keeps that file's
+   * permissions.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before any plaintext is read, then
-   * once per ciphertext stream chunk with `(bytesProcessed, totalBytes)`
+   * once per chunk read from the input with `(bytesProcessed, totalBytes)`
    * (where `bytesProcessed` is the cumulative count of plaintext bytes
    * consumed from the input file), and finally once with
-   * `(totalBytes, totalBytes)` after the body has been fully consumed.
+   * `(totalBytes, totalBytes)` after the rename to `outputPath`.
    * `totalBytes` equals the input file size in bytes. If the callback
    * throws, the throw aborts the encryption — the temp file is cleaned up
-   * and the error propagates to the caller. See {@link ProgressCallback}.
+   * and the error propagates to the caller. A throw in the last call,
+   * made after the rename, propagates too, but the new output is then already
+   * in place. See {@link ProgressCallback}.
    *
    * @example
    * ```typescript
@@ -1193,9 +1721,19 @@ export class CryptoManager extends CryptoCore {
    *
    * @param inputPath - Input file path
    * @param outputPath - Output file path
-   * @param password - Encryption password (optional if default passphrase is set)
-   * @param progress - Optional progress callback. Throws propagate and abort.
+   * @param password - Encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
+   * @param progress - Optional progress callback. A throw propagates; see
+   *   "Progress reporting" above.
    * @throws CryptoError if encryption fails
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
+   *   can be opened but is not a regular file: a device, a named pipe, a
+   *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_CHANGED` if the file turns
+   *   out longer or shorter than it was when it was opened, or its size was
+   *   reported incorrectly. A change that keeps the size is not noticed: to
+   *   encrypt a file that others may write to, encrypt a private copy.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   plaintext exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D section
    *   5.2.1.1). There is no opt-out; past that bound AES-GCM's block counter
@@ -1220,15 +1758,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Validate password strength
     if (!this.validatePassword(finalPassword)) {
@@ -1239,7 +1769,8 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    let tempPath: string | null = null;
+    // Set when the temp file is opened, cleared when it has become the output.
+    let temp: TempOutput | null = null;
     let key: Buffer | null = null;
 
     // Assigned from the input handle's own `stat()` below; read again after
@@ -1247,17 +1778,17 @@ export class CryptoManager extends CryptoCore {
     let totalBytes: number;
 
     try {
-      // Open the input exactly once. ENOENT becomes the historical
-      // INPUT_FILE_NOT_FOUND error; anything else falls through to the outer
-      // catch. This replaces the old `existsSync` pre-check (a TOCTOU window)
-      // and is the same descriptor the body stream reads from below.
-      const fileHandle = await this.openInputHandle(inputPath);
+      // Open the input exactly once; this is the same descriptor the body
+      // stream reads from below. A missing file and anything that is not a
+      // regular file are refused here, before any other work.
+      const { fileHandle, size } = await this.openInputHandle(inputPath);
 
       try {
-        // Size comes from the OPEN handle, not a second name lookup: same
-        // inode, no intervening rename/replace. The progress callback then
-        // receives a stable `totalBytes` for every event.
-        totalBytes = (await fileHandle.stat()).size;
+        // Taken from the OPEN handle, not a second name lookup: same inode, no
+        // intervening rename/replace. The progress callback then receives a
+        // stable `totalBytes` for every event, and `sizeGuard` below holds the
+        // body to it.
+        totalBytes = size;
 
         // Refuse an oversized input the moment its size is known — before the
         // output directory is created, before the temp path is built, before
@@ -1270,18 +1801,19 @@ export class CryptoManager extends CryptoCore {
         const outputDir = dirname(outputPath);
         if (!existsSync(outputDir)) {
           try {
-            await mkdir(outputDir, { recursive: true });
+            await mkdir(outputDir, { recursive: true, mode: undefined });
           } catch (dirError) {
             throw new CryptoError(
               `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
               CryptoErrorType.FILE_ERROR,
-              'OUTPUT_DIR_CREATION_FAILED'
+              'OUTPUT_DIR_CREATION_FAILED',
+              { cause: dirError }
             );
           }
         }
 
         // Allocate a sibling temp path; we only rename to outputPath on success.
-        tempPath = this.buildTempOutputPath(outputPath);
+        const tempPath = this.buildTempOutputPath(outputPath);
 
         // Generate salt and IV
         const salt = this.generateSecureRandom(this.saltLength);
@@ -1289,9 +1821,8 @@ export class CryptoManager extends CryptoCore {
 
         // Derive key from password
         key = await this.deriveKey(finalPassword, salt);
-
-        // Build v1 header for the Argon2id KDF used by async file encryption.
-        const versionHeader = this.buildHeader(KDF_ID_ARGON2ID);
+        const sealing = this.prepareSeal(KDF_ID_ARGON2ID, key, salt, iv);
+        key = sealing.key;
 
         // Emit an initial 0/total event so callers can prime UI even on
         // empty files (where the data event never fires). We invoke this
@@ -1302,18 +1833,12 @@ export class CryptoManager extends CryptoCore {
         // behind.
         this.invokeProgress(progress, 0, totalBytes);
 
-        // Create encryption transform stream. AAD binds the on-disk v1
-        // header bytes so any tampering with the header (including
-        // reserved-byte regions) flips the GCM tag and decryption fails.
-        const cipher = crypto.createCipheriv(
-          this.algorithm,
-          key,
-          iv
-        ) as crypto.CipherGCM;
-        cipher.setAAD(this.aadForV1(versionHeader));
+        const cipher = createGcmCipher(key, iv);
+        cipher.setAAD(sealing.aad);
 
         // Open the temp output file once and stream everything through it.
-        const outputStream = createWriteStream(tempPath, { flags: 'w' });
+        temp = openTempOutput(tempPath, undefined);
+        const outputStream = temp.stream;
 
         // Persistent stream-error guard for the lifetime of this operation.
         // Records the first stream 'error' event so subsequent writeChunk
@@ -1334,7 +1859,7 @@ export class CryptoManager extends CryptoCore {
         outputStream.on('error', onStreamError);
 
         // Helper to await a single write that may apply backpressure. We need
-        // this for the upfront [v1 header][salt][iv] prefix and for the
+        // this for the front ([header][salt][iv], in v3 the commitment) and for the
         // trailing auth tag — pipeline() handles the body for us but it
         // doesn't know about these out-of-band writes.
         //
@@ -1397,12 +1922,17 @@ export class CryptoManager extends CryptoCore {
           });
 
         try {
-          // Header: [v1 header][salt][iv]
-          await writeChunk(Buffer.concat([versionHeader, salt, iv]));
+          await writeChunk(sealing.front);
 
-          // Body: stream input -> cipher -> output. The cipher is a Transform,
-          // so pipeline() handles backpressure and will reject if any stage
-          // errors out, leaving the temp file truncated (we delete it below).
+          // Body: stream input -> size guard -> cipher -> output. Guard and
+          // cipher are Transforms, so pipeline() handles backpressure and will
+          // reject if any stage errors out, leaving the temp file truncated (we
+          // delete it below).
+          //
+          // The read stream has no end: it reads until the file does. The guard
+          // is what keeps a file that grew, or whose size was wrong, from going
+          // past the size checked against the AES-GCM bound, and what notices
+          // one that shrank.
           //
           // The stream reads from the handle we already opened, so the bytes
           // encrypted are the bytes of the inode we stat'd — a second
@@ -1411,14 +1941,15 @@ export class CryptoManager extends CryptoCore {
           // a bare `createReadStream()` reads from the handle's CURRENT
           // position, so any non-positional read added above this line in
           // future would silently truncate the plaintext.
-          const inputStream = fileHandle.createReadStream({ start: 0 });
+          const inputStream = fileHandle.createReadStream({
+            ...NO_INHERITED_STREAM_OPTIONS,
+            start: 0,
+          });
 
           // Attach the progress listener BEFORE pipeline() so we never miss a
           // chunk. We accumulate `chunk.length` from the readable side
-          // (plaintext bytes consumed); the cipher's output size differs from
-          // the input due to GCM block padding, but reporting plaintext
-          // progress is what callers expect ("how much of MY file have you
-          // processed").
+          // (plaintext bytes consumed), because that is what callers expect
+          // ("how much of MY file have you processed").
           let bytesProcessed = 0;
           let progressError: unknown = undefined;
           if (progress !== undefined) {
@@ -1435,6 +1966,11 @@ export class CryptoManager extends CryptoCore {
                   ? Buffer.byteLength(chunk)
                   : chunk.length;
               bytesProcessed += len;
+              // A chunk past the measured size is about to be refused by the
+              // guard, so it is not progress.
+              if (bytesProcessed > totalBytes) {
+                return;
+              }
               // If the callback throws, capture the error and destroy the
               // input stream. pipeline() then rejects with the destroy
               // reason, the cipher and output stream are torn down, and the
@@ -1446,40 +1982,41 @@ export class CryptoManager extends CryptoCore {
                 progress(bytesProcessed, totalBytes);
               } catch (err) {
                 progressError = tagProgressThrow(err);
-                inputStream.destroy(
-                  err instanceof Error ? err : new Error(String(err))
-                );
+                // Only stops the pipeline; the catch below throws
+                // `progressError` instead. `err` can be any value, also one
+                // that cannot be turned into a string, so leave it alone.
+                inputStream.destroy(new Error('Progress callback threw'));
               }
             });
           }
 
           try {
-            await pipeline(inputStream, cipher, outputStream, { end: false });
+            await pipeline(
+              inputStream,
+              sizeGuard(totalBytes, inputPath),
+              cipher,
+              outputStream,
+              { end: false, signal: undefined }
+            );
           } catch (pipelineError) {
-            // If the pipeline rejection was triggered by our destroy() call
-            // above, surface the original callback throw rather than the
-            // (less informative) "stream destroyed" wrapper.
+            // If the callback threw, surface that: not the placeholder given
+            // to destroy() above, nor an error that came at the same moment.
             if (progressError !== undefined) {
               throw progressError;
             }
             throw pipelineError;
           }
+          assertStreamDrained(cipher);
 
           // Trailing auth tag.
           await writeChunk(cipher.getAuthTag());
+
+          await keepExistingMode(temp, outputPath);
         } finally {
           // Close without rejecting — a close/flush error is captured by
-          // onStreamError and re-thrown below. Rejecting here would mask an
-          // in-flight error (a throw in `finally` replaces the current
-          // exception). Skip end() on an already-destroyed stream to avoid
-          // ERR_STREAM_DESTROYED; with the persistent 'error' listener
-          // attached, end(cb) still fires its callback on a failed-open
-          // stream, so this path neither hangs nor crashes the process.
-          if (!outputStream.destroyed) {
-            await new Promise<void>(resolve => {
-              outputStream.end(() => resolve());
-            });
-          }
+          // onStreamError and re-thrown below. The listener has to stay until
+          // then: the flush runs after the stream has finished writing.
+          await closeTempOutput(temp);
           // Remove the persistent error listener now that the stream is
           // closed — prevents a dangling reference on the (now-closed)
           // stream object.
@@ -1487,8 +2024,8 @@ export class CryptoManager extends CryptoCore {
         }
 
         // Surface any stream error captured by onStreamError that was not
-        // already thrown by writeChunk or pipeline (belt-and-suspenders;
-        // on the success path streamError is null — no-op).
+        // already thrown by writeChunk or pipeline, such as a failed fsync
+        // (on the success path streamError is null — no-op).
         if (streamError !== null) {
           throw streamError;
         }
@@ -1501,8 +2038,8 @@ export class CryptoManager extends CryptoCore {
         // would instead LEAK the descriptor in the case where a stream is
         // constructed but never consumed or destroyed: `autoClose` only fires
         // on `end`/`error`, and neither happens then. Every early throw above
-        // — a failed `stat()`, OUTPUT_DIR_CREATION_FAILED, a KDF failure, a
-        // throwing progress callback — lands here too.
+        // — DATA_TOO_LARGE_FOR_GCM, OUTPUT_DIR_CREATION_FAILED, a KDF failure,
+        // a throwing progress callback — lands here too.
         //
         // Best-effort, exactly like `closeSync(inputFd)` in `encryptFileSync`:
         // the input is read-only and, on the success path, every byte has
@@ -1519,13 +2056,13 @@ export class CryptoManager extends CryptoCore {
       }
 
       // Atomically promote the temp file to the final output path.
-      await this.atomicRename(tempPath, outputPath);
-      tempPath = null;
+      await this.atomicRename(temp.path, outputPath);
+      temp = null;
 
       // Final progress event: every byte of plaintext has now been encrypted,
-      // authenticated, written, and fsync'd-via-rename to outputPath. We
-      // emit this AFTER the rename so callers seeing 100% know the canonical
-      // destination is fully populated.
+      // authenticated, written and fsync'd, and the file has been renamed to
+      // outputPath. We emit this AFTER the rename so callers seeing 100% know
+      // the canonical destination is fully populated.
       this.invokeProgress(progress, totalBytes, totalBytes);
 
       // Clear sensitive data
@@ -1534,12 +2071,13 @@ export class CryptoManager extends CryptoCore {
       if (key !== null) {
         this.secureClear(key);
       }
-      // Clean up the temp file if we created one. Never touch the final
-      // outputPath: it either already existed before this call (and is
-      // therefore the caller's pre-existing data, which we must not delete)
-      // or it was never created (because rename failed before completion).
-      if (tempPath !== null) {
-        await this.safeUnlink(tempPath);
+      // Clean up the temp file if we created one (a file that was already there
+      // under its name is not ours). Never touch the final outputPath: before
+      // the rename it is what the caller had there, or nothing; after it (the
+      // last progress call threw) it is the complete new output. Only a
+      // Windows copy fallback that failed halfway leaves something else.
+      if (temp !== null && temp.created) {
+        await this.safeUnlink(temp.path);
       }
 
       if (error instanceof CryptoError) {
@@ -1555,33 +2093,44 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `File encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'FILE_ENCRYPTION_FAILED'
+        'FILE_ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
 
   /**
-   * Decrypt file with password (streaming for large files). Accepts both
-   * v1 (preferred) and legacy v0 (subject to `legacyMode`) ciphertext files.
+   * Decrypt file with password (streaming for large files). Accepts v1, v3 and
+   * legacy v0 (subject to `legacyMode`) ciphertext files, and only v3 with the
+   * `requireKeyCommitment` option.
    *
-   * Reads only the small metadata regions (header, salt, IV, trailing tag)
-   * eagerly via direct file-handle reads, then streams the body of the
+   * Reads only the small metadata regions (header, salt, IV, in v3 the
+   * commitment, trailing tag) eagerly via direct file-handle reads, then streams the body of the
    * ciphertext through a `Decipher` to a sibling temp file. On successful
    * `decipher.final()` (which authenticates the GCM tag), the temp file is
-   * atomically renamed to `outputPath`. The full ciphertext is never held in
-   * memory at once, so this works for arbitrarily large files.
+   * renamed to `outputPath` (see `encryptFile` for how Windows differs). The
+   * full ciphertext is never held in memory at once, so this works for arbitrarily large files.
+   *
+   * **Permissions (POSIX):** the temp file and a new output are readable by
+   * their owner only (at most `0600`). An output that replaces a
+   * regular file of the same user takes over that file's permissions, once the
+   * tag has been verified. The temp file is flushed to the disk before the
+   * rename.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before the body stream starts, then
    * once per body chunk with `(bytesProcessed, totalBytes)` (where
    * `bytesProcessed` is the cumulative count of CIPHERTEXT bytes consumed
-   * from the input file — i.e. the front-matter offset plus the body bytes
-   * fed through the decipher), and finally once with
+   * from the input file — i.e. the front matter and the trailing tag plus the
+   * body bytes fed through the decipher), and finally once with
    * `(totalBytes, totalBytes)` after authentication and rename succeed.
    * `totalBytes` equals the input ciphertext file size in bytes (including
-   * the v1 header / salt / iv / auth tag overhead). If the callback throws,
+   * the header / salt / iv / auth tag overhead, and in v3 the commitment). If
+   * the callback throws,
    * the throw aborts decryption — the temp file is cleaned up and the
-   * error propagates to the caller. See {@link ProgressCallback}.
+   * error propagates to the caller. A throw in the last call, made after the
+   * rename, propagates too, but the new output is then already in place. See
+   * {@link ProgressCallback}.
    *
    * @example
    * ```typescript
@@ -1597,9 +2146,20 @@ export class CryptoManager extends CryptoCore {
    *
    * @param inputPath - Input file path
    * @param outputPath - Output file path
-   * @param password - Decryption password (optional if default passphrase is set)
-   * @param progress - Optional progress callback. Throws propagate and abort.
-   * @throws CryptoError if decryption fails
+   * @param password - Decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
+   * @param progress - Optional progress callback. A throw propagates; see
+   *   "Progress reporting" above.
+   * @throws CryptoError if decryption fails. A v3 file that cannot be
+   *   authenticated gives `DECRYPTION_FAILED`, whether the password is wrong or
+   *   the file was changed.
+   * @throws CryptoError `INVALID_INPUT` / `KEY_COMMITMENT_REQUIRED` if
+   *   `requireKeyCommitment` is on and the file is not v3, as in `decryptBytes`.
+   *   Checked before any key derivation and before a temp file exists.
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
+   *   can be opened but is not a regular file: a device, a named pipe, a
+   *   directory. Checked before any key derivation.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   ciphertext body exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1) — such a body could only come from a counter-wrapped,
@@ -1624,17 +2184,10 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
-    let tempPath: string | null = null;
+    // Set when the temp file is opened, cleared when it has become the output.
+    let temp: TempOutput | null = null;
     let key: Buffer | null = null;
 
     // All assigned inside the input-handle block below and read after it has
@@ -1645,20 +2198,17 @@ export class CryptoManager extends CryptoCore {
     let tag: Buffer;
 
     try {
-      // Open the input exactly once, up front. ENOENT becomes the historical
-      // INPUT_FILE_NOT_FOUND error; anything else falls through to the outer
-      // catch. This replaces the old `existsSync` pre-check (a TOCTOU window)
-      // AND the second `createReadStream(inputPath)` that used to re-resolve
-      // the name for the body: every read below — the front matter, the
-      // trailing tag, and the ciphertext body — is served from THIS handle,
-      // so the bytes authenticated are the bytes of the inode whose header
-      // was parsed.
+      // Open the input exactly once, up front. Every read below — the front
+      // matter, the trailing tag, and the ciphertext body — is served from
+      // THIS handle, so the bytes authenticated are the bytes of the inode
+      // whose header was parsed.
       //
-      // Opening before the output directory is created preserves the previous
-      // failure ordering: a missing input still aborts without creating any
-      // directory.
-      const fileHandle = await this.openInputHandle(inputPath);
+      // This comes before the output directory is created, so an input that is
+      // missing or not a regular file aborts without creating any directory.
+      const { fileHandle, size } = await this.openInputHandle(inputPath);
+      totalSize = size;
 
+      let format: CiphertextFormat = 'v0';
       let formatHeaderLen: number;
       // Non-null exactly when the KDF parameters came from a header, which is
       // the only case the decrypt cost policy applies to. The legacy v0
@@ -1667,38 +2217,33 @@ export class CryptoManager extends CryptoCore {
       let argonOverrides:
         | { memoryCost: number; timeCost: number; parallelism: number }
         | undefined;
-      // For v1 ciphertexts, capture the on-disk header bytes verbatim so we
-      // can include them in the AES-GCM AAD. Re-serialising via packHeader
-      // would zero-fill reserved regions, hiding any tampering — see
-      // decryptText for the full rationale.
-      let headerForAad: Buffer | null = null;
       try {
         // Ensure output directory exists
         const outputDir = dirname(outputPath);
         if (!existsSync(outputDir)) {
           try {
-            await mkdir(outputDir, { recursive: true });
+            await mkdir(outputDir, { recursive: true, mode: undefined });
           } catch (dirError) {
             throw new CryptoError(
               `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
               CryptoErrorType.FILE_ERROR,
-              'OUTPUT_DIR_CREATION_FAILED'
+              'OUTPUT_DIR_CREATION_FAILED',
+              { cause: dirError }
             );
           }
         }
 
-        // Read just the metadata regions of the file (header + salt + iv at
-        // the front, auth tag at the back) without loading the body.
-        const stat = await fileHandle.stat();
-        totalSize = stat.size;
+        // Read just the metadata regions of the file (header + salt + iv, in v3
+        // also the commitment, at the front, auth tag at the back) without
+        // loading the body.
 
         // Step 1: peek at the first MAGIC_LENGTH bytes to determine format.
         // We then read whatever else we need based on format version. To
         // reduce syscalls, just read the largest possible front-matter in
-        // one shot (v1 header + salt + iv = HEADER_LENGTH + saltLength +
-        // ivLength) when the file is large enough, otherwise read what's
-        // available and detect short files.
-        const maxFrontLen = HEADER_LENGTH + this.saltLength + this.ivLength;
+        // one shot (that of v3, 98 bytes) when the file is large enough,
+        // otherwise read what's available and detect short files.
+        const maxFrontLen =
+          HEADER_LENGTH + this.saltLength + this.ivLength + COMMITMENT_LENGTH;
         const frontReadLen = Math.min(maxFrontLen, totalSize);
         const front = Buffer.alloc(frontReadLen);
         if (frontReadLen > 0) {
@@ -1722,12 +2267,13 @@ export class CryptoManager extends CryptoCore {
           try {
             if (front.length < HEADER_LENGTH) {
               throw new CryptoError(
-                'File is too small to contain a valid v1 header',
+                'File is too small to contain a valid header',
                 CryptoErrorType.INVALID_INPUT,
                 'INVALID_ENCRYPTED_FILE_SIZE'
               );
             }
             const parsed = parseHeader(front);
+            const bodyFormat = this.bodyFormatOf(parsed);
             this.assertKdfMatches(parsed, KDF_ID_ARGON2ID);
             headerKdfParams = parsed.params;
             if (parsed.params.kind === 'argon2id') {
@@ -1738,10 +2284,8 @@ export class CryptoManager extends CryptoCore {
               };
             }
             formatHeaderLen = parsed.headerLen;
-            // Copy the on-disk header bytes into a fresh Buffer (rather than
-            // a subarray) so the AAD reference outlives any later
-            // mutation/scrub of `front`.
-            headerForAad = Buffer.from(front.subarray(0, formatHeaderLen));
+            // Last, so that no failure above leaves it set for the v0 retry.
+            format = bodyFormat;
           } catch (headerParseErr) {
             if (this.legacyMode !== 'auto') {
               throw headerParseErr;
@@ -1752,7 +2296,7 @@ export class CryptoManager extends CryptoCore {
             ) {
               throw headerParseErr;
             }
-            // auto: v0 fallback — headerForAad stays null;
+            // auto: v0 fallback — format stays 'v0';
             // argonOverrides stays undefined.
             formatHeaderLen = 0;
           }
@@ -1760,6 +2304,10 @@ export class CryptoManager extends CryptoCore {
           this.enforceLegacyMode();
           formatHeaderLen = 0;
         }
+
+        // The format is settled on every branch above. Outside the try/catch,
+        // as the cost policy below and for the same reason.
+        this.assertCommitmentPolicy(format);
 
         // Refuse a header demanding more KDF work than this manager accepts,
         // before deriving a key and before any temp file exists. Note what does
@@ -1785,10 +2333,11 @@ export class CryptoManager extends CryptoCore {
           this.assertFallbackKdfMeetsFloor(KDF_ID_ARGON2ID);
         }
 
-        // Validate the file is at least large enough for the salt+iv+tag
-        // metadata after the (possibly absent) format header.
-        const minSize =
-          formatHeaderLen + this.saltLength + this.ivLength + this.tagLength;
+        // Validate the file is at least large enough for the metadata before
+        // and after the body.
+        const ivEnd = formatHeaderLen + this.saltLength + this.ivLength;
+        const bodyStart = ivEnd + (format === 'v3' ? COMMITMENT_LENGTH : 0);
+        const minSize = bodyStart + this.tagLength;
         if (totalSize < minSize) {
           throw new CryptoError(
             'File is too small to be a valid encrypted file',
@@ -1804,10 +2353,7 @@ export class CryptoManager extends CryptoCore {
           front.subarray(formatHeaderLen, formatHeaderLen + this.saltLength)
         );
         iv = Buffer.from(
-          front.subarray(
-            formatHeaderLen + this.saltLength,
-            formatHeaderLen + this.saltLength + this.ivLength
-          )
+          front.subarray(formatHeaderLen + this.saltLength, ivEnd)
         );
 
         // Step 2: read the trailing auth tag.
@@ -1828,7 +2374,6 @@ export class CryptoManager extends CryptoCore {
         }
 
         // Compute the byte range of the ciphertext body.
-        const bodyStart = formatHeaderLen + this.saltLength + this.ivLength;
         const bodyEnd = totalSize - this.tagLength; // exclusive
         const bodyLen = bodyEnd - bodyStart;
 
@@ -1838,40 +2383,30 @@ export class CryptoManager extends CryptoCore {
         // produced by a counter-wrapped (already broken) encryption.
         assertGcmPlaintextLimit(bodyLen, 'DATA_TOO_LARGE_FOR_GCM');
 
-        // Derive key from password (use embedded params if v1). Re-type any
+        // Derive key from password (use the embedded params if there are any). Re-type any
         // KDF failure to DECRYPTION_FAILED — this is a decrypt op.
         try {
           key = await this.deriveKey(finalPassword, salt, argonOverrides);
         } catch (err) {
           throw this.remapKdfErrorForDecryption(err);
         }
+        const opening = this.prepareOpen(format, key, front, formatHeaderLen);
+        key = opening.key;
 
         // Allocate a sibling temp path; only rename on success.
-        tempPath = this.buildTempOutputPath(outputPath);
+        const tempPath = this.buildTempOutputPath(outputPath);
 
         // Create the decipher and bind AAD and auth tag BEFORE writing any
         // ciphertext to it. The tag is read from the trailing bytes of the
         // input but must be set before decipher.update() so that a tampered
         // body fails authentication at decipher.final().
-        //
-        // For v1 ciphertexts, AAD includes the on-disk header bytes verbatim
-        // (so any tampering with the header — including the reserved bytes
-        // — flips the GCM tag and decryption fails). For v0 ciphertexts
-        // (no header) the AAD is just `this.aad` to preserve backward
-        // compatibility with pre-v1 ciphertexts.
-        const decipher = crypto.createDecipheriv(
-          this.algorithm,
-          key,
-          iv
-        ) as crypto.DecipherGCM;
-        const decipherAad =
-          headerForAad === null ? this.aad : this.aadForV1(headerForAad);
-        decipher.setAAD(decipherAad);
+        const decipher = createGcmDecipher(key, iv);
+        decipher.setAAD(opening.aad);
         decipher.setAuthTag(tag);
 
         // Initial progress event — a literal `(0, totalSize)` start sentinel,
         // matching the `decryptFileSync` contract. The metadata bytes
-        // (header + salt + iv + tag) have already been read off disk by this
+        // (everything but the body) have already been read off disk by this
         // point, but we report `0` so callers can use the first event as a
         // deterministic start marker; per-chunk events (via the `data` event
         // on the body read stream) report `consumedFrontAndTag + bodyConsumed`
@@ -1884,7 +2419,8 @@ export class CryptoManager extends CryptoCore {
         // bound the read to [bodyStart, bodyEnd) so the trailing tag is not
         // fed back into update(). For empty bodies (bodyLen === 0) we skip
         // the read stream and just call decipher.final() to authenticate.
-        const outputStream = createWriteStream(tempPath, { flags: 'w' });
+        temp = openTempOutput(tempPath, PRIVATE_FILE_MODE);
+        const outputStream = temp.stream;
 
         // Persistent stream-error guard for the output stream's lifetime.
         // Without this, an 'error' event on outputStream with no listener
@@ -1907,6 +2443,7 @@ export class CryptoManager extends CryptoCore {
             // read from — no second name resolution, so the body cannot come
             // from a file that replaced `inputPath` mid-operation.
             const inputStream = fileHandle.createReadStream({
+              ...NO_INHERITED_STREAM_OPTIONS,
               start: bodyStart,
               end: bodyEnd - 1, // createReadStream end is INCLUSIVE
             });
@@ -1932,16 +2469,18 @@ export class CryptoManager extends CryptoCore {
                   progress(consumedFrontAndTag + bodyConsumed, totalSize);
                 } catch (err) {
                   progressError = tagProgressThrow(err);
-                  inputStream.destroy(
-                    err instanceof Error ? err : new Error(String(err))
-                  );
+                  // As in `encryptFile`: do not inspect `err` here.
+                  inputStream.destroy(new Error('Progress callback threw'));
                 }
               });
             }
 
+            const stage =
+              format === 'v3' ? committedDecipherStage(decipher) : decipher;
             try {
-              await pipeline(inputStream, decipher, outputStream, {
+              await pipeline(inputStream, stage, outputStream, {
                 end: false,
+                signal: undefined,
               });
             } catch (pipelineError) {
               if (progressError !== undefined) {
@@ -1949,11 +2488,12 @@ export class CryptoManager extends CryptoCore {
               }
               throw pipelineError;
             }
+            assertStreamDrained(stage);
           } else {
             // Empty plaintext: still need to drive update()/final() to
             // verify the tag. decipher.update with zero bytes is safe;
             // calling final() may throw if the tag is invalid.
-            const finalBuf = decipher.final();
+            const finalBuf = finishDecipher(decipher, format);
             if (finalBuf.length > 0) {
               await new Promise<void>((resolve, reject) => {
                 outputStream.write(finalBuf, err => {
@@ -1963,25 +2503,21 @@ export class CryptoManager extends CryptoCore {
               });
             }
           }
+
+          // The tag has been verified: only now may the permissions widen.
+          await keepExistingMode(temp, outputPath);
         } finally {
           // Close without rejecting — a close/flush error is captured by
-          // onStreamError and re-thrown below. Rejecting here would mask an
-          // in-flight error (a throw in `finally` replaces the current
-          // exception). Skip end() on an already-destroyed stream to avoid
-          // ERR_STREAM_DESTROYED; with the persistent 'error' listener
-          // attached, end(cb) still fires its callback on a failed-open
-          // stream, so this path neither hangs nor crashes the process.
-          if (!outputStream.destroyed) {
-            await new Promise<void>(resolve => {
-              outputStream.end(() => resolve());
-            });
-          }
+          // onStreamError and re-thrown below. The listener has to stay until
+          // then: the flush runs after the stream has finished writing.
+          await closeTempOutput(temp);
           outputStream.removeListener('error', onStreamError);
         }
 
         // Surface a stream error captured by onStreamError that was not
-        // already thrown by the body pipeline (e.g. a failed temp-file open
-        // on the empty-body path where pipeline() is never called).
+        // already thrown by the body pipeline (e.g. a failed fsync, or a failed
+        // temp-file open on the empty-body path where pipeline() is never
+        // called).
         // On the success path streamError is null — this is a no-op.
         if (streamError !== null) {
           throw streamError;
@@ -2019,8 +2555,8 @@ export class CryptoManager extends CryptoCore {
       }
 
       // Atomic rename and scrub key material.
-      await this.atomicRename(tempPath, outputPath);
-      tempPath = null;
+      await this.atomicRename(temp.path, outputPath);
+      temp = null;
 
       // Final progress event: every byte of input ciphertext has now been
       // consumed and the validated plaintext is at outputPath.
@@ -2034,12 +2570,12 @@ export class CryptoManager extends CryptoCore {
       if (key !== null) {
         this.secureClear(key);
       }
-      // Clean up the temp file if any partial output exists. We never
-      // touch outputPath itself: if rename succeeded, outputPath is the
-      // valid plaintext; if rename failed, outputPath is whatever the
-      // caller had there before (or doesn't exist).
-      if (tempPath !== null) {
-        await this.safeUnlink(tempPath);
+      // Clean up the temp file if we created one. We never touch
+      // outputPath itself: after the rename it is the valid plaintext;
+      // before it, it is what the caller had there, or nothing. Only a
+      // Windows copy fallback that failed halfway leaves something else.
+      if (temp !== null && temp.created) {
+        await this.safeUnlink(temp.path);
       }
 
       if (error instanceof CryptoError) {
@@ -2053,24 +2589,27 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `File decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'FILE_DECRYPTION_FAILED'
+        'FILE_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
 
   /**
-   * Encrypt file with password (synchronous version). Produces v1 format.
+   * Encrypt file with password (synchronous version). Produces v1 format, or v3
+   * with the `keyCommitment` option.
    *
    * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`)
-   * and atomically renamed to `outputPath` only on success.
+   * and renamed to `outputPath` only on success. It is flushed to
+   * the disk before that, and permissions and Windows are handled as in `encryptFile`.
    *
    * Reads the input in fixed 64 KiB chunks via `fs.readSync`, feeds each
    * chunk through `cipher.update()`, and writes the resulting ciphertext
    * chunk via `fs.writeFileSync(fd, ...)`. This keeps peak memory
    * proportional to the chunk size regardless of input file size —
    * matching the bounded-memory model already used by `decryptFileSync`.
-   * The on-disk layout `[v1 header][salt][iv][ciphertext body][auth tag]`
-   * is byte-identical to the previous single-read implementation.
+   * The on-disk layout is `[header][salt][iv][ciphertext body][auth tag]`, in
+   * v3 with the commitment behind the IV.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before encryption starts and once
@@ -2078,7 +2617,9 @@ export class CryptoManager extends CryptoCore {
    * renamed to the canonical `outputPath`. No per-chunk events are emitted
    * — the two bracketing calls preserve the contract callers already depend
    * on. `totalBytes` equals the input file size in bytes. If the callback
-   * throws, the throw aborts the operation. See {@link ProgressCallback}.
+   * throws in the first call, the throw aborts the operation. A throw in the
+   * second one, made after the rename, propagates too, but the new output is
+   * then already in place. See {@link ProgressCallback}.
    *
    * @example
    * ```typescript
@@ -2092,9 +2633,19 @@ export class CryptoManager extends CryptoCore {
    *
    * @param inputPath - Input file path
    * @param outputPath - Output file path
-   * @param password - Encryption password (optional if default passphrase is set)
-   * @param progress - Optional progress callback. Throws propagate and abort.
+   * @param password - Encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
+   * @param progress - Optional progress callback. A throw propagates; see
+   *   "Progress reporting" above.
    * @throws CryptoError if encryption fails
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
+   *   can be opened but is not a regular file: a device, a named pipe, a
+   *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_CHANGED` if the file turns
+   *   out longer or shorter than it was when it was opened, or its size was
+   *   reported incorrectly. A change that keeps the size is not noticed: to
+   *   encrypt a file that others may write to, encrypt a private copy.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   plaintext exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D section
    *   5.2.1.1). There is no opt-out; past that bound AES-GCM's block counter
@@ -2119,15 +2670,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Validate password strength
     if (!this.validatePassword(finalPassword)) {
@@ -2138,6 +2681,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
+    // Set when the temp file exists, cleared when it has become the output.
     let tempPath: string | null = null;
     let inputFd: number | null = null;
     let outputFd: number | null = null;
@@ -2148,24 +2692,12 @@ export class CryptoManager extends CryptoCore {
     let chunk: Buffer | null = null;
 
     try {
-      // Open the input first to eliminate the TOCTOU race between an
-      // existsSync check and the later openSync call. ENOENT is re-thrown
-      // as INPUT_FILE_NOT_FOUND; other errors propagate to the outer catch.
-      try {
-        inputFd = openSync(inputPath, 'r');
-      } catch (openErr) {
-        if ((openErr as Error & { code?: string }).code === 'ENOENT') {
-          throw new CryptoError(
-            `Input file does not exist: ${inputPath}`,
-            CryptoErrorType.FILE_ERROR,
-            'INPUT_FILE_NOT_FOUND'
-          );
-        }
-        throw openErr;
-      }
-
-      // Use the open fd for size — same inode, no intervening name lookup.
-      const totalBytes = fstatSync(inputFd as number).size;
+      // Open the input first: a missing file and anything that is not a
+      // regular file are refused here, before any other work. The size is that
+      // of the open descriptor — same inode, no intervening name lookup.
+      const input = this.openInputSync(inputPath);
+      inputFd = input.fd;
+      const totalBytes = input.size;
 
       // Refuse an oversized input the moment its size is known — before the
       // output directory is created, before the temp path is built, before the
@@ -2177,12 +2709,13 @@ export class CryptoManager extends CryptoCore {
       const outputDir = dirname(outputPath);
       if (!existsSync(outputDir)) {
         try {
-          mkdirSync(outputDir, { recursive: true });
+          mkdirSync(outputDir, { recursive: true, mode: undefined });
         } catch (dirError) {
           throw new CryptoError(
             `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
             CryptoErrorType.FILE_ERROR,
-            'OUTPUT_DIR_CREATION_FAILED'
+            'OUTPUT_DIR_CREATION_FAILED',
+            { cause: dirError }
           );
         }
       }
@@ -2190,37 +2723,29 @@ export class CryptoManager extends CryptoCore {
       // Initial progress event before the heavy work begins.
       this.invokeProgress(progress, 0, totalBytes);
 
-      // Allocate temp path; only rename on success.
-      tempPath = this.buildTempOutputPath(outputPath);
-
       // Generate salt and IV
       const salt = this.generateSecureRandom(this.saltLength);
       const iv = this.generateSecureRandom(this.ivLength);
 
       // Derive key from password (synchronous)
       key = this.deriveKeySync(finalPassword, salt);
+      const sealing = this.prepareSeal(KDF_ID_PBKDF2_SHA256, key, salt, iv);
+      key = sealing.key;
 
-      // Build v1 header for sync file (PBKDF2 KDF identifier). Built
-      // BEFORE the cipher so we can include its on-disk bytes in the AAD
-      // — see encryptText for the full rationale on header-binding.
-      const versionHeader = this.buildHeader(KDF_ID_PBKDF2_SHA256);
-
-      // Create encryption transform with header-bound AAD.
-      const cipher = crypto.createCipheriv(
-        this.algorithm,
-        key,
-        iv
-      ) as crypto.CipherGCM;
-      cipher.setAAD(this.aadForV1(versionHeader));
+      const cipher = createGcmCipher(key, iv);
+      cipher.setAAD(sealing.aad);
 
       // Open the temp file for writing. (Input fd was opened at the top of
       // this try block to eliminate TOCTOU — it is already assigned above.)
-      outputFd = openSync(tempPath, 'w');
+      // `wx` refuses a name that is taken; `tempPath` is set after it, so that
+      // what has the name is not deleted below.
+      const newTempPath = this.buildTempOutputPath(outputPath);
+      outputFd = openSync(newTempPath, 'wx');
+      tempPath = newTempPath;
 
-      // Write the prefix: [v1 header][salt][iv]. These three fields are
-      // always written together up front; the ciphertext body follows
-      // chunk by chunk, and the auth tag is appended last.
-      writeFileSync(outputFd, Buffer.concat([versionHeader, salt, iv]));
+      // Everything in front of the body is written together; the ciphertext
+      // body follows chunk by chunk, and the auth tag is appended last.
+      writeFileSync(outputFd, sealing.front);
 
       // Stream the plaintext in fixed-size chunks. The reuse buffer keeps
       // peak memory proportional to the chunk size regardless of input size.
@@ -2234,13 +2759,8 @@ export class CryptoManager extends CryptoCore {
         );
         const bytesRead = readSync(inputFd, chunk, 0, bytesToRead, inputOffset);
         if (bytesRead <= 0) {
-          // Should never happen given the bounds checks above; treat as a
-          // concurrently truncated or corrupted input file.
-          throw new CryptoError(
-            'Unexpected EOF while reading plaintext body',
-            CryptoErrorType.FILE_ERROR,
-            'INPUT_FILE_READ_FAILED'
-          );
+          // The file ended before the size it had when it was opened.
+          throw inputFileChanged(inputPath);
         }
         const inSlice =
           bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
@@ -2249,6 +2769,14 @@ export class CryptoManager extends CryptoCore {
           writeFileSync(outputFd, outSlice);
         }
         inputOffset += bytesRead;
+      }
+
+      // The loop stops at the size taken at the start, so ask for one byte more:
+      // getting it means the file grew or its size was wrong, and the
+      // ciphertext would silently lack the rest. It is read into `chunk`, which
+      // is cleared on every way out, and never reaches the cipher.
+      if (readSync(inputFd, chunk, 0, 1, totalBytes) > 0) {
+        throw inputFileChanged(inputPath);
       }
 
       // Finalize the cipher — for AES-GCM this returns an empty Buffer
@@ -2263,10 +2791,15 @@ export class CryptoManager extends CryptoCore {
       const tag = cipher.getAuthTag();
       writeFileSync(outputFd, tag);
 
+      this.completeTempSync(outputFd, outputPath);
+
       // Close the output file BEFORE the rename so Windows lets us replace
-      // the destination.
-      closeSync(outputFd);
+      // the destination. The variable is cleared first: a close that fails has
+      // freed the number all the same, and closing it again below could close
+      // a file that another thread has opened since.
+      const writtenFd = outputFd;
       outputFd = null;
+      closeSync(writtenFd);
 
       // Close the input fd (holding it open through the rename is
       // unnecessary). A failure here is benign — the input is read-only
@@ -2315,9 +2848,10 @@ export class CryptoManager extends CryptoCore {
           // ignore
         }
       }
-      // Clean up the temp file. Never touch outputPath: it either was the
-      // caller's pre-existing data (which we must not delete) or it never
-      // got created.
+      // Clean up the temp file. Never touch outputPath: before the rename it
+      // is what the caller had there, or nothing; after it (the last progress
+      // call threw) it is the complete new output. Only a Windows copy
+      // fallback that failed halfway leaves something else.
       if (tempPath !== null) {
         this.safeUnlinkSync(tempPath);
       }
@@ -2333,7 +2867,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous file encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'SYNC_FILE_ENCRYPTION_FAILED'
+        'SYNC_FILE_ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -2353,15 +2888,17 @@ export class CryptoManager extends CryptoCore {
   private readonly SYNC_DECRYPT_CHUNK_SIZE = 64 * 1024;
 
   /**
-   * Decrypt file with password (synchronous, streaming). Accepts both v1
-   * (preferred) and legacy v0 (subject to `legacyMode`) ciphertext files.
+   * Decrypt file with password (synchronous, streaming). Accepts v1, v3 and
+   * legacy v0 (subject to `legacyMode`) ciphertext files, and only v3 with the
+   * `requireKeyCommitment` option.
    *
    * Reads the file in fixed 64 KiB chunks via `fs.readSync`, feeds each
    * chunk through `decipher.update()`, and writes the resulting plaintext
-   * chunk to a sibling temp file via `fs.writeSync`. This keeps peak memory
+   * chunk to a sibling temp file via `fs.writeFileSync(fd, ...)`. This keeps peak memory
    * proportional to the chunk size, regardless of input file size. The
-   * temp file is renamed atomically to `outputPath` only after
-   * `decipher.final()` validates the GCM auth tag.
+   * temp file is renamed to `outputPath` only after
+   * `decipher.final()` validates the GCM auth tag. It is flushed to the disk
+   * before that, and permissions and Windows are handled as in `decryptFile`.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before the body stream starts (a
@@ -2375,8 +2912,9 @@ export class CryptoManager extends CryptoCore {
    * authentication and rename succeed. `bytesProcessed` and `totalBytes`
    * are denominated in input ciphertext bytes (so consumers can compute a
    * single `processed/total` fraction without worrying about overhead). If
-   * the callback throws, the throw aborts the operation. See
-   * {@link ProgressCallback}.
+   * the callback throws, the throw aborts the operation. A throw in the last
+   * call, made after the rename, propagates too, but the new output is then
+   * already in place. See {@link ProgressCallback}.
    *
    * @example
    * ```typescript
@@ -2390,9 +2928,20 @@ export class CryptoManager extends CryptoCore {
    *
    * @param inputPath - Input file path
    * @param outputPath - Output file path
-   * @param password - Decryption password (optional if default passphrase is set)
-   * @param progress - Optional progress callback. Throws propagate and abort.
-   * @throws CryptoError if decryption fails
+   * @param password - Decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
+   * @param progress - Optional progress callback. A throw propagates; see
+   *   "Progress reporting" above.
+   * @throws CryptoError if decryption fails. A v3 file that cannot be
+   *   authenticated gives `DECRYPTION_FAILED`, whether the password is wrong or
+   *   the file was changed.
+   * @throws CryptoError `INVALID_INPUT` / `KEY_COMMITMENT_REQUIRED` if
+   *   `requireKeyCommitment` is on and the file is not v3, as in `decryptBytes`.
+   *   Checked before any key derivation and before a temp file exists.
+   * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
+   *   can be opened but is not a regular file: a device, a named pipe, a
+   *   directory. Checked before any key derivation.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   ciphertext body exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1) — such a body could only come from a counter-wrapped,
@@ -2417,61 +2966,46 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
+    // Set when the temp file exists, cleared when it has become the output.
     let tempPath: string | null = null;
     let inputFd: number | null = null;
     let outputFd: number | null = null;
     let key: Buffer | null = null;
+    // Hoisted so the catch block can clear it. It holds ciphertext, not
+    // plaintext, and is cleared to match `encryptFileSync`.
+    let chunk: Buffer | null = null;
 
     try {
-      // Open the input first to eliminate the TOCTOU race between an
-      // existsSync check and the later openSync call. ENOENT is re-thrown
-      // as INPUT_FILE_NOT_FOUND; other errors propagate to the outer catch.
-      try {
-        inputFd = openSync(inputPath, 'r');
-      } catch (openErr) {
-        if ((openErr as Error & { code?: string }).code === 'ENOENT') {
-          throw new CryptoError(
-            `Input file does not exist: ${inputPath}`,
-            CryptoErrorType.FILE_ERROR,
-            'INPUT_FILE_NOT_FOUND'
-          );
-        }
-        throw openErr;
-      }
+      // Open the input first, so that one that is missing or not a regular file
+      // aborts without creating any directory. The size is that of the open
+      // descriptor (no second name lookup).
+      const input = this.openInputSync(inputPath);
+      inputFd = input.fd;
+      const totalSize = input.size;
 
       // Ensure output directory exists
       const outputDir = dirname(outputPath);
       if (!existsSync(outputDir)) {
         try {
-          mkdirSync(outputDir, { recursive: true });
+          mkdirSync(outputDir, { recursive: true, mode: undefined });
         } catch (dirError) {
           throw new CryptoError(
             `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
             CryptoErrorType.FILE_ERROR,
-            'OUTPUT_DIR_CREATION_FAILED'
+            'OUTPUT_DIR_CREATION_FAILED',
+            { cause: dirError }
           );
         }
       }
 
-      // Stat the already-open fd to get the total size (no second name lookup).
-      const stat = fstatSync(inputFd as number);
-      const totalSize = stat.size;
-
-      // Read the front of the file (up to v1 header + salt + iv) so we can
+      // Read the front of the file (up to that of v3, 98 bytes) so we can
       // determine the format version and extract crypto metadata. Reading
       // more than the file contains is a no-op (readSync returns 0 for
       // out-of-range bytes) so we cap to totalSize.
-      const maxFrontLen = HEADER_LENGTH + this.saltLength + this.ivLength;
+      const maxFrontLen =
+        HEADER_LENGTH + this.saltLength + this.ivLength + COMMITMENT_LENGTH;
       const frontReadLen = Math.min(maxFrontLen, totalSize);
       const front = Buffer.alloc(frontReadLen);
       if (frontReadLen > 0) {
@@ -2486,35 +3020,34 @@ export class CryptoManager extends CryptoCore {
       }
 
       // Detect format version.
+      let format: CiphertextFormat = 'v0';
       let formatHeaderLen: number;
       let pbkdf2Iterations: number = this.legacyPbkdf2Iterations;
       // Non-null exactly when the KDF parameters came from a header, which is
       // the only case the decrypt cost policy applies to. The legacy v0
       // fallback leaves it null and derives from trusted instance config.
       let headerKdfParams: KdfHeaderParams | null = null;
-      // For v1 ciphertexts, capture on-disk header bytes verbatim for AAD
-      // binding (see decryptText for the deeper rationale on why
-      // re-serialising would defeat the purpose).
-      let headerForAad: Buffer | null = null;
 
       if (hasMagic(front)) {
         // See decryptText for the full magic-collision recovery rationale.
         try {
           if (front.length < HEADER_LENGTH) {
             throw new CryptoError(
-              'File is too small to contain a valid v1 header',
+              'File is too small to contain a valid header',
               CryptoErrorType.INVALID_INPUT,
               'INVALID_ENCRYPTED_FILE_SIZE'
             );
           }
           const parsed = parseHeader(front);
+          const bodyFormat = this.bodyFormatOf(parsed);
           this.assertKdfMatches(parsed, KDF_ID_PBKDF2_SHA256);
           headerKdfParams = parsed.params;
           if (parsed.params.kind === 'pbkdf2-sha256') {
             pbkdf2Iterations = parsed.params.iterations;
           }
           formatHeaderLen = parsed.headerLen;
-          headerForAad = Buffer.from(front.subarray(0, formatHeaderLen));
+          // Last, so that no failure above leaves it set for the v0 retry.
+          format = bodyFormat;
         } catch (headerParseErr) {
           if (this.legacyMode !== 'auto') {
             throw headerParseErr;
@@ -2525,7 +3058,7 @@ export class CryptoManager extends CryptoCore {
           ) {
             throw headerParseErr;
           }
-          // auto: v0 fallback — headerForAad stays null;
+          // auto: v0 fallback — format stays 'v0';
           // pbkdf2Iterations stays at this.legacyPbkdf2Iterations.
           formatHeaderLen = 0;
         }
@@ -2533,6 +3066,10 @@ export class CryptoManager extends CryptoCore {
         this.enforceLegacyMode();
         formatHeaderLen = 0;
       }
+
+      // The format is settled on every branch above. Outside the try/catch, as
+      // the cost policy below and for the same reason.
+      this.assertCommitmentPolicy(format);
 
       // Refuse a header demanding more KDF work than this manager accepts,
       // before deriving a key and before any temp file exists. Note what does
@@ -2559,8 +3096,9 @@ export class CryptoManager extends CryptoCore {
       }
 
       // Validate file size.
-      const minSize =
-        formatHeaderLen + this.saltLength + this.ivLength + this.tagLength;
+      const ivEnd = formatHeaderLen + this.saltLength + this.ivLength;
+      const bodyStart = ivEnd + (format === 'v3' ? COMMITMENT_LENGTH : 0);
+      const minSize = bodyStart + this.tagLength;
       if (totalSize < minSize) {
         throw new CryptoError(
           'File is too small to be a valid encrypted file',
@@ -2573,10 +3111,9 @@ export class CryptoManager extends CryptoCore {
       // at which both `totalSize` and `formatHeaderLen` are known — rather
       // than next to the read loop below, so the AES-GCM bound can be enforced
       // before `deriveKeySync` burns hundreds of thousands of PBKDF2
-      // iterations and before `openSync(tempPath, 'w')` puts a `.tmp` file on
+      // iterations and before `openSync(newTempPath, 'wx')` puts a `.tmp` file on
       // disk. Refusing after either of those would still be correct, but it
       // would do irreversible work on input we are about to reject.
-      const bodyStart = formatHeaderLen + this.saltLength + this.ivLength;
       const bodyEnd = totalSize - this.tagLength; // exclusive
       const bodyLen = bodyEnd - bodyStart;
       assertGcmPlaintextLimit(bodyLen, 'DATA_TOO_LARGE_FOR_GCM');
@@ -2587,10 +3124,7 @@ export class CryptoManager extends CryptoCore {
         front.subarray(formatHeaderLen, formatHeaderLen + this.saltLength)
       );
       const iv = Buffer.from(
-        front.subarray(
-          formatHeaderLen + this.saltLength,
-          formatHeaderLen + this.saltLength + this.ivLength
-        )
+        front.subarray(formatHeaderLen + this.saltLength, ivEnd)
       );
 
       // Read the trailing auth tag from the end of the file.
@@ -2613,26 +3147,22 @@ export class CryptoManager extends CryptoCore {
         throw this.remapKdfErrorForDecryption(err);
       }
 
-      // Allocate temp path and open it for writing.
-      tempPath = this.buildTempOutputPath(outputPath);
-      outputFd = openSync(tempPath, 'w');
+      // A wrong key for a v3 file ends here, before a temp file exists.
+      const opening = this.prepareOpen(format, key, front, formatHeaderLen);
+      key = opening.key;
 
       // Create the decipher and bind AAD + auth tag BEFORE feeding any
       // ciphertext bytes in. setAuthTag() must be called before final().
-      //
-      // For v1 ciphertexts, AAD includes the on-disk header bytes verbatim
-      // (so any tampering — including reserved bytes — flips the GCM tag
-      // and decryption fails). For v0 ciphertexts (no header) AAD is just
-      // `this.aad` to preserve backward compatibility.
-      const decipher = crypto.createDecipheriv(
-        this.algorithm,
-        key,
-        iv
-      ) as crypto.DecipherGCM;
-      const decipherAad =
-        headerForAad === null ? this.aad : this.aadForV1(headerForAad);
-      decipher.setAAD(decipherAad);
+      const decipher = createGcmDecipher(key, iv);
+      decipher.setAAD(opening.aad);
       decipher.setAuthTag(tag);
+
+      // Create the temp file, readable by its owner only. `wx` refuses a name
+      // that is taken; `tempPath` is set after it, so that what has the name is
+      // not deleted below.
+      const newTempPath = this.buildTempOutputPath(outputPath);
+      outputFd = openSync(newTempPath, 'wx', PRIVATE_FILE_MODE);
+      tempPath = newTempPath;
 
       // Stream the body in fixed-size chunks. We read [bodyStart, bodyEnd)
       // and stop once we hit the tag region. The chunk buffer is reused
@@ -2641,11 +3171,11 @@ export class CryptoManager extends CryptoCore {
       // minimum-size check, so the AES-GCM bound could be enforced before the
       // KDF and the temp file — see the comment there.)
       let bodyConsumed = 0;
-      const chunk = Buffer.alloc(this.SYNC_DECRYPT_CHUNK_SIZE);
+      chunk = Buffer.alloc(this.SYNC_DECRYPT_CHUNK_SIZE);
 
       // Initial progress event — a literal `(0, totalSize)` start sentinel,
       // matching the async `decryptFile` contract. The metadata bytes
-      // (header + salt + iv + tag) have already been read off disk by this
+      // (everything but the body) have already been read off disk by this
       // point, but we report `0` so callers can use the first event as a
       // deterministic start marker; per-chunk events below report
       // cumulative input-byte progress, and the final event reports
@@ -2672,10 +3202,7 @@ export class CryptoManager extends CryptoCore {
         }
         const inSlice =
           bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
-        const outSlice = decipher.update(inSlice);
-        if (outSlice.length > 0) {
-          writeFileSync(outputFd, outSlice);
-        }
+        this.writeAndClearSync(outputFd, decipher.update(inSlice));
         bodyConsumed += bytesRead;
 
         // Per-chunk progress: report cumulative ciphertext-byte position
@@ -2694,15 +3221,18 @@ export class CryptoManager extends CryptoCore {
       // Final block — also authenticates the tag. If authentication fails
       // (wrong password, tampered ciphertext, mismatched AAD, ...) this
       // throws and the catch block below cleans up the temp file.
-      const finalBuf = decipher.final();
-      if (finalBuf.length > 0) {
-        writeFileSync(outputFd, finalBuf);
-      }
+      this.writeAndClearSync(outputFd, finishDecipher(decipher, format));
+
+      // The tag has been verified: only now may the permissions widen.
+      this.completeTempSync(outputFd, outputPath);
 
       // Close the output file BEFORE the rename so Windows lets us replace
-      // the destination.
-      closeSync(outputFd);
+      // the destination. The variable is cleared first: a close that fails has
+      // freed the number all the same, and closing it again below could close
+      // a file that another thread has opened since.
+      const writtenFd = outputFd;
       outputFd = null;
+      closeSync(writtenFd);
 
       // Close the input handle (keeping it open through the rename below
       // is unnecessary). A failure here is benign — the input is
@@ -2736,6 +3266,9 @@ export class CryptoManager extends CryptoCore {
       this.secureClear(iv);
       this.secureClear(tag);
     } catch (error) {
+      if (chunk !== null) {
+        this.secureClear(chunk);
+      }
       if (key !== null) {
         this.secureClear(key);
       }
@@ -2771,7 +3304,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous file decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'SYNC_FILE_DECRYPTION_FAILED'
+        'SYNC_FILE_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }

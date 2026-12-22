@@ -9,7 +9,7 @@
  * primitives back to Node byte buffers so its long-standing public API is
  * preserved.
  *
- * Layout (v1):
+ * Layout (v1; the header of version 0x03 differs in the version byte only):
  *   [magic:    4 bytes — ASCII "HPCR"]
  *   [version:  1 byte  — 0x01]
  *   [kdfId:    1 byte  — 0 = Argon2id, 1 = PBKDF2-SHA256]
@@ -37,13 +37,23 @@ import { CryptoError, CryptoErrorType } from './types.js';
 import type { DecryptKdfLimits, ResolvedDecryptKdfLimits } from './types.js';
 
 /**
- * ASCII "HPCR" — magic bytes that identify v1 ciphertext.
+ * The magic bytes this module compares against and writes: ASCII "HPCR". Never
+ * exported. A typed array cannot be frozen, so a consumer holding the array the
+ * parser uses could make every v1 ciphertext unrecognisable with one write.
+ */
+const MAGIC = new Uint8Array([0x48, 0x50, 0x43, 0x52]);
+
+/**
+ * ASCII "HPCR" — magic bytes that identify a ciphertext with a header.
  *
  * Held as a raw `Uint8Array` (the bytes `0x48 0x50 0x43 0x52`) so this module
  * stays free of any Node global. `./format.js` re-exports a Node byte-buffer
  * copy for backward compatibility.
+ *
+ * This is a copy for comparing against. Writing to it does not change what this
+ * library recognises or produces.
  */
-export const MAGIC_BYTES: Uint8Array = new Uint8Array([0x48, 0x50, 0x43, 0x52]);
+export const MAGIC_BYTES: Uint8Array = new Uint8Array(MAGIC);
 
 /** Length of magic bytes (4). */
 export const MAGIC_LENGTH = 4;
@@ -57,12 +67,25 @@ export const KDF_ID_LENGTH = 1;
 /** Length of the KDF parameter block (16 bytes — symmetrical regardless of KDF). */
 export const KDF_PARAMS_LENGTH = 16;
 
-/** Total v1 header size in bytes (6 fixed + 16 params = 22). */
+/** Total header size in bytes (6 fixed + 16 params = 22). */
 export const HEADER_LENGTH =
   MAGIC_LENGTH + VERSION_LENGTH + KDF_ID_LENGTH + KDF_PARAMS_LENGTH;
 
-/** Currently supported ciphertext format version. */
+/**
+ * Version byte of the v1 ciphertext format, which the text, byte and file methods
+ * write unless the `keyCommitment` option makes them write v3.
+ */
 export const FORMAT_VERSION = 0x01;
+
+/**
+ * Version byte of the key-committing ciphertext format (v3). `0x02` is the v2
+ * container, which has a parser of its own.
+ *
+ * A v3 header is a v1 header with this byte in place of {@link FORMAT_VERSION}.
+ * What follows the header differs, so a caller that dispatches on it must not read
+ * the rest with the v1 layout.
+ */
+export const FORMAT_VERSION_COMMITTED = 0x03;
 
 /** Identifier for the Argon2id KDF in the on-disk format. */
 export const KDF_ID_ARGON2ID = 0x00;
@@ -250,6 +273,28 @@ const CEILING_FIELDS = [
 const FLOOR_FIELDS = ['minWork', 'minPbkdf2Iterations'] as const;
 
 /**
+ * Read one option from a caller-supplied object, ignoring a value that exists
+ * only because `Object.prototype` carries it (prototype pollution). One of three
+ * identical private copies; the one in `core.ts` documents the rule.
+ */
+function readOption<T extends object, K extends keyof T>(
+  source: T,
+  key: K
+): T[K] | undefined {
+  if (!Object.hasOwn(Object.prototype, key)) {
+    return source[key];
+  }
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    if (Object.hasOwn(holder, key)) {
+      return source[key];
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return undefined;
+}
+
+/**
  * Validate a caller-supplied {@link DecryptKdfLimits} and resolve every field
  * to a concrete number.
  *
@@ -259,11 +304,11 @@ const FLOOR_FIELDS = ['minWork', 'minPbkdf2Iterations'] as const;
  * error messages keep the house form: they interpolate the offending value,
  * name the bound, and say what to do.
  *
- * Resolution rule: a field the caller omitted becomes
- * `max(defaults[field], the instance's own corresponding cost)`, so an instance
- * can always read back its own output. A field the caller set is used exactly
- * as given — an explicit limit is a deliberate policy statement and is never
- * silently widened.
+ * Resolution rule: a ceiling the caller omitted becomes
+ * `max(defaults[field], the instance's own corresponding cost)`, so it never
+ * refuses the instance's own output. A floor the caller omitted is taken from
+ * `defaults` as it is. A field the caller set is used exactly as given — an
+ * explicit limit is a deliberate policy statement and is never silently widened.
  *
  * `defaults` and `own` remain PRECONDITIONS of the caller: `defaults` should be
  * one of the frozen tables in {@link DEFAULT_DECRYPT_KDF_LIMITS} and `own`
@@ -281,6 +326,9 @@ const FLOOR_FIELDS = ['minWork', 'minPbkdf2Iterations'] as const;
  * is on the resolved object, so a `NaN` introduced through `Math.max` is caught
  * too; it deliberately does not re-validate `limits` (done above) or re-derive
  * satisfiability (done below).
+ *
+ * Each field of `limits` is read once, and a value inherited only from
+ * `Object.prototype` counts as omitted.
  *
  * @param limits - the caller's option value, or `undefined`; the only validated
  *   parameter
@@ -312,36 +360,55 @@ export function resolveDecryptKdfLimits(
         'INVALID_DECRYPT_KDF_LIMITS'
       );
     }
-    for (const field of [...CEILING_FIELDS, ...FLOOR_FIELDS]) {
-      const value = limits[field];
-      if (value === undefined) {
-        continue;
-      }
-      const isFloor = (FLOOR_FIELDS as readonly string[]).includes(field);
-      if (!Number.isInteger(value) || (isFloor ? value < 0 : value <= 0)) {
-        throw new CryptoError(
-          `decryptKdfLimits.${field} must be a ${isFloor ? 'non-negative' : 'positive'} integer`,
-          CryptoErrorType.INVALID_INPUT,
-          'INVALID_DECRYPT_KDF_LIMITS'
-        );
-      }
-      const ceiling = LIMIT_FORMAT_CEILING[field];
-      if (value > ceiling) {
-        throw new CryptoError(
-          `decryptKdfLimits.${field} (${value}) exceeds the wire-format cap of ` +
-            `${ceiling}. No ciphertext can carry a value above that cap, so this ` +
-            `limit could never bind. Use a value between ${isFloor ? 0 : 1} and ${ceiling}.`,
-          CryptoErrorType.INVALID_INPUT,
-          'DECRYPT_KDF_LIMIT_TOO_LARGE'
-        );
-      }
+  }
+
+  // One read per field, kept as own keys: the value validated below is the
+  // value used, and an omitted field cannot fall through to `Object.prototype`.
+  const readLimit = (
+    field: keyof ResolvedDecryptKdfLimits
+  ): number | undefined =>
+    limits === undefined ? undefined : readOption(limits, field);
+  const supplied: Readonly<
+    Record<keyof ResolvedDecryptKdfLimits, number | undefined>
+  > = {
+    maxMemoryCost: readLimit('maxMemoryCost'),
+    maxTimeCost: readLimit('maxTimeCost'),
+    maxParallelism: readLimit('maxParallelism'),
+    maxWork: readLimit('maxWork'),
+    maxPbkdf2Iterations: readLimit('maxPbkdf2Iterations'),
+    minWork: readLimit('minWork'),
+    minPbkdf2Iterations: readLimit('minPbkdf2Iterations'),
+  };
+
+  for (const field of [...CEILING_FIELDS, ...FLOOR_FIELDS]) {
+    const value = supplied[field];
+    if (value === undefined) {
+      continue;
+    }
+    const isFloor = (FLOOR_FIELDS as readonly string[]).includes(field);
+    if (!Number.isInteger(value) || (isFloor ? value < 0 : value <= 0)) {
+      throw new CryptoError(
+        `decryptKdfLimits.${field} must be a ${isFloor ? 'non-negative' : 'positive'} integer`,
+        CryptoErrorType.INVALID_INPUT,
+        'INVALID_DECRYPT_KDF_LIMITS'
+      );
+    }
+    const ceiling = LIMIT_FORMAT_CEILING[field];
+    if (value > ceiling) {
+      throw new CryptoError(
+        `decryptKdfLimits.${field} (${value}) exceeds the wire-format cap of ` +
+          `${ceiling}. No ciphertext can carry a value above that cap, so this ` +
+          `limit could never bind. Use a value between ${isFloor ? 0 : 1} and ${ceiling}.`,
+        CryptoErrorType.INVALID_INPUT,
+        'DECRYPT_KDF_LIMIT_TOO_LARGE'
+      );
     }
   }
 
   const pick = (
     field: (typeof CEILING_FIELDS)[number],
     ownValue: number
-  ): number => limits?.[field] ?? Math.max(defaults[field], ownValue);
+  ): number => supplied[field] ?? Math.max(defaults[field], ownValue);
 
   const resolved: ResolvedDecryptKdfLimits = {
     maxMemoryCost: pick('maxMemoryCost', own.memoryCost),
@@ -352,9 +419,9 @@ export function resolveDecryptKdfLimits(
       'maxPbkdf2Iterations',
       Math.max(own.pbkdf2Iterations, own.legacyPbkdf2Iterations)
     ),
-    minWork: limits?.minWork ?? defaults.minWork,
+    minWork: supplied.minWork ?? defaults.minWork,
     minPbkdf2Iterations:
-      limits?.minPbkdf2Iterations ?? defaults.minPbkdf2Iterations,
+      supplied.minPbkdf2Iterations ?? defaults.minPbkdf2Iterations,
   };
 
   // Fail CLOSED on an incoherent resolution. Reachable only by passing a
@@ -570,12 +637,12 @@ export function assertGcmPlaintextLimit(
 }
 
 /**
- * KDF identifier as it appears in the v1 header.
+ * KDF identifier as it appears in the header.
  */
 export type KdfId = typeof KDF_ID_ARGON2ID | typeof KDF_ID_PBKDF2_SHA256;
 
 /**
- * Parsed Argon2id parameters from a v1 header.
+ * Parsed Argon2id parameters from a header.
  */
 export interface Argon2idHeaderParams {
   kind: 'argon2id';
@@ -585,7 +652,7 @@ export interface Argon2idHeaderParams {
 }
 
 /**
- * Parsed PBKDF2-SHA256 parameters from a v1 header.
+ * Parsed PBKDF2-SHA256 parameters from a header.
  */
 export interface Pbkdf2HeaderParams {
   kind: 'pbkdf2-sha256';
@@ -598,16 +665,16 @@ export interface Pbkdf2HeaderParams {
 export type KdfHeaderParams = Argon2idHeaderParams | Pbkdf2HeaderParams;
 
 /**
- * Result of parsing a v1 header.
+ * Result of parsing a v1 or v3 header.
  */
 export interface ParsedHeader {
-  /** Format version (currently always 0x01). */
+  /** Format version: {@link FORMAT_VERSION} or {@link FORMAT_VERSION_COMMITTED}. */
   version: number;
   /** KDF identifier. */
   kdfId: KdfId;
   /** Decoded KDF parameters. */
   params: KdfHeaderParams;
-  /** Total bytes consumed by the header (always HEADER_LENGTH for v1). */
+  /** Total bytes consumed by the header (always HEADER_LENGTH). */
   headerLen: number;
 }
 
@@ -628,24 +695,29 @@ function viewOf(bytes: Uint8Array): DataView {
 }
 
 /**
- * Detect whether a byte array begins with the v1 magic bytes ("HPCR").
+ * Detect whether a byte array begins with the magic bytes ("HPCR").
  *
  * Performs a bounds-checked, O(MAGIC_LENGTH) compare and never reads past
  * the end of the input, so it is safe to call on arbitrarily small inputs.
  *
  * @param buf - candidate ciphertext bytes
- * @returns true if `buf` starts with the v1 magic, false otherwise
+ * @returns true if `buf` starts with the magic, false otherwise
  */
 export function hasMagic(buf: Uint8Array): boolean {
   if (!(buf instanceof Uint8Array) || buf.length < MAGIC_LENGTH) {
     return false;
   }
   for (let i = 0; i < MAGIC_LENGTH; i += 1) {
-    if (buf[i] !== MAGIC_BYTES[i]) {
+    if (buf[i] !== MAGIC[i]) {
       return false;
     }
   }
   return true;
+}
+
+/** Whether {@link parseHeader} reads headers of this version. */
+function isReadableVersion(version: number): boolean {
+  return version === FORMAT_VERSION || version === FORMAT_VERSION_COMMITTED;
 }
 
 function validateU32(value: number, field: string): number {
@@ -679,14 +751,30 @@ function validateU16(value: number, field: string): number {
  *
  * @param kdfId - 0 (Argon2id) or 1 (PBKDF2-SHA256)
  * @param params - KDF parameters; must match the `kdfId`
+ * @param version - format version to write; {@link FORMAT_VERSION} when omitted
  * @returns 22-byte header bytes
- * @throws CryptoError if `kdfId` is unknown or params are out of range
+ * @throws CryptoError if `kdfId` or `version` is unknown or params are out of
+ *   range
  */
-export function packHeader(kdfId: KdfId, params: KdfHeaderParams): Uint8Array {
+export function packHeader(
+  kdfId: KdfId,
+  params: KdfHeaderParams,
+  version:
+    typeof FORMAT_VERSION | typeof FORMAT_VERSION_COMMITTED = FORMAT_VERSION
+): Uint8Array {
+  // Checked before it is written, because `setUint8` keeps only the low byte and
+  // would turn 0x103 into 0x03.
+  if (!isReadableVersion(version)) {
+    throw new CryptoError(
+      `Unknown ciphertext format version: ${String(version)}`,
+      CryptoErrorType.INVALID_INPUT,
+      'UNSUPPORTED_VERSION'
+    );
+  }
   const buf = new Uint8Array(HEADER_LENGTH);
   const view = viewOf(buf);
-  buf.set(MAGIC_BYTES, 0);
-  view.setUint8(MAGIC_LENGTH, FORMAT_VERSION);
+  buf.set(MAGIC, 0);
+  view.setUint8(MAGIC_LENGTH, version);
   view.setUint8(MAGIC_LENGTH + VERSION_LENGTH, kdfId);
 
   const paramsOffset = MAGIC_LENGTH + VERSION_LENGTH + KDF_ID_LENGTH;
@@ -741,7 +829,11 @@ export function packHeader(kdfId: KdfId, params: KdfHeaderParams): Uint8Array {
 }
 
 /**
- * Parse a v1 header from the start of a byte array.
+ * Parse a v1 or v3 header from the start of a byte array.
+ *
+ * The two differ only in the version byte, and every check below applies to both.
+ * What follows the header does differ, so look at the returned `version` before
+ * reading on.
  *
  * The array is read through a bounds-checked {@link DataView} so any
  * truncated input fails fast with a CryptoError rather than producing
@@ -775,7 +867,7 @@ export function packHeader(kdfId: KdfId, params: KdfHeaderParams): Uint8Array {
  * zero/negative-param check) so `legacyMode: 'auto'` falls through to the
  * v0 recovery path identically to other malformed-param cases.
  *
- * @param buf - byte array that begins with the v1 header (must contain the magic)
+ * @param buf - byte array that begins with the header (must contain the magic)
  * @returns parsed header (version, kdfId, params, total bytes consumed)
  * @throws CryptoError on missing/short header, unknown version, unknown KDF,
  *   KDF parameters that exceed the documented upper bounds, or an Argon2id
@@ -806,11 +898,11 @@ export function parseHeader(buf: Uint8Array): ParsedHeader {
 
   const view = viewOf(buf);
   const version = view.getUint8(MAGIC_LENGTH);
-  if (version !== FORMAT_VERSION) {
+  if (!isReadableVersion(version)) {
     throw new CryptoError(
       `Unsupported ciphertext format version: 0x${version
         .toString(16)
-        .padStart(2, '0')} (this build supports 0x01)`,
+        .padStart(2, '0')} (this build reads headers of version 0x01 and 0x03)`,
       CryptoErrorType.DECRYPTION_FAILED,
       'UNSUPPORTED_VERSION'
     );

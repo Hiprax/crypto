@@ -18,11 +18,22 @@
  *      cheapest possible way to turn a red run green while making the suite
  *      weaker. Both moves fail here.
  *
- * Both read the real repo-root files (not a fixture), because the shipped
+ *   3. The dependency `overrides`. A floor written as `>=x`, or placed on a
+ *      package its parents need at another major, silently installs a release
+ *      those parents were never built for.
+ *
+ *   4. The SECURITY tier (`check:security`). It needs tools and a network that
+ *      the CI legs and the release job do not have, so it stays outside
+ *      `verify`; and the two secret-scanner exceptions must not become three.
+ *
+ *   5. The links inside `README.md`. No other gate reads them, and one that
+ *      leads nowhere looks the same as one that works until somebody clicks it.
+ *
+ * All read the real repo-root files (not a fixture), because the shipped
  * configuration is the thing under test.
  */
 import { describe, it, expect } from '@jest/globals';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -53,12 +64,9 @@ const VERIFY_GATES = [
 
 /**
  * The ratchet floor. These are the measured `All files` coverage values floored
- * to integers (2026-09-22, v1.9.0: statements 96.22, branches 88.18, functions
- * 98.13, lines 96.23 over 28 suites / 1242 tests; v1.8.0 measured
- * 96.17 / 88.03 / 98.11 / 96.18, so all four rose and none crossed the next
- * integer, which is why the floor below is unchanged rather than stale). The
- * configured thresholds may be RAISED above these when a run measures higher;
- * they may never fall below them.
+ * to integers (2026-12-22: statements 98.57, branches 93.20, functions 98.62,
+ * lines 98.60 over 41 suites / 2685 tests). The configured thresholds may be
+ * RAISED above these when a run measures higher; they may never fall below them.
  *
  * The same measurement on Node v22.23.2 returned byte-identical figures, which
  * is the fact that makes this floor safe to hold: CI collects coverage on its
@@ -68,10 +76,10 @@ const VERIFY_GATES = [
  * that actually enforces it.
  */
 const COVERAGE_FLOOR = {
-  statements: 96,
-  branches: 88,
+  statements: 98,
+  branches: 93,
   functions: 98,
-  lines: 96,
+  lines: 98,
 } as const;
 
 /**
@@ -86,7 +94,19 @@ const ALLOWED_COVERAGE_EXCLUSIONS = [
   '!src/__tests__/**',
 ];
 
-type PackageJson = { scripts?: Record<string, string> };
+type PackageJson = {
+  scripts?: Record<string, string>;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  overrides?: Record<string, unknown>;
+};
+
+type LockedPackage = {
+  version?: string;
+  dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+};
 
 const readPackageJson = (): PackageJson =>
   JSON.parse(
@@ -106,6 +126,18 @@ const parseNpmRunChain = (command: string): string[] =>
     .map(part => /^npm (?:run\s+(\S+)|(test|start))$/.exec(part))
     .map(match => (match ? ((match[1] ?? match[2]) as string) : ''))
     .filter(name => name.length > 0);
+
+/** The ways a command discards its own non-zero exit code. */
+const SWALLOWED_FAILURE = [
+  /\|\|\s*true/, // `cmd || true`
+  /\|\|\s*:/, // `cmd || :` (the `:` builtin, a quieter `true`)
+  /\|\|\s*exit\s+0/, // `cmd || exit 0`
+  /;\s*exit\s+0/, // `cmd ; exit 0`
+  /set\s+\+e/, // disables abort-on-error for the rest of the script
+  /--exit-zero/, // ruff/clippy-style "report but never fail"
+  /--passWithNoTests/, // an empty suite is a green suite
+  /continue-on-error/,
+];
 
 describe('gate surface: npm scripts', () => {
   it('defines `verify` as exactly the eight gates, in the order that keeps them meaningful', () => {
@@ -150,17 +182,6 @@ describe('gate surface: npm scripts', () => {
     // — `"lint": "eslint src || true"` leaves every assertion above green
     // while removing lint from the gauntlet entirely. So each gate's own
     // command body is checked for the ways a non-zero exit gets discarded.
-    const SWALLOWED_FAILURE = [
-      /\|\|\s*true/, // `cmd || true`
-      /\|\|\s*:/, // `cmd || :` (the `:` builtin, a quieter `true`)
-      /\|\|\s*exit\s+0/, // `cmd || exit 0`
-      /;\s*exit\s+0/, // `cmd ; exit 0`
-      /set\s+\+e/, // disables abort-on-error for the rest of the script
-      /--exit-zero/, // ruff/clippy-style "report but never fail"
-      /--passWithNoTests/, // an empty suite is a green suite
-      /continue-on-error/,
-    ];
-
     for (const gate of VERIFY_GATES) {
       const body = scripts[gate];
       expect(typeof body).toBe('string');
@@ -202,6 +223,58 @@ describe('gate surface: npm scripts', () => {
   });
 });
 
+describe('gate surface: SECURITY tier', () => {
+  const scripts = readPackageJson().scripts ?? {};
+
+  it('runs the scanners through one command that can fail', () => {
+    const body = scripts['check:security'];
+    expect(body).toBe('node scripts/check-security.mjs');
+    for (const pattern of SWALLOWED_FAILURE) {
+      expect(body).not.toMatch(pattern);
+    }
+  });
+
+  it('stays out of the gates that run without the scanners, and leaves those as they were', () => {
+    // Literals on purpose, like the four names above: VERIFY_GATES can be
+    // edited together with `package.json`, this text only knowingly.
+    expect(scripts['verify']).toBe(
+      'npm run lint && npm run type-check && npm run build && npm test && ' +
+        'npm run check:browser && npm run check:types:browser && ' +
+        'npm run check:exports && npm run check:tarball'
+    );
+    expect(scripts['prepublishOnly']).toBe('npm run verify');
+
+    const others = Object.entries(scripts).filter(
+      ([name]) => name !== 'check:security'
+    );
+    for (const [, body] of others) {
+      expect(body).not.toMatch(/check[:-]security/);
+    }
+    const workflows = path.join(REPO_ROOT, '.github', 'workflows');
+    const files = readdirSync(workflows);
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      expect(readFileSync(path.join(workflows, file), 'utf8')).not.toMatch(
+        /check[:-]security/
+      );
+    }
+  });
+
+  it('lets the secret scanner ignore two findings, each by its full fingerprint', () => {
+    // A commit, a file, a rule and a line: it can match nothing else. Neither is
+    // a secret. A third line here is a new exception and needs the owner's
+    // decision.
+    const lines = readFileSync(path.join(REPO_ROOT, '.gitleaksignore'), 'utf8')
+      .split('\n')
+      .map(line => line.trim())
+      .filter(line => line !== '' && !line.startsWith('#'));
+    expect(lines).toEqual([
+      'd009b7d53e1a17c41cc084804874c99500363198:README.md:generic-api-key:831',
+      '28aa9fa4f6ce023879880bdf3acb4e5bc6004168:src/__tests__/browser/interop.browser.test.ts:generic-api-key:570',
+    ]);
+  });
+});
+
 describe('gate surface: coverage ratchet', () => {
   it('holds every coverage threshold at or above the measured floor', async () => {
     const configUrl = pathToFileURL(
@@ -230,5 +303,126 @@ describe('gate surface: coverage ratchet', () => {
     expect(patterns.filter(p => p.startsWith('!'))).toEqual(
       ALLOWED_COVERAGE_EXCLUSIONS
     );
+  });
+
+  it('README states the enforced thresholds, and no others, wherever it names them', async () => {
+    const configUrl = pathToFileURL(
+      path.join(REPO_ROOT, 'jest.config.js')
+    ).href;
+    const mod = (await import(configUrl)) as {
+      default: { coverageThreshold: { global: Record<string, number> } };
+    };
+    const { statements, branches, functions, lines } =
+      mod.default.coverageThreshold.global;
+
+    const readme = readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+    const stated = [
+      ...readme.matchAll(
+        /(\d+)% statements\W+(\d+)% branches\W+(\d+)% functions\W+(\d+)% lines/g
+      ),
+    ].map(([, ...figures]) => figures.map(Number));
+
+    // "Features" and "Testing". A third mention, or a reworded one that the
+    // pattern no longer sees, has to be looked at.
+    expect(stated).toEqual([
+      [statements, branches, functions, lines],
+      [statements, branches, functions, lines],
+    ]);
+  });
+});
+
+describe('gate surface: dependency overrides', () => {
+  const manifest = readPackageJson();
+  const { packages } = JSON.parse(
+    readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8')
+  ) as { packages: Record<string, LockedPackage> };
+  const overrides = Object.entries(manifest.overrides ?? {});
+
+  it.each(overrides)(
+    'holds %s at a caret floor that moves no parent to another major',
+    (name, floor) => {
+      // `>=x` or `*` would let npm jump to the next major.
+      expect(floor).toMatch(/^\^\d+\.\d+\.\d+$/);
+      const wanted = (floor as string).slice(1).split('.').map(Number);
+      const major = wanted[0] as number;
+
+      // A direct dependency is raised in its own range, never overridden.
+      expect({
+        ...manifest.dependencies,
+        ...manifest.devDependencies,
+        ...manifest.optionalDependencies,
+      }).not.toHaveProperty([name]);
+
+      // Every installed copy sits on the floor's major, at or above the floor.
+      // No copy at all means the override is stale and should be removed.
+      const versions = Object.entries(packages)
+        .filter(([location]) => location.endsWith(`node_modules/${name}`))
+        .map(([, locked]) => locked.version ?? '');
+      expect(versions.length).toBeGreaterThan(0);
+      for (const version of versions) {
+        expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+        const got = version.split('.').map(Number);
+        expect(got[0]).toBe(major);
+        const firstDifference = got
+          .map((part, i) => part - (wanted[i] as number))
+          .find(difference => difference !== 0);
+        expect(firstDifference ?? 0).toBeGreaterThanOrEqual(0);
+      }
+
+      // The rule against a blanket floor on a package used at several majors:
+      // each parent's own declared range must admit the floor's major. Caret,
+      // tilde, exact and `>=` spellings count; peer ranges are not read.
+      const admitsMajor = new RegExp(`^(\\^|~|>=)?\\s*${major}(\\.|$)`);
+      const parentsOffThisMajor = Object.entries(packages)
+        .map(([location, locked]) => ({
+          location,
+          range: { ...locked.optionalDependencies, ...locked.dependencies }[
+            name
+          ],
+        }))
+        .filter(({ range }) => range !== undefined)
+        .filter(
+          ({ range }) =>
+            !(range as string)
+              .split('||')
+              .some(part => admitsMajor.test(part.trim()))
+        );
+      expect(parentsOffThisMajor).toEqual([]);
+    }
+  );
+});
+
+describe('README: links inside the page', () => {
+  /**
+   * The anchor GitHub gives a heading. An emoji is dropped, but the invisible
+   * variation selector U+FE0F that follows some of them is a mark and stays, so
+   * a link to such a heading leads nowhere unless it carries it too.
+   */
+  const anchorOf = (heading: string): string =>
+    heading
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\p{M}\s_-]/gu, '')
+      .replace(/ /g, '-');
+
+  it('each lead to a heading that exists', () => {
+    const readme = readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+    // Without the code blocks: a `#` comment in one is not a heading.
+    const text = readme
+      .split(/^```/m)
+      .filter((_, index) => index % 2 === 0)
+      .join('');
+
+    const anchors = new Set<string>();
+    for (const [, heading] of text.matchAll(/^#{1,6} (.+)$/gm)) {
+      // A repeated heading gets a number.
+      const anchor = anchorOf(heading as string);
+      let unique = anchor;
+      for (let n = 1; anchors.has(unique); n += 1) unique = `${anchor}-${n}`;
+      anchors.add(unique);
+    }
+
+    const links = [...text.matchAll(/\]\(#([^)]+)\)/g)].map(([, to]) => to);
+    expect(links.length).toBeGreaterThan(100);
+    expect(links.filter(to => !anchors.has(to as string))).toEqual([]);
   });
 });

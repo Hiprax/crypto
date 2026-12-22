@@ -35,11 +35,50 @@ import { writeFile, unlink } from 'node:fs/promises';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import fc from 'fast-check';
 
 // Unique per-suite scratch directory. mkdtempSync creates the directory
 // atomically with a random suffix — the CodeQL-approved secure pattern
 // for temp-directory creation.
 const TEST_DIR = mkdtempSync(path.join(os.tmpdir(), 'hiprax-crypto-utils-'));
+
+const PATH_RULES = {
+  win32: { ...path.win32 },
+  linux: { ...path.posix },
+};
+
+/**
+ * Runs `check` with the platform name and the `node:path` functions of
+ * `validatePath` taken from `platform`, so that both sets of rules are tested
+ * on every machine.
+ */
+function underPathRulesOf(
+  platform: keyof typeof PATH_RULES,
+  check: () => void
+): void {
+  const rules = PATH_RULES[platform];
+  const realPlatform = Object.getOwnPropertyDescriptor(
+    process,
+    'platform'
+  ) as PropertyDescriptor;
+  const separator = jest.replaceProperty(path, 'sep', rules.sep);
+  const normalize = jest
+    .spyOn(path, 'normalize')
+    .mockImplementation(rules.normalize);
+  const resolve = jest.spyOn(path, 'resolve').mockImplementation(rules.resolve);
+  Object.defineProperty(process, 'platform', {
+    ...realPlatform,
+    value: platform,
+  });
+  try {
+    check();
+  } finally {
+    Object.defineProperty(process, 'platform', realPlatform);
+    resolve.mockRestore();
+    normalize.mockRestore();
+    separator.restore();
+  }
+}
 
 describe('Utils', () => {
   const tempDir = TEST_DIR;
@@ -96,24 +135,28 @@ describe('Utils', () => {
   describe('validatePath', () => {
     it('should validate valid paths', () => {
       expect(validatePath('valid/path.txt').isValid).toBe(true);
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         expect(validatePath('C:\\valid\\path.txt').isValid).toBe(true);
         expect(validatePath('D:\\another\\path.txt').isValid).toBe(true);
-      }
+      });
     });
 
     it('should reject paths with invalid characters', () => {
       expect(validatePath('invalid<path.txt').isValid).toBe(false);
       expect(validatePath('invalid"path.txt').isValid).toBe(false);
-      if (process.platform !== 'win32') {
+      underPathRulesOf('linux', () => {
         expect(validatePath('invalid:path.txt').isValid).toBe(false);
-      }
+        expect(validatePath('C:\\valid\\path.txt').isValid).toBe(false);
+      });
     });
 
     it('should reject colon in non-drive-letter position on Windows', () => {
-      if (process.platform === 'win32') {
-        expect(validatePath('C:\\path:invalid.txt').isValid).toBe(false);
-      }
+      underPathRulesOf('win32', () => {
+        expect(validatePath('C:\\path:invalid.txt')).toEqual({
+          isValid: false,
+          error: 'File path contains invalid characters',
+        });
+      });
     });
 
     it('should reject path traversal attempts', () => {
@@ -128,26 +171,24 @@ describe('Utils', () => {
       // segment. Previously the strict /^[a-zA-Z]:$/ drive-strip missed 'C:..'
       // and the exact includes('..') check failed, so all three wrongly returned
       // isValid:true. The fix strips the 'C:' prefix before the '..' scan.
-      if (process.platform !== 'win32') return;
-      const bs = String.fromCharCode(92); // backslash (avoids shell-escaping ambiguity)
-      const r1 = validatePath('C:..' + bs + 'Windows' + bs + 'foo');
-      expect(r1.isValid).toBe(false);
-      expect(r1.error).toBe('Path traversal is not allowed');
-
-      const r2 = validatePath('C:foo' + bs + '..' + bs + '..' + bs + 'bar');
-      expect(r2.isValid).toBe(false);
-      expect(r2.error).toBe('Path traversal is not allowed');
-
-      const r3 = validatePath('C:..');
-      expect(r3.isValid).toBe(false);
-      expect(r3.error).toBe('Path traversal is not allowed');
+      underPathRulesOf('win32', () => {
+        for (const candidate of [
+          'C:..\\Windows\\foo',
+          'C:foo\\..\\..\\bar',
+          'C:..',
+        ]) {
+          expect(validatePath(candidate)).toEqual({
+            isValid: false,
+            error: 'Path traversal is not allowed',
+          });
+        }
+      });
     });
 
     it('should still accept a legitimate absolute Windows path after the drive-strip fix', () => {
-      if (process.platform !== 'win32') return;
-      const bs = String.fromCharCode(92);
-      const r = validatePath('C:' + bs + 'Users' + bs + 'foo');
-      expect(r.isValid).toBe(true);
+      underPathRulesOf('win32', () => {
+        expect(validatePath('C:\\Users\\foo')).toEqual({ isValid: true });
+      });
     });
 
     it('should reject invalid input', () => {
@@ -672,9 +713,7 @@ describe('Utils', () => {
       await expect(retryWithBackoff(fn)).rejects.toThrow('String error');
     }, 10000);
 
-    it('should handle fallback error case', async () => {
-      // This test triggers the fallback error case when lastError is undefined
-      // This is a very edge case that's hard to trigger in practice
+    it('should turn a rejection with undefined into an Error', async () => {
       const fn = jest.fn().mockRejectedValue(undefined);
 
       await expect(
@@ -789,10 +828,8 @@ describe('Utils', () => {
     });
 
     it('should NOT retry any CryptoError of type INVALID_PASSWORD even with a non-password code', async () => {
-      // Defence-in-depth: the type check should also apply, not just
-      // the code allow-list. A CryptoError of type INVALID_PASSWORD
-      // with an arbitrary code is still a deterministic-failure
-      // surface and must not be retried.
+      // The code of a CryptoError does not matter here: without a transient
+      // cause it is not retried.
       const err = new CryptoError(
         'Password problem',
         CryptoErrorType.INVALID_PASSWORD,
@@ -807,8 +844,7 @@ describe('Utils', () => {
     });
 
     it('should retry generic errors (e.g. network timeout) under default policy', async () => {
-      // Generic, non-CryptoError errors continue to be retried — the
-      // new default policy only excludes password-class CryptoErrors.
+      // An error that is not a CryptoError is always retried by default.
       const fn = jest
         .fn()
         .mockRejectedValueOnce(new Error('ETIMEDOUT'))
@@ -823,13 +859,21 @@ describe('Utils', () => {
       expect(fn).toHaveBeenCalledTimes(3);
     });
 
-    it('should retry non-password CryptoError types under default policy', async () => {
-      // CryptoErrors that are NOT password-related (e.g. file errors,
-      // encryption failures) should still be retried by default.
+    it('should retry a CryptoError with a transient cause under default policy', async () => {
+      // The default policy retries a CryptoError only on evidence that the
+      // failure can go away. Until v1.9.1 this fixture had no cause and was
+      // retried all the same; `retry-policy.test.ts` pins that it no longer is.
       const fn = jest
         .fn()
         .mockRejectedValueOnce(
-          new CryptoError('Disk full', CryptoErrorType.FILE_ERROR, 'DISK_FULL')
+          new CryptoError(
+            'File busy',
+            CryptoErrorType.FILE_ERROR,
+            'FILE_BUSY',
+            {
+              cause: { code: 'EBUSY' },
+            }
+          )
         )
         .mockResolvedValue('recovered');
 
@@ -1447,19 +1491,19 @@ describe('Utils', () => {
 
   describe('validatePath - null bytes and control chars (Task 11/32)', () => {
     it('should reject path containing a literal null byte', () => {
-      const result = validatePath('foo bar.txt');
+      const result = validatePath('foo\u0000bar.txt');
       expect(result.isValid).toBe(false);
       expect(result.error).toBe('File path contains a null byte');
     });
 
     it('should reject path with null byte at the end', () => {
-      const result = validatePath('file.txt ');
+      const result = validatePath('file.txt\u0000');
       expect(result.isValid).toBe(false);
       expect(result.error).toBe('File path contains a null byte');
     });
 
     it('should reject path with null byte at the start', () => {
-      const result = validatePath(' file.txt');
+      const result = validatePath('\u0000file.txt');
       expect(result.isValid).toBe(false);
       expect(result.error).toBe('File path contains a null byte');
     });
@@ -1561,38 +1605,40 @@ describe('Utils', () => {
       // check passes because `path.normalize` collapses the cancel-out
       // to a clean path, but the resolved path escapes the configured
       // allowed root.
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('C:\\Users\\..\\Windows', {
           allowedRoot: 'C:\\Users',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      } else {
+      });
+      underPathRulesOf('linux', () => {
         const result = validatePath('/home/user/../etc', {
           allowedRoot: '/home/user',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      }
+      });
     });
 
     it('should NOT match when the input string-prefixes the root without a path separator (no /etc/sec ↔ /etc/secret)', () => {
       // The trailing-separator edge case: a naive `startsWith` would
       // accept `/etc/secret` for an `allowedRoot` of `/etc/sec`. The
       // segment-aware prefix match rejects this.
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('C:\\etc\\secret\\file.txt', {
           allowedRoot: 'C:\\etc\\sec',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      } else {
+      });
+      underPathRulesOf('linux', () => {
         const result = validatePath('/etc/secret/file.txt', {
           allowedRoot: '/etc/sec',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      }
+      });
     });
 
     it('should accept the allowed root with a trailing path separator', () => {
@@ -1608,40 +1654,40 @@ describe('Utils', () => {
     it('should accept Windows path with forward slashes when allowedRoot uses backslashes', () => {
       // Node.js normalizes `C:/Users/foo` and `C:\\Users\\foo` to the
       // same path on Windows; the validator should agree.
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('C:/Users/project/file.txt', {
           allowedRoot: 'C:\\Users\\project',
         });
         expect(result.isValid).toBe(true);
-      }
+      });
     });
 
     it('should accept Windows path with backslashes when allowedRoot uses forward slashes', () => {
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('C:\\Users\\project\\file.txt', {
           allowedRoot: 'C:/Users/project',
         });
         expect(result.isValid).toBe(true);
-      }
+      });
     });
 
     it('should perform case-insensitive comparison on Windows', () => {
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('c:\\users\\PROJECT\\file.txt', {
           allowedRoot: 'C:\\Users\\project',
         });
         expect(result.isValid).toBe(true);
-      }
+      });
     });
 
     it('should perform case-sensitive comparison on POSIX', () => {
-      if (process.platform !== 'win32') {
+      underPathRulesOf('linux', () => {
         const result = validatePath('/Home/User/file.txt', {
           allowedRoot: '/home/user',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      }
+      });
     });
 
     it('should reject when allowedRoot is an empty string', () => {
@@ -1660,7 +1706,7 @@ describe('Utils', () => {
 
     it('should reject when allowedRoot itself contains a null byte', () => {
       const result = validatePath('file.txt', {
-        allowedRoot: 'good root',
+        allowedRoot: 'good\u0000root',
       });
       expect(result.isValid).toBe(false);
       expect(result.error).toBe('allowedRoot contains invalid characters');
@@ -1698,7 +1744,7 @@ describe('Utils', () => {
 
     it('should reject control-character paths even when allowedRoot is provided', () => {
       const root = path.resolve(tempDir, 'project');
-      const result = validatePath('foo bar.txt', { allowedRoot: root });
+      const result = validatePath('foo\u0000bar.txt', { allowedRoot: root });
       expect(result.isValid).toBe(false);
       // The null-byte / control-char check fires before allowedRoot.
       expect(result.error).toBe('File path contains a null byte');
@@ -1728,7 +1774,7 @@ describe('Utils', () => {
     });
 
     it('should leave a single dot intact', () => {
-      // A lone `.` is not a traversal pattern and should survive.
+      // A dot in front of a name is not a traversal pattern and should survive.
       expect(sanitizeFilename('.txt')).toBe('.txt');
     });
 
@@ -1787,6 +1833,437 @@ describe('Utils', () => {
       // post-sanitization fallback path as well by passing characters
       // that all map to underscore.
       expect(sanitizeFilename('   ')).toBe('_');
+    });
+  });
+
+  // ---------------------------------------------------------------
+  // Names chosen by someone else: what sanitizeFilename has to
+  // neutralise, what createBackupPath must keep, and what validatePath
+  // refuses on Windows.
+  // ---------------------------------------------------------------
+
+  /** Names a Windows device answers to, whatever the letter case. */
+  const DEVICE_NAMES = [
+    ...['CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'],
+    ...[...'0123456789\u00b9\u00b2\u00b3'].flatMap(digit => [
+      `COM${digit}`,
+      `LPT${digit}`,
+    ]),
+  ];
+  /** Names that only look like one. */
+  const HARMLESS_NAMES = [
+    'console.txt',
+    'CONIN',
+    'CONOUT',
+    'com',
+    'com10',
+    'lpt.txt',
+    'COM\u2074',
+    'auxiliary',
+    'nul_',
+    'my.con',
+    'a.nul.txt',
+    '.con',
+  ];
+  /** Does Windows open a device for this name? Written without the library. */
+  const opensDevice = (name: string): boolean =>
+    DEVICE_NAMES.includes(
+      (name.split('.')[0] ?? '').replace(/ +$/, '').toUpperCase()
+    );
+  const ASTRAL = '\u{1F4A5}'; // one character, two UTF-16 units
+
+  describe('sanitizeFilename - names chosen by someone else', () => {
+    it.each([
+      ['../../.ssh/authorized_keys', '______.ssh_authorized_keys'],
+      ['/etc/cron.d/job', '_etc_cron.d_job'],
+      ['a\u0000b.txt', 'a_b.txt'],
+      ['report\u202Etxt.exe', 'report_txt.exe'],
+      ['CON', '_CON'],
+      ['NUL.txt', '_NUL.txt'],
+      ['trailing.', 'trailing'],
+      ['.', 'file'],
+      ['x\u001b[2Jy', 'x_[2Jy'],
+    ])('turns the audit name %j into %j', (name, expected) => {
+      expect(sanitizeFilename(name)).toBe(expected);
+    });
+
+    it('replaces every control character, one for one', () => {
+      const controls = [
+        ...Array.from({ length: 0x20 }, (_, code) => code),
+        ...Array.from({ length: 0x21 }, (_, i) => 0x7f + i), // DEL and C1
+      ];
+      const survivors = controls.filter(
+        code => sanitizeFilename(`a${String.fromCodePoint(code)}b`) !== 'a_b'
+      );
+      expect(survivors).toEqual([]);
+    });
+
+    it('replaces invisible and bidirectional format characters', () => {
+      const formats = [
+        ...[0x00ad, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f],
+        ...[0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2060, 0x2064],
+        ...[0x2066, 0x2067, 0x2068, 0x2069, 0xfeff, 0xfff9, 0xfffb],
+        ...[0xe0001, 0xe0041, 0xe007f], // astral: tag characters
+      ];
+      const survivors = formats.filter(
+        code => sanitizeFilename(`a${String.fromCodePoint(code)}b`) !== 'a_b'
+      );
+      expect(survivors).toEqual([]);
+    });
+
+    it('does not let a removed character join two dots', () => {
+      // Stripping the character instead of replacing it would give `..`.
+      expect(sanitizeFilename('.\u200B.')).toBe('._');
+      expect(sanitizeFilename('.\u0000.')).toBe('._');
+      expect(sanitizeFilename('.\u200B./.\u200B./x')).toBe('._._._._x');
+    });
+
+    it('still turns a run of white space, tabs and line breaks included, into one underscore', () => {
+      expect(sanitizeFilename('a\t\tb')).toBe('a_b');
+      expect(sanitizeFilename('a \r\n b')).toBe('a_b');
+      expect(sanitizeFilename('a\u2028\u2029b')).toBe('a_b');
+    });
+
+    it('keeps ordinary names in any script as they are', () => {
+      for (const name of [
+        'r\u00e9sum\u00e9.pdf',
+        '\u0646\u0627\u0645\u0647.txt',
+        '\u65e5\u672c\u8a9e.txt',
+        `${ASTRAL}.png`,
+        '.gitignore',
+        'archive.tar.gz',
+      ]) {
+        expect(sanitizeFilename(name)).toBe(name);
+      }
+    });
+
+    it('prefixes every reserved device name, in any case and with any extension', () => {
+      for (const device of DEVICE_NAMES) {
+        for (const name of [
+          device,
+          device.toLowerCase(),
+          `${device}.txt`,
+          `${device}.tar.gz`,
+        ]) {
+          expect(sanitizeFilename(name)).toBe(`_${name}`);
+        }
+      }
+    });
+
+    it('sees a device name behind a trailing dot', () => {
+      expect(sanitizeFilename('CON.')).toBe('_CON');
+    });
+
+    it('leaves names alone that only resemble a device name', () => {
+      for (const name of HARMLESS_NAMES) {
+        expect(sanitizeFilename(name)).toBe(name);
+      }
+    });
+
+    it('never ends a name with a dot', () => {
+      expect(sanitizeFilename('a.b.')).toBe('a.b');
+      expect(sanitizeFilename('...')).toBe('__');
+      expect(sanitizeFilename('a. .')).toBe('a._');
+      expect(sanitizeFilename(`${'a'.repeat(300)}.`)).toBe('a'.repeat(254));
+    });
+
+    it('cuts a long name between characters, never inside one', () => {
+      const cut = sanitizeFilename(ASTRAL.repeat(300));
+      // 127 characters are 254 units; half of the next one would fill the 255.
+      expect(cut).toBe(ASTRAL.repeat(127));
+
+      const withExtension = sanitizeFilename(`${ASTRAL.repeat(300)}.txt`);
+      expect(withExtension).toBe(`${ASTRAL.repeat(125)}.txt`);
+    });
+
+    it('cuts between characters at both ends of the surrogate range, and keeps all 255 of the one-unit characters beside it', () => {
+      for (const firstOrLast of ['\u{10000}', '\u{10ffff}']) {
+        expect(sanitizeFilename(firstOrLast.repeat(300))).toBe(
+          firstOrLast.repeat(127)
+        );
+      }
+      // Here the limit falls behind a whole character, which stays.
+      expect(sanitizeFilename(`a${'\u{10000}'.repeat(300)}`)).toBe(
+        `a${'\u{10000}'.repeat(127)}`
+      );
+      // Next to the surrogates, and one unit each.
+      for (const neighbour of ['\ud7ff', '\ue000']) {
+        expect(sanitizeFilename(neighbour.repeat(300))).toBe(
+          neighbour.repeat(255)
+        );
+      }
+    });
+
+    it('uses the full length when the cut falls between two characters', () => {
+      expect(sanitizeFilename(`a${ASTRAL.repeat(300)}`)).toBe(
+        `a${ASTRAL.repeat(127)}`
+      );
+    });
+
+    it('strips a dot that the cut has moved to the end', () => {
+      expect(sanitizeFilename(`${'a'.repeat(254)}.${'b'.repeat(300)}`)).toBe(
+        'a'.repeat(254)
+      );
+    });
+
+    it('does not create `..` where the cut meets the extension', () => {
+      const name = `${'a'.repeat(250)}.${'b'.repeat(50)}.txt`;
+      expect(sanitizeFilename(name)).toBe(`${'a'.repeat(250)}.txt`);
+    });
+
+    it('cuts the extension only when it fills the whole length by itself', () => {
+      const longest = `.${'e'.repeat(253)}`;
+      expect(sanitizeFilename(`ab${longest}`)).toBe(`a${longest}`);
+      expect(sanitizeFilename(`ab${longest}e`)).toBe(
+        `ab${longest.slice(0, -1)}`
+      );
+    });
+
+    it('prefixes a device name that only the cut has exposed', () => {
+      const extension = `.${'e'.repeat(251)}`;
+      const result = sanitizeFilename(`conX${extension}`);
+      expect(result.startsWith('_')).toBe(true);
+      expect(result.endsWith(extension)).toBe(true);
+      expect(result.length).toBeLessThanOrEqual(255);
+    });
+
+    it('keeps the length limit when the prefix is added to a full name', () => {
+      const result = sanitizeFilename(`CON.${'a'.repeat(300)}`);
+      expect(result).toBe(`_CON.${'a'.repeat(250)}`);
+      expect(result.length).toBe(255);
+    });
+
+    it('holds all of its promises for arbitrary names', () => {
+      const piece = fc.oneof(
+        fc.constantFrom('.', '..', ' ', '/', '\\', ':', '\u0000', '\u200b'),
+        fc.constantFrom('\u202e', '\n', '\u0085', '\u{E0041}', ASTRAL),
+        fc.constantFrom('con', 'NUL', 'Com', 'lpt', '1', '\u00b9', '$'),
+        fc.string({ unit: 'binary', maxLength: 4 }),
+        fc
+          .tuple(
+            fc.constantFrom('a', '.b', ASTRAL),
+            fc.integer({ min: 0, max: 260 })
+          )
+          .map(([unit, count]) => unit.repeat(count))
+      );
+      const names = fc
+        .array(piece, { minLength: 1, maxLength: 6 })
+        .map(pieces => pieces.join(''));
+
+      fc.assert(
+        fc.property(names, name => {
+          const result = sanitizeFilename(name);
+          expect(result).not.toBe('');
+          expect(result.length).toBeLessThanOrEqual(255);
+          expect(result).not.toMatch(/[\p{Cc}\p{Cf}\s<>:"/\\|?*]/u);
+          expect(result).not.toContain('..');
+          expect(result).not.toMatch(/[. ]$/);
+          expect(opensDevice(result)).toBe(false);
+          // `binary` strings hold no lone surrogate, so none may appear.
+          expect(result).not.toMatch(/\p{Cs}/u);
+          expect(sanitizeFilename(result)).toBe(result);
+        }),
+        { seed: 0x5f14, numRuns: 3000 }
+      );
+    });
+  });
+
+  describe('createBackupPath - the tail survives any name', () => {
+    const STAMP = String.raw`_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}_[0-9a-f]{6}`;
+    const backupName = (original: string, suffix?: string): string =>
+      path.basename(createBackupPath(`/dir/${original}`, suffix));
+
+    it('cuts a long name between characters', () => {
+      // With and without the `a`, the cut falls once between two characters and
+      // once inside one.
+      for (const start of ['', 'a']) {
+        const name = backupName(`${start}${ASTRAL.repeat(200)}.txt`);
+        expect(name).toMatch(
+          new RegExp(`^${start}(?:${ASTRAL})+${STAMP}\\.backup\\.txt$`, 'u')
+        );
+        expect(name.length).toBeLessThanOrEqual(255);
+        expect(name.length).toBeGreaterThan(250);
+      }
+    });
+
+    it('keeps the tail of a name that ends in dots', () => {
+      expect(backupName('notes...')).toMatch(
+        new RegExp(`^notes__${STAMP}\\.backup$`)
+      );
+    });
+
+    it('keeps the tail when a long name starts with a device name', () => {
+      // The prefix makes the name longer. The room for it has to come from the
+      // name: the sanitizer would take it from the suffix.
+      const name = backupName(`CON.${'a'.repeat(300)}.txt`);
+      expect(name).toMatch(new RegExp(`^_CON\\.a+${STAMP}\\.backup\\.txt$`));
+      expect(name.length).toBeLessThanOrEqual(255);
+    });
+
+    it('cuts an overlong extension, not the timestamp and the random part', () => {
+      // `path.extname` calls everything after the last dot an extension.
+      const seen = new Set<string>();
+      for (let i = 0; i < 8; i++) {
+        const name = backupName(`report.${'e'.repeat(240)}`);
+        expect(name).toMatch(new RegExp(`^${STAMP}\\.backup\\.e+$`));
+        expect(name.length).toBeLessThanOrEqual(255);
+        seen.add(name);
+      }
+      expect(seen.size).toBe(8);
+    });
+
+    it('cuts an overlong suffix, not the timestamp and the random part', () => {
+      // Without an extension of its own, the name takes the suffix for one.
+      const name = backupName('report', `.${'s'.repeat(240)}`);
+      expect(name).toMatch(new RegExp(`^${STAMP}\\.s+$`));
+      expect(name.length).toBeLessThanOrEqual(255);
+    });
+
+    it('cuts an overlong suffix before a short extension', () => {
+      for (const length of [223, 300]) {
+        const name = backupName('report.txt', `.${'s'.repeat(length)}`);
+        expect(name).toMatch(new RegExp(`^${STAMP}\\.s+\\.txt$`));
+        expect(name.length).toBeLessThanOrEqual(255);
+      }
+    });
+
+    it('keeps the extension when the cut leaves a dot at the end of the suffix', () => {
+      // `..txt` would become `__txt`. The unit the dot took goes to the name.
+      const suffix = `.${'s'.repeat(221)}.${'x'.repeat(50)}`;
+      expect(backupName('report.txt', suffix)).toMatch(
+        new RegExp(`^r${STAMP}\\.s{221}\\.txt$`)
+      );
+    });
+
+    it('keeps the extension when the suffix itself ends in dots', () => {
+      for (const [original, suffix, ending] of [
+        ['report.txt', '.bak.', '.bak.txt'],
+        ['report.txt', '.bak..', '.bak.txt'],
+        ['report.markdown', '.bak.', '.bak.markdown'],
+        ['report.markdown', '...', '.markdown'],
+      ] as const) {
+        const name = backupName(original, suffix);
+        expect(name).toMatch(new RegExp(`^report${STAMP}\\.`));
+        expect(name.slice('report'.length + 27)).toBe(ending);
+      }
+    });
+
+    it('cuts the suffix, not the extension, when both have the same length', () => {
+      const name = backupName(
+        `report.${'e'.repeat(119)}`,
+        `.${'s'.repeat(119)}`
+      );
+      expect(name).toMatch(new RegExp(`^${STAMP}\\.s{106}\\.e{119}$`));
+    });
+
+    it('keeps the timestamp and the random part when suffix and extension are both too long', () => {
+      // The longer one gives way completely; the rest of the other is kept.
+      for (const [suffix, extension, kept] of [
+        [300, 240, 'e'],
+        [240, 245, 's'],
+      ] as const) {
+        const name = backupName(
+          `report.${'e'.repeat(extension)}`,
+          `.${'s'.repeat(suffix)}`
+        );
+        expect(name).toMatch(new RegExp(`^${STAMP}\\.${kept}+$`));
+        expect(name.length).toBe(254);
+      }
+    });
+  });
+
+  describe('validatePath - names Windows does not store as written', () => {
+    const REAL_PLATFORM = Object.getOwnPropertyDescriptor(
+      process,
+      'platform'
+    ) as PropertyDescriptor;
+    /** `jest.replaceProperty` refuses read-only properties. */
+    const setPlatform = (value: typeof process.platform): void => {
+      Object.defineProperty(process, 'platform', { ...REAL_PLATFORM, value });
+    };
+    afterEach(() => {
+      Object.defineProperty(process, 'platform', REAL_PLATFORM);
+    });
+
+    const REFUSED = {
+      isValid: false,
+      error:
+        'File path contains a name that is reserved on Windows or ends with a dot or a space',
+    };
+    const BAD_NAMES = [
+      ...DEVICE_NAMES,
+      'nul.txt',
+      'Con.tar.gz',
+      'CON .txt',
+      'lpt1 ',
+      'trailing.',
+      'trailing ',
+      '...',
+      '.. ',
+      '. ',
+    ];
+
+    it.each(BAD_NAMES)('refuses %j as a segment on win32', name => {
+      setPlatform('win32');
+      for (const candidate of [
+        name,
+        `C:\\out\\${name}`,
+        `C:/out/${name}`,
+        `C:\\out\\${name}\\file.txt`,
+        `C:${name}`,
+      ]) {
+        expect(validatePath(candidate)).toEqual(REFUSED);
+      }
+    });
+
+    it.each(BAD_NAMES)('accepts %j as a segment elsewhere', name => {
+      setPlatform('linux');
+      expect(validatePath(`out/${name}`)).toEqual({ isValid: true });
+      expect(validatePath(`out/${name}/file.txt`)).toEqual({ isValid: true });
+    });
+
+    it('still accepts ordinary paths on win32', () => {
+      setPlatform('win32');
+      for (const candidate of [
+        ...HARMLESS_NAMES.map(name => `C:\\out\\${name}`),
+        'C:\\',
+        'C:\\out\\',
+        'C:\\out\\.\\file.txt',
+        '.\\file.txt',
+        '\\\\server\\share\\file.txt',
+        'out/file with spaces.txt',
+      ]) {
+        expect(validatePath(candidate)).toEqual({ isValid: true });
+      }
+    });
+
+    it('leaves `..` to the traversal check', () => {
+      setPlatform('win32');
+      expect(validatePath('../CON')).toEqual({
+        isValid: false,
+        error: 'Path traversal is not allowed',
+      });
+      expect(validatePath('out/../file.txt')).toEqual({ isValid: true });
+    });
+
+    it('refuses the name before it looks at allowedRoot', () => {
+      setPlatform('win32');
+      const root = path.join(tempDir, 'root');
+      for (const candidate of [
+        path.join(root, 'CON'),
+        path.join(tempDir, 'CON'), // also outside the root
+      ]) {
+        expect(validatePath(candidate, { allowedRoot: root })).toEqual(REFUSED);
+      }
+    });
+
+    it('accepts on win32 whatever sanitizeFilename returns', () => {
+      setPlatform('win32');
+      for (const name of [...BAD_NAMES, 'a\u0000b', '..', 'x:y', '.']) {
+        expect(validatePath(`C:\\out\\${sanitizeFilename(name)}`)).toEqual({
+          isValid: true,
+        });
+      }
     });
   });
 });

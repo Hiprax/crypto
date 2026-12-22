@@ -1,0 +1,6 @@
+# False positive in the history: README prose ("..., derived from the password,
+# AES-256-GCM-wraps a fresh ..."), not a secret. The sentence has been reworded.
+d009b7d53e1a17c41cc084804874c99500363198:README.md:generic-api-key:831
+# False positive in the history: the published test key of RFC 5869, appendix A.1,
+# in a browser test. The test now holds it in two halves.
+28aa9fa4f6ce023879880bdf3acb4e5bc6004168:src/__tests__/browser/interop.browser.test.ts:generic-api-key:570

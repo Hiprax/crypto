@@ -16,16 +16,16 @@
 
 ## Contents
 
-|                     |                                                                                                                                                                                                                                                                                                                                                             |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Getting started** | [Features](#-features) · [Installation](#-installation) · [Module system](#module-system) · [Argon2 providers](#argon2-providers-native-node-built-in-wasm) · [Browser build](#browser-build) · [CommonJS interop](#commonjs-interop) · [Quick Start](#-quick-start)                                                                                        |
-| **Reference**       | [API Reference](#-api-reference) · [Constructor options](#constructor) · [Methods](#methods) · [Types and enums](#types-and-enums) · [Utility functions](#utility-functions) · [Wire-format and codec exports](#wire-format-and-codec-exports) · [Full export surface](#full-export-surface-at-a-glance)                                                    |
-| **Runtimes**        | [Isomorphic API & browser support](#-isomorphic-api--browser-support) · [Cross-runtime interop](#cross-runtime-interop) · [Browser Argon2id profile](#browser-argon2id-profile-32-mib-default-and-the-128-mib-decrypt-caveat) · [CSP for WASM](#content-security-policy-wasm) · [Node-only methods in the browser](#node-only-methods-throw-in-the-browser) |
-| **Formats**         | [Ciphertext format (v1)](#ciphertext-format-v1) · [Container mode (v2)](#-container-mode-v2-envelope) · [Container format (v2)](#container-format-v2) · [Telling the formats apart](#telling-the-formats-apart)                                                                                                                                             |
-| **Configuration**   | [Sync vs async](#asynchronous-vs-synchronous-operations) · [Progress callbacks](#progress-callbacks-for-file-ops) · [Security levels](#security-levels) · [Password requirements](#password-requirements)                                                                                                                                                   |
-| **Security**        | [Security features](#-security-features) · [(key, IV) reuse boundary](#aes-gcm-key-iv-reuse--security-boundary-for-the-low-level-api) · [Post-quantum security](#-post-quantum-security) · [Threat model](#-threat-model) · [SECURITY.md](SECURITY.md)                                                                                                      |
-| **Errors**          | [Error handling](#-error-handling) · [Error types](#error-types) · [AES-GCM size limit](#the-aes-gcm-per-invocation-size-limit) · [Container error codes](#container-error-codes)                                                                                                                                                                           |
-| **Project**         | [Testing](#-testing) · [Benchmarks](#-benchmarks) · [Development](#-development) · [Contributing](#-contributing) · [Changelog](CHANGELOG.md) · [License](#-license)                                                                                                                                                                                        |
+|                     |                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Getting started** | [Features](#-features) · [Installation](#-installation) · [Module system](#module-system) · [Argon2 providers](#argon2-providers-native-node-built-in-wasm) · [Browser build](#browser-build) · [CommonJS interop](#commonjs-interop) · [Quick Start](#-quick-start)                                                                                                            |
+| **Reference**       | [API Reference](#-api-reference) · [Constructor options](#constructor) · [Methods](#methods) · [Types and enums](#types-and-enums) · [Utility functions](#utility-functions) · [Wire-format and codec exports](#wire-format-and-codec-exports) · [Full export surface](#full-export-surface-at-a-glance)                                                                        |
+| **Runtimes**        | [Isomorphic API & browser support](#-isomorphic-api--browser-support) · [Cross-runtime interop](#cross-runtime-interop) · [Browser Argon2id profile](#browser-argon2id-profile-32-mib-default-and-the-128-mib-decrypt-caveat) · [CSP for WASM](#content-security-policy-wasm) · [Node-only methods in the browser](#node-only-methods-throw-in-the-browser)                     |
+| **Formats**         | [Ciphertext format (v1)](#ciphertext-format-v1) · [Key-committing format (v3)](#key-committing-format-v3) · [Container mode (v2)](#-container-mode-v2-envelope) · [Container format (v2)](#container-format-v2) · [Telling the formats apart](#telling-the-formats-apart) · [One ciphertext, many strings](#one-ciphertext-many-strings)                                                                                                                                                                 |
+| **Configuration**   | [Sync vs async](#asynchronous-vs-synchronous-operations) · [Progress callbacks](#progress-callbacks-for-file-ops) · [Security levels](#security-levels) · [Password requirements](#password-requirements)                                                                                                                                                                       |
+| **Security**        | [Security features](#-security-features) · [Input validation](#input-validation) · [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext) · [Key commitment](#aes-gcm-is-not-key-committing) · [(key, IV) reuse boundary](#aes-gcm-key-iv-reuse--security-boundary-for-the-low-level-api) · [Post-quantum security](#-post-quantum-security) · [Threat model](#-threat-model) · [SECURITY.md](SECURITY.md) |
+| **Errors**          | [Error handling](#-error-handling) · [Error types](#error-types) · [The original error](#the-original-error-cause) · [AES-GCM size limit](#the-aes-gcm-per-invocation-size-limit) · [Container error codes](#container-error-codes)                                                                                                                                                                                               |
+| **Project**         | [Testing](#-testing) · [Remote test execution guide](#remote-test-execution-guide) · [Benchmarks](#-benchmarks) · [Development](#-development) · [Contributing](#-contributing) · [Changelog](CHANGELOG.md) · [License](#-license)                                                                                                                                                                                                            |
 
 ---
 
@@ -35,13 +35,13 @@
 - 🔑 **Argon2id** memory-hard key derivation
 - 🌐 **Isomorphic (Node + browser)** — the same `encryptBytes` / `decryptBytes` / `encryptText` / `decryptText` run in Node and the browser over **one** wire format, so a ciphertext produced in one runtime decrypts in the other ([details](#-isomorphic-api--browser-support))
 - 🔮 **Post-quantum resistant by design** — symmetric-only cryptography, nothing for Shor's algorithm to break ([proofs](#-post-quantum-security))
-- 📁 **Streaming file encryption AND decryption** (bounded memory regardless of file size) with atomic temp-file output
+- 📁 **Streaming file encryption AND decryption** (bounded memory regardless of file size). The output is written to a temp file and renamed into place once it is complete; [Output files](#output-files) has the exact rules, what a crash can leave behind and how Windows differs
 - 📦 **Container mode** — an optional authenticated v2 envelope with confidential metadata (filename/mime) and an embedded, re-verified plaintext hash ([details](#-container-mode-v2-envelope))
 - 🛡️ **Memory-safe** operations with secure clearing
 - ✅ **Strong password** validation with detailed feedback
 - 🔄 **Cross-platform** compatibility
 - 📝 **Full TypeScript** support with strict typing
-- 🧪 **Comprehensive testing** — 1,261 tests: 1,224 in the Node suite (28 files, Jest) plus 37 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (96% statements / 88% branches / 98% functions / 96% lines)
+- 🧪 **Comprehensive testing** — 2,887 tests: 2,836 in the Node suite (42 files, Jest) plus 51 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 93% branches / 98% functions / 98% lines)
 - 🚀 **Modern ES modules** with tree-shaking support
 - 🔒 **Security-focused** with constant-time comparisons
 - 🔑 **Default passphrase** support for simplified usage
@@ -51,6 +51,8 @@
 ```bash
 npm install @hiprax/crypto
 ```
+
+Install it from the npm registry, as above. An installation from a git URL (`npm install github:Hiprax/crypto`) also downloads this repository's development dependencies and runs its build on your machine, because the repository holds no compiled code. It also has no registry signature and no provenance attestation to check.
 
 ### Module system
 
@@ -228,6 +230,21 @@ const encryptedWithCustom = await crypto.encryptText(
 );
 ```
 
+**Only an absent password selects the default.** Omit the argument, or pass `undefined`. Any other value is taken as the password you meant, and an unusable one (`''`, `null`, `0`, `false` or any other non-string) is refused with `CryptoError(INVALID_INPUT, 'INVALID_PASSWORD')`, before any key is derived or any file is written. This holds for every encrypt and decrypt method that takes a password.
+
+```typescript
+await crypto.decryptText(encrypted); // uses the default passphrase
+await crypto.decryptText(encrypted, undefined); // the same
+await crypto.decryptText(encrypted, ''); // throws INVALID_PASSWORD
+```
+
+> **Do not pass caller-supplied passwords to a manager that holds a default.** A missing value still arrives as `undefined`: for a request body without a `password` property, `crypto.decryptText(blob, body.password)` is the same call as `crypto.decryptText(blob)`, so it uses your passphrase and returns the plaintext. The library cannot tell the two apart. Use two managers: one with the `defaultPassphrase` for your own data, and one without it for passwords that come from outside, which refuses a missing password as well as an empty one.
+
+**Upgrading from v1.9.1 or earlier.** Those versions silently used the default passphrase for an explicit `''`, `null` or other falsy value.
+
+- If you passed one to mean "use the default", omit the argument. Where another argument follows the password (`progress` in the four file methods, `meta` in `encryptContainer`), pass `undefined` in its place: `crypto.encryptFile(input, output, undefined, onProgress)`.
+- Data encrypted that way was sealed under the default passphrase, not under an empty password. It still decrypts when you omit the argument.
+
 > **Memory-retention caveat.** Configuring `defaultPassphrase` keeps the password resident as a regular V8 string for the full lifetime of the `CryptoManager` instance — and beyond, until V8's garbage collector reclaims any internal copies the engine made along the way (interning, deopt paths, etc.). The library cannot scrub V8 strings; `secureClear` only zero-fills `Buffer`-backed allocations. For long-lived processes that handle sensitive data, **prefer passing the password explicitly to each encrypt/decrypt call**: that bounds the password's V8-string lifetime to the call frame instead of the manager. The convenience of `defaultPassphrase` is appropriate for short-lived scripts, CLI tools, or scopes where the password's residency in process memory is not part of your threat model. See the [Threat Model](#-threat-model) section below for the broader memory-hygiene picture.
 
 ### File Encryption
@@ -339,15 +356,18 @@ const crypto = new CryptoManager(options?: CryptoManagerOptions);
 - `timeCost` (number): Argon2 time cost (default: 3)
 - `parallelism` (number): Argon2 parallelism (default: 1)
 - `aad` (string): Custom Additional Authenticated Data (default: 'secure-crypto-tool-v2')
-- `defaultPassphrase` (string): Default passphrase to use when no password is provided to encryption/decryption methods
-- `legacyMode` (`'auto' | 'strict' | 'reject'`): How to handle legacy (pre-v1) ciphertexts during decryption — `'auto'` (default) accepts them, `'strict'` rejects with `LEGACY_FORMAT_REJECTED`, `'reject'` rejects with `UNSUPPORTED_FORMAT`. New ciphertexts are always produced in v1 format. See [Ciphertext Format](#ciphertext-format-v1).
-- `pbkdf2Iterations` (number): PBKDF2 iteration count for sync key derivation (default: **600000** — matches OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256). The chosen value is embedded in every v1 ciphertext header produced by sync paths so it travels with the ciphertext and decryption remains correct even if you change the default later. Must be a positive integer.
-- `legacyPbkdf2Iterations` (number): PBKDF2 iteration count assumed when decrypting **legacy v0** sync ciphertexts (those produced before the versioned ciphertext format and which carry no embedded iteration count). Default: 100000 — the value baked into every v0 sync ciphertext produced by versions of this library prior to 0.11.0. Override only if you have legacy data that was produced with a non-default iteration count. Has no effect on v1 ciphertexts.
+- `defaultPassphrase` (string): Default passphrase to use when the `password` argument of an encryption/decryption method is omitted or `undefined`. Any other unusable value (`''`, `null`, a non-string) is refused with `INVALID_PASSWORD` and never selects it. A manager that holds one must not receive caller-supplied passwords; see [Using Default Passphrase](#using-default-passphrase).
+- `legacyMode` (`'auto' | 'strict' | 'reject'`): How to handle legacy (pre-v1) ciphertexts during decryption — `'auto'` (default) accepts them, `'strict'` rejects with `LEGACY_FORMAT_REJECTED`, `'reject'` rejects with `UNSUPPORTED_FORMAT`. It does not affect the format of new ciphertexts. See [Ciphertext Format](#ciphertext-format-v1).
+- `pbkdf2Iterations` (number): PBKDF2 iteration count for sync key derivation (default: **600000** — matches OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256). The chosen value is embedded in every ciphertext header produced by sync paths so it travels with the ciphertext, and decryption uses it even if you change this option later, as long as it is within the manager's [`decryptKdfLimits`](#decrypting-untrusted-ciphertext) (by default up to 2,000,000 iterations, or up to this manager's own count if that is higher). Must be a positive integer.
+- `legacyPbkdf2Iterations` (number): PBKDF2 iteration count assumed when decrypting **legacy v0** sync ciphertexts (those produced before the versioned ciphertext format and which carry no embedded iteration count). Default: 100000 — the value baked into every v0 sync ciphertext produced by versions of this library prior to 0.11.0. Override only if you have legacy data that was produced with a non-default iteration count. Has no effect on v1 and v3 ciphertexts.
 - `skipPasswordValidation` (boolean): When `true`, the constructor skips strength validation of `defaultPassphrase` only (default: `false`). This does **not** disable encryption-time password validation, and does **not** disable Unicode NFC normalisation — use it solely to construct a manager for decrypting legacy data whose password predates the current strength rules. See [Password Requirements](#password-requirements).
-- `decryptKdfLimits` (object): Ceilings — and optional floors — on the KDF cost this manager will honour from a **ciphertext's own header** when decrypting. A ciphertext carries the Argon2id/PBKDF2 parameters that produced it, and those bytes are not authenticated until after a key has been derived, so they control how much work an attacker can make you do before you can reject their input. Defaults to a generous but bounded budget (Node: `maxMemoryCost: 2 ** 19` = 512 MiB, `maxTimeCost: 10`, `maxParallelism: 16`, `maxWork: 2 ** 22` KiB-passes, `maxPbkdf2Iterations: 2_000_000`; the browser build is tighter still at `2 ** 18` / `2 ** 20`). Each omitted ceiling widens to _this instance's own_ cost, so a manager can always decrypt its own output. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext).
+- `decryptKdfLimits` (object): Ceilings — and optional floors — on the KDF cost this manager will honour from a **ciphertext's own header** when decrypting. A ciphertext carries the Argon2id/PBKDF2 parameters that produced it, and those bytes are not authenticated until after a key has been derived, so they control how much work an attacker can make you do before you can reject their input. Defaults to a generous but bounded budget (Node: `maxMemoryCost: 2 ** 19` = 512 MiB, `maxTimeCost: 10`, `maxParallelism: 16`, `maxWork: 2 ** 22` KiB-passes, `maxPbkdf2Iterations: 2_000_000`; the browser build is tighter still at `2 ** 18` / `2 ** 20`). Each omitted ceiling widens to _this instance's own_ cost, so a manager can always decrypt its own output, unless you set a ceiling below that cost or a floor above it. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext).
 - `legacyHeaderAad` (boolean): Backward-compat shim for v1 ciphertexts produced by **v1.0.0** (default: `false`). When `true`, v1 ciphertext AAD reverts to the v1.0.0 format (just `aad`, header bytes not bound) so v1.0.0-produced ciphertexts still decrypt; the default `false` binds the header bytes into the AAD. Affects v1 ciphertexts only (v0 always uses `aad` alone). Leave `false` for new code; use only as a temporary migration aid. See [Migration: v1.0.0 → v1.1.0](#migration-v100--v110).
+- `strictEncoding` (boolean): When `true`, `decryptText` and `decryptTextSync` accept only the exact string that encrypting produced, and refuse any other form of it with `INVALID_BASE64URL` before deriving a key (default: `false`). Set it if your application recognises a ciphertext by its string, for example in a list of used tokens. See [One ciphertext, many strings](#one-ciphertext-many-strings).
+- `keyCommitment` (boolean): When `true`, the text, bytes and file methods, async and synchronous, write the key-committing format v3 instead of v1 (default: `false`). Such a ciphertext is 32 bytes longer and opens under one password only. Containers are not affected. See [Key-committing format (v3)](#key-committing-format-v3).
+- `requireKeyCommitment` (boolean): When `true`, the methods that decrypt text, bytes and files, async and synchronous, open only v3 and refuse everything else before deriving a key, normally with `KEY_COMMITMENT_REQUIRED` (default: `false`). Needs `keyCommitment: true`. **`decryptContainer` and the low-level `decryptData` do not apply it.** See [Key-committing format (v3)](#key-committing-format-v3).
 
-**Every option is validated in the constructor, so a misconfiguration fails at construction rather than at first use.** Each rejection is a `CryptoError` with a specific `code`:
+**The constructor checks the options, so a misconfiguration fails at construction rather than at first use.** Each rejection is a `CryptoError` with a specific `code`. Two options are not checked: `legacyHeaderAad` and `skipPasswordValidation` are on only if they are exactly `true`, and any other value, such as the string `'true'`, counts as off. An empty `defaultPassphrase` counts as not set, for example one from an empty environment variable, and with `skipPasswordValidation: true` the passphrase is not checked at all. In these two cases you notice an empty value, or one that is not a string, only when a call needs it, with `INVALID_PASSWORD`. Pass an object or nothing: `new CryptoManager(null)` throws a plain `TypeError`.
 
 | Rejected value                                                                                                                                                                                                                                                                                                 | `code`                                                                    | `type`             |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------ |
@@ -358,7 +378,10 @@ const crypto = new CryptoManager(options?: CryptoManagerOptions);
 | `legacyPbkdf2Iterations` not a positive integer / above `10_000_000`                                                                                                                                                                                                                                           | `INVALID_LEGACY_PBKDF2_ITERATIONS` / `LEGACY_PBKDF2_ITERATIONS_TOO_LARGE` | `INVALID_INPUT`    |
 | `legacyMode` not one of `'auto'`/`'strict'`/`'reject'`                                                                                                                                                                                                                                                         | `INVALID_LEGACY_MODE`                                                     | `INVALID_INPUT`    |
 | `aad` not a string                                                                                                                                                                                                                                                                                             | `INVALID_AAD`                                                             | `INVALID_INPUT`    |
-| `defaultPassphrase` too weak (unless `skipPasswordValidation: true`)                                                                                                                                                                                                                                           | `WEAK_PASSWORD`                                                           | `INVALID_PASSWORD` |
+| `strictEncoding` not a boolean                                                                                                                                                                                                                                                                                 | `INVALID_STRICT_ENCODING`                                                 | `INVALID_INPUT`    |
+| `keyCommitment` or `requireKeyCommitment` not a boolean                                                                                                                                                                                                                                                        | `INVALID_KEY_COMMITMENT`                                                  | `INVALID_INPUT`    |
+| `requireKeyCommitment: true` without `keyCommitment: true`                                                                                                                                                                                                                                                     | `INVALID_KEY_COMMITMENT_OPTIONS`                                          | `INVALID_INPUT`    |
+| `defaultPassphrase` not empty and too weak, or not a string (unless `skipPasswordValidation: true`)                                                                                                                                                                                                            | `WEAK_PASSWORD`                                                           | `INVALID_PASSWORD` |
 | `decryptKdfLimits` not a plain object / a ceiling that is not a positive integer / a floor that is negative / a floor above the largest value its ceilings can actually reach (`min(maxWork, maxMemoryCost × maxTimeCost)`, so an unsatisfiable policy is caught at construction rather than on first decrypt) | `INVALID_DECRYPT_KDF_LIMITS`                                              | `INVALID_INPUT`    |
 | any `decryptKdfLimits` field — ceiling **or** floor — above the corresponding wire-format cap (no header could carry such a value, so the limit could never bind)                                                                                                                                              | `DECRYPT_KDF_LIMIT_TOO_LARGE`                                             | `INVALID_INPUT`    |
 
@@ -366,9 +389,11 @@ The `memoryCost >= 8 * parallelism` floor is RFC 9106 §3.1 and is checked on th
 
 #### Methods
 
+In every encrypt/decrypt method below that takes a `password`, omitting it (or passing `undefined`) selects the `defaultPassphrase`, if the manager holds one. Without one, or with an explicit `''`, `null` or non-string, the call fails with `INVALID_PASSWORD`. See [Using Default Passphrase](#using-default-passphrase).
+
 ##### `encryptText(text: string, password?: string): Promise<string>`
 
-Encrypts text with a password using Argon2id key derivation. If no password is provided and a default passphrase is set, the default passphrase will be used.
+Encrypts text with a password using Argon2id key derivation. If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used.
 
 ```typescript
 const encrypted = await crypto.encryptText(
@@ -384,7 +409,7 @@ const encrypted = await crypto.encryptText('Hello World');
 
 ##### `decryptText(encryptedText: string, password?: string): Promise<string>`
 
-Decrypts text with a password. If no password is provided and a default passphrase is set, the default passphrase will be used.
+Decrypts text with a password. If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used. By default a string that was line-wrapped or converted to standard base64 opens too; `strictEncoding: true` refuses it, see [One ciphertext, many strings](#one-ciphertext-many-strings).
 
 ```typescript
 const decrypted = await crypto.decryptText(encrypted, 'MySecureP@ssw0rd123!');
@@ -397,7 +422,7 @@ const decrypted = await crypto.decryptText(encrypted);
 
 ##### `encryptBytes(data: Uint8Array, password?: string): Promise<Uint8Array>`
 
-**Isomorphic** in-memory encryption — the same method (and the same output bytes) runs in Node and the browser. Encrypts raw bytes with Argon2id key derivation, producing a v1 ciphertext in the text byte layout `[header:22][salt:32][iv:12][tag:16][ciphertext]`. `encryptText` is a thin base64url wrapper over this method, so there is exactly one wire format. The empty `Uint8Array` is accepted and produces a valid authenticated ciphertext; the caller's `data` buffer is never mutated or scrubbed. See [Isomorphic API & Browser Support](#-isomorphic-api--browser-support).
+**Isomorphic** in-memory encryption — the same method (and the same output bytes) runs in Node and the browser. Encrypts raw bytes with Argon2id key derivation, producing a v1 ciphertext in the text byte layout `[header:22][salt:32][iv:12][tag:16][ciphertext]`, or a [v3](#key-committing-format-v3) one with `keyCommitment`. `encryptText` is a thin base64url wrapper over this method, so both write the same bytes. The empty `Uint8Array` is accepted and produces a valid authenticated ciphertext; the caller's `data` buffer is never mutated or scrubbed. See [Isomorphic API & Browser Support](#-isomorphic-api--browser-support).
 
 ```typescript
 const bytes = new TextEncoder().encode('Hello World');
@@ -407,7 +432,7 @@ const ct = await crypto.encryptBytes(bytes, 'MySecureP@ssw0rd123!');
 
 ##### `decryptBytes(data: Uint8Array, password?: string): Promise<Uint8Array>`
 
-**Isomorphic** counterpart of `encryptBytes`. Decrypts v1 (Argon2id) or legacy v0 ciphertext bytes, mirroring `decryptText`'s byte path exactly (header parse, embedded-parameter override, header-bound AAD, and the `legacyMode` v0 fallback). Every confidentiality-relevant failure (wrong password, tampering) surfaces as the generic `DECRYPTION_FAILED`.
+**Isomorphic** counterpart of `encryptBytes`. Decrypts v1 or [v3](#key-committing-format-v3) (Argon2id) or legacy v0 ciphertext bytes, mirroring `decryptText`'s byte path exactly (header parse, embedded-parameter override, header-bound AAD, and the `legacyMode` v0 fallback). A wrong password and a change behind the header give the same generic code, `DECRYPTION_FAILED`. A changed header or a shortened ciphertext can give a more specific one, whatever the password.
 
 ```typescript
 const back = await crypto.decryptBytes(ct, 'MySecureP@ssw0rd123!');
@@ -429,7 +454,7 @@ const encrypted = crypto.encryptTextSync('Hello World');
 
 ##### `decryptTextSync(encryptedText: string, password?: string): string`
 
-Synchronous version of text decryption. Uses PBKDF2 for key derivation instead of Argon2id for synchronous operation.
+Synchronous version of text decryption. Uses PBKDF2 for key derivation instead of Argon2id for synchronous operation. `strictEncoding` applies as in `decryptText`.
 
 ```typescript
 const decrypted = crypto.decryptTextSync(encrypted, 'MySecureP@ssw0rd123!');
@@ -442,7 +467,7 @@ const decrypted = crypto.decryptTextSync(encrypted);
 
 ##### `encryptFile(inputPath: string, outputPath: string, password?: string, progress?: ProgressCallback): Promise<void>`
 
-Encrypts a file with a password. Uses streaming, so peak memory is bounded by the stream's high-water mark regardless of input size. Output is written to a sibling temp file (`${outputPath}.<random>.tmp`) and atomically renamed to `outputPath` only on full success — readers of `outputPath` therefore never observe a half-written ciphertext, and any pre-existing file at `outputPath` is preserved if encryption errors out. If no password is provided and a default passphrase is set, the default passphrase will be used. Automatically creates the output directory if it doesn't exist. The optional `progress` callback receives `(bytesProcessed, totalBytes)` events — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops) for the contract.
+Encrypts a file with a password. Uses streaming, so peak memory is bounded by the stream's high-water mark regardless of input size. Output is written to a sibling temp file (`${outputPath}.<random>.tmp`) and atomically renamed to `outputPath` only on full success — readers of `outputPath` therefore do not see a half-written ciphertext (Windows has one exception), and an existing file at `outputPath` is replaced only at the very end; for the exact rules see [Output files](#output-files). If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used. Automatically creates the output directory if it doesn't exist. The input must be a regular file; see [Input files](#input-files). The optional `progress` callback receives `(bytesProcessed, totalBytes)` events — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops) for the contract.
 
 ```typescript
 await crypto.encryptFile('input.txt', 'output.enc', 'MySecureP@ssw0rd123!');
@@ -465,7 +490,7 @@ await crypto.encryptFile(
 
 ##### `decryptFile(inputPath: string, outputPath: string, password?: string, progress?: ProgressCallback): Promise<void>`
 
-Decrypts a file with a password. **Streams** the ciphertext through `crypto.createDecipheriv()` so the full ciphertext never sits in memory at once — multi-GiB ciphertexts decrypt with bounded memory. Output is written to a sibling temp file and atomically renamed to `outputPath` only after `decipher.final()` validates the GCM auth tag. Both v0 (legacy, no header) and v1 (preferred, 22-byte header) ciphertext layouts are supported (subject to the constructor's `legacyMode` for v0). If no password is provided and a default passphrase is set, the default passphrase will be used. Automatically creates the output directory if it doesn't exist. The optional `progress` callback receives `(bytesProcessed, totalBytes)` events where both values are denominated in input ciphertext bytes — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops).
+Decrypts a file with a password. **Streams** the ciphertext through `crypto.createDecipheriv()` so the full ciphertext never sits in memory at once — multi-GiB ciphertexts decrypt with bounded memory. Output is written to a sibling temp file and atomically renamed to `outputPath` only after `decipher.final()` validates the GCM auth tag. On POSIX systems a new output is readable by its owner only (mode `0600`); see [Output files](#output-files). v0 (legacy, no header), v1 and [v3](#key-committing-format-v3) ciphertext files are supported (v0 subject to the constructor's `legacyMode`, and only v3 with `requireKeyCommitment`). If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used. Automatically creates the output directory if it doesn't exist. The input must be a regular file; see [Input files](#input-files). The optional `progress` callback receives `(bytesProcessed, totalBytes)` events where both values are denominated in input ciphertext bytes — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops).
 
 ```typescript
 await crypto.decryptFile('output.enc', 'decrypted.txt', 'MySecureP@ssw0rd123!');
@@ -485,7 +510,7 @@ await crypto.decryptFile(
 
 ##### `encryptFileSync(inputPath: string, outputPath: string, password?: string, progress?: ProgressCallback): void`
 
-Synchronous version of file encryption. Uses PBKDF2 for key derivation instead of Argon2id for synchronous operation. Like the async path, output is staged to a sibling temp file and atomically renamed to `outputPath` only on success; pre-existing files at `outputPath` are preserved on error. The optional `progress` callback fires twice — once before encryption (`0/totalBytes`) and once after the rename succeeds (`totalBytes/totalBytes`); the input is streamed internally in fixed 64 KiB chunks, but the synchronous encrypt path emits no per-chunk progress events between the two. See [Progress callbacks for file ops](#progress-callbacks-for-file-ops).
+Synchronous version of file encryption. Uses PBKDF2 for key derivation instead of Argon2id for synchronous operation. Like the async path, output is staged to a sibling temp file and atomically renamed to `outputPath` only on success; an existing file at `outputPath` is replaced only at the very end; for the exact rules see [Output files](#output-files). The input must be a regular file; see [Input files](#input-files). The optional `progress` callback fires twice — once before encryption (`0/totalBytes`) and once after the rename succeeds (`totalBytes/totalBytes`); the input is streamed internally in fixed 64 KiB chunks, but the synchronous encrypt path emits no per-chunk progress events between the two. See [Progress callbacks for file ops](#progress-callbacks-for-file-ops).
 
 ```typescript
 crypto.encryptFileSync('input.txt', 'output.enc', 'MySecureP@ssw0rd123!');
@@ -505,7 +530,7 @@ crypto.encryptFileSync(
 
 ##### `decryptFileSync(inputPath: string, outputPath: string, password?: string, progress?: ProgressCallback): void`
 
-Synchronous version of file decryption. **Streams** the ciphertext through `crypto.createDecipheriv()` in fixed 64 KiB chunks, read with `fs.readSync` and written with `fs.writeFileSync(fd, chunk)`, so peak memory is bounded regardless of input size. Uses PBKDF2 for key derivation instead of Argon2id for synchronous operation. Both v0 (legacy) and v1 (preferred) ciphertext layouts are supported (subject to `legacyMode`). Output is staged to a sibling temp file and atomically renamed only after `decipher.final()` validates the GCM auth tag. The optional `progress` callback fires once before the body loop, once per body chunk, and once after the rename succeeds — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops).
+Synchronous version of file decryption. **Streams** the ciphertext through `crypto.createDecipheriv()` in fixed 64 KiB chunks, read with `fs.readSync` and written with `fs.writeFileSync(fd, chunk)`, so peak memory is bounded regardless of input size. Uses PBKDF2 for key derivation instead of Argon2id for synchronous operation. v0 (legacy, no header), v1 and [v3](#key-committing-format-v3) ciphertext files are supported (v0 subject to `legacyMode`, and only v3 with `requireKeyCommitment`). Output is staged to a sibling temp file and atomically renamed only after `decipher.final()` validates the GCM auth tag. On POSIX systems a new output is readable by its owner only (mode `0600`); see [Output files](#output-files). The input must be a regular file; see [Input files](#input-files). The optional `progress` callback fires once before the body loop, once per body chunk, and once after the rename succeeds — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops).
 
 ```typescript
 crypto.decryptFileSync('output.enc', 'decrypted.txt', 'MySecureP@ssw0rd123!');
@@ -523,6 +548,31 @@ crypto.decryptFileSync(
 );
 ```
 
+##### Input files
+
+These rules apply to all four file methods. The three `INPUT_FILE_*` codes below have the type `FILE_ERROR`.
+
+- **The input must be a regular file.** A device such as `/dev/zero`, a named pipe or a directory is refused with the code `INPUT_FILE_NOT_REGULAR`, before any key derivation and before anything is written. The size of such an input does not say how much can be read from it. A symbolic link to a regular file is followed.
+- **It must exist and be readable.** A missing file fails with the code `INPUT_FILE_NOT_FOUND`. If the file exists but cannot be opened, for example because you have no permission to read it, the call fails with the method's general code (`FILE_ENCRYPTION_FAILED`, `SYNC_FILE_DECRYPTION_FAILED` and so on).
+- **When encrypting, the size must stay what it was when the file was opened.** If `encryptFile` or `encryptFileSync` finds more or fewer bytes than that, it fails with the code `INPUT_FILE_CHANGED`, leaves no output and keeps an existing file at `outputPath`. This also refuses files that report a wrong size, as most files under `/proc` do. The change is found while reading, so the key derivation has already run.
+- **A change that keeps the size is not detected.** If another process may write to the file while it is being encrypted (a log, a database), copy it to a private file first and encrypt the copy.
+
+The decrypt methods do not use `INPUT_FILE_CHANGED`. They read the length the file had when it was opened, and the output is only written to `outputPath` if what they read passes authentication. Bytes appended after opening are not read and do not matter. Cutting off or damaging a part that has not been read yet makes the call fail, as for any damaged file.
+
+##### Output files
+
+These rules apply to all four file methods.
+
+- **The path is used exactly as you pass it.** It is not checked, not even for `..`, and a symbolic link to a directory on the way is followed. Missing directories are created with the permissions the umask leaves, and they stay if the call then fails, for example on a wrong password. If a part of the path comes from someone else, [check it first](#input-validation).
+- **No truncated output** (Windows has an exception, see below). The data goes into a new file next to `outputPath`, named `${outputPath}.<random>.tmp`. It is written through to the disk (`fsync`) and only then renamed to `outputPath`. If the call fails before the rename, the temp file is deleted and an existing file at `outputPath` stays as it was. One thing can still fail after it: if your `progress` callback throws in its last call (`total`, `total`, after the rename), the call reports that error, but the new output is in place and complete. If the process is killed, the temp file can stay behind; delete it. When decrypting, it holds decrypted data that may not have been authenticated yet, so never use it in place of the output. After a power failure `outputPath` holds the old file or the complete new one. Which of the two is not guaranteed, because the directory itself is not synced.
+- **The temp file is always a new one.** If its name is already taken, also by a symbolic link, the call fails, and what is there is neither written to nor deleted.
+- **Decrypted files are private.** On POSIX systems a new decrypted file has the mode `0600` (less if the umask takes away even that), and so does the temp file until its contents are authenticated. Mounts that show the same fixed permissions for every file are an exception. If others need to read the file, call `chmod` after decrypting. New encrypted files follow the umask, like any other file.
+- **Replacing your own file keeps its permissions.** A `0600` file stays `0600` and a `0640` file stays `0640`. This includes a decrypted file that an earlier version left at `0644`: run `chmod 600` on it once. A file that belongs to another user does not pass its permissions on, and neither does a symbolic link: the output is then treated as a new file. The link itself is replaced, and the file it points to is not touched (Windows has an exception, see below).
+- **Use a directory that only you can write to.** Someone else who can write to it can move another file of yours, one that everybody may read, to `outputPath`, and the decrypted file then takes over its permissions.
+- **Owner, group, ACLs and extended attributes are not kept.** The output is a new file that belongs to you. Its group can differ from that of the file it replaces, so a kept `0640` can apply to a different group. On Linux, if the old file had an ACL, its group bits were the upper limit of that ACL, and on the new file they apply to the group itself, which may have had less access before. Set the permissions again after the call where this matters.
+- **On Linux and macOS a failed rename is an error**, reported with the method's general code (`FILE_ENCRYPTION_FAILED` and so on), and `outputPath` is not changed. This happens, for example, when `outputPath` is itself a mount point, such as a single file mounted into a container. Mount its directory instead.
+- **Windows differs in two ways.** It has no such permission bits, so access to the output depends on the folder it is in. And if the rename fails, for example because another program has the target open, the methods copy the data to `outputPath` instead. That copy follows a symbolic link at `outputPath`, and it is not atomic: a crash can leave `outputPath` incomplete or missing, and so can a copy that fails halfway, for example on a full disk. In the second case the call fails and the temp file is deleted.
+
 ##### `encryptContainer(data: Uint8Array, password?: string, meta?: ContainerMetadataInput): Promise<Uint8Array>`
 
 **Isomorphic** (Node + browser). Encrypts `data` into a self-describing, authenticated **v2 container** — an additive envelope format (magic `HPCR`, version `0x02`) that is separate from the v1 text/file ciphertext. It wraps a random per-message data-encryption key under an Argon2id key-encryption key, stores optional `filename`/`mime` metadata **confidentially** (encrypted, never in cleartext), and embeds the plaintext SHA-256 for an end-to-end integrity check. See [Container Mode](#-container-mode-v2-envelope).
@@ -538,7 +588,7 @@ const container = await crypto.encryptContainer(data, 'MySecureP@ssw0rd123!', {
 
 ##### `decryptContainer(container: Uint8Array, password?: string): Promise<DecryptedContainer>`
 
-**Isomorphic** counterpart of `encryptContainer`. Returns `{ data, meta }` where `meta` is the authenticated `{ filename?, mime?, size }`. The embedded SHA-256 is re-verified before returning; a mismatch throws `CryptoError` with code `CONTAINER_INTEGRITY_FAILED`. A v0/v1 blob (no `HPCR` magic, or a version byte other than `0x02`) is rejected before any key derivation runs, so `decryptContainer` never accepts a non-container.
+**Isomorphic** counterpart of `encryptContainer`. Returns `{ data, meta }` where `meta` is the authenticated `{ filename?, mime?, size }`. Whoever sealed the container chose `filename` and `mime`, and they come back unchanged, so [do not use them in a path as they are](#the-sender-chooses-the-file-name-and-the-mime-type). The embedded SHA-256 is re-verified before returning; a mismatch throws `CryptoError` with code `CONTAINER_INTEGRITY_FAILED`. A v0/v1 blob (no `HPCR` magic, or a version byte other than `0x02`) is rejected before any key derivation runs, so `decryptContainer` never accepts a non-container.
 
 ```typescript
 const { data, meta } = await crypto.decryptContainer(
@@ -569,7 +619,7 @@ const random = crypto.generateSecureRandom(32);
 
 ##### `deriveKey(password: string, salt: Buffer, overrides?: { memoryCost: number; timeCost: number; parallelism: number }): Promise<Buffer>`
 
-Derives an encryption key from a password using Argon2id. The salt must be a 32-byte `Buffer` (`INVALID_SALT` otherwise). `overrides` replaces this instance's Argon2id parameters for a single call — it is how the decrypt paths honour the parameters embedded in a v1 header rather than the constructor's defaults; omit it for normal use.
+Derives an encryption key from a password using Argon2id. The salt must be a 32-byte `Buffer` (`INVALID_SALT` otherwise). `overrides` replaces this instance's Argon2id parameters for a single call — it is how the decrypt paths honour the parameters embedded in a v1 or v3 header rather than the constructor's defaults; omit it for normal use.
 
 > [!WARNING]
 > **`overrides` is not bounded by `decryptKdfLimits`.** This is a low-level primitive, so its cost parameters are yours rather than a ciphertext's and are deliberately unpoliced. Passing header-derived parameters straight through, as the second example below does, re-creates the pre-1.8.0 amplification in your own code. That example is safe only because the ciphertext is your own; on untrusted input call `assertKdfWithinDecryptLimits(header.params, cm.getDecryptKdfLimits())` first, or use the high-level decrypt methods, which do it for you. See [The low-level primitives are outside this policy](#the-low-level-primitives-are-outside-this-policy).
@@ -580,7 +630,8 @@ const key = await crypto.deriveKey('MySecureP@ssw0rd123!', salt);
 // Returns: 32-byte Buffer
 
 // Reproduce the key of an existing ciphertext: read its embedded parameters,
-// and pair them with THAT ciphertext's own salt (bytes 22..54 of a v1 record).
+// and pair them with THAT ciphertext's own salt (bytes 22..54 of a v1 or v3
+// record). For v1 this is the AES key; v3 makes its AES key from it.
 const header = crypto.inspectHeader(ciphertext);
 if (header !== null && header.params.kind === 'argon2id') {
   const embeddedSalt = Buffer.from(ciphertextBytes.subarray(22, 54));
@@ -594,7 +645,7 @@ if (header !== null && header.params.kind === 'argon2id') {
 
 ##### `deriveKeySync(password: string, salt: Buffer, iterations?: number): Buffer`
 
-Synchronous version of key derivation using PBKDF2 (default: **600,000 iterations**, SHA-256) instead of Argon2id. Pass an explicit `iterations` argument to override the per-instance default (used internally to apply the iteration count embedded in v1 ciphertext headers, but you can also pass it directly when calling `deriveKeySync` yourself).
+Synchronous version of key derivation using PBKDF2 (default: **600,000 iterations**, SHA-256) instead of Argon2id. Pass an explicit `iterations` argument to override the per-instance default (used internally to apply the iteration count embedded in v1 and v3 ciphertext headers, but you can also pass it directly when calling `deriveKeySync` yourself).
 
 > [!WARNING]
 > **`iterations` is not bounded by `decryptKdfLimits`, and this call blocks the event loop.** The same caller-obligation boundary as `deriveKey`, but sharper: `crypto.pbkdf2Sync` runs on the calling thread, so an attacker-chosen count stalls the whole process (measured 1.00 s at 2,000,000 iterations, 5,094 ms at the 10,000,000 wire cap) and nothing downstream will refuse it. Apply `assertKdfWithinDecryptLimits` yourself before passing a header-derived count.
@@ -681,11 +732,11 @@ const mode = crypto.getLegacyMode();
 
 ##### `inspectHeader(input: string | Uint8Array): ParsedHeader | null`
 
-Parses the v1 ciphertext header **without decrypting**. Returns a `ParsedHeader` (`{ version, kdfId, params, headerLen }`) for a v1 ciphertext, or `null` when the input lacks the v1 magic bytes (i.e. a legacy v0 ciphertext). Accepts either a base64url string (text-format output) or a `Uint8Array` (file contents — a Node `Buffer` is a `Uint8Array`, so `Buffer` inputs keep working). String inputs are validated as well-formed base64url **before** decoding and throw `CryptoError` with code `INVALID_BASE64URL` on malformed input — so an invalid string fails fast instead of being mistaken for a v0 ciphertext; byte inputs are read as-is. An empty string, or an argument that is neither a string nor a `Uint8Array`, throws code `INVALID_INPUT` instead. A buffer that begins with the v1 magic but is otherwise malformed throws a specific parser `CryptoError` (e.g. `TRUNCATED_HEADER`, `UNSUPPORTED_KDF`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`). See the worked example under [Ciphertext Format (v1)](#ciphertext-format-v1).
+Parses the header of a v1 or v3 ciphertext **without decrypting**. Returns a `ParsedHeader` (`{ version, kdfId, params, headerLen }`), whose `version` is `1` or `3`, or `null` when the input lacks the magic bytes (i.e. a legacy v0 ciphertext). Accepts either a base64url string (text-format output) or a `Uint8Array` (file contents — a Node `Buffer` is a `Uint8Array`, so `Buffer` inputs keep working). String inputs are validated as well-formed base64url **before** decoding and throw `CryptoError` with code `INVALID_BASE64URL` on malformed input — so an invalid string fails fast instead of being mistaken for a v0 ciphertext; byte inputs are read as-is. An empty string, or an argument that is neither a string nor a `Uint8Array`, throws code `INVALID_INPUT` instead. A buffer that begins with the magic but is otherwise malformed throws a specific parser `CryptoError` (e.g. `TRUNCATED_HEADER`, `UNSUPPORTED_KDF`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`). See the worked example under [Ciphertext Format (v1)](#ciphertext-format-v1).
 
 Inspecting a large ciphertext is cheap: since v1.6.0 only the first 32 base64url characters of a string input are decoded — enough for the 22-byte header with two bytes to spare — so the call allocates 24 bytes rather than a copy of the whole payload, whatever its size. The well-formedness check still scans the entire string (narrowing it would stop rejecting a malformed tail), but it does so in one allocation-free pass.
 
-> **This is a v1 inspector, not a format sniffer.** A [v2 container](#container-format-v2) reuses the same `HPCR` magic and the same 22-byte header shape, so it passes the magic check and is then rejected on its version byte: `inspectHeader` on a container **throws** `CryptoError` with type `DECRYPTION_FAILED` and code `UNSUPPORTED_VERSION`. It never returns `null` for a container, and there is no input for which it reports "v2". If the input may be either format, classify it first — see [Telling the formats apart](#telling-the-formats-apart).
+> **This is not a format sniffer.** A [v2 container](#container-format-v2) reuses the same `HPCR` magic and the same 22-byte header shape, so it passes the magic check and is then rejected on its version byte: `inspectHeader` on a container **throws** `CryptoError` with type `DECRYPTION_FAILED` and code `UNSUPPORTED_VERSION`. It never returns `null` for a container, and there is no input for which it reports "v2". If the input may be either format, classify it first — see [Telling the formats apart](#telling-the-formats-apart).
 
 ### Types and Enums
 
@@ -763,6 +814,9 @@ const fileValidation = await validateFile('path/to/file.txt');
 // (codepoints `< 0x20` or `0x7F`), Windows-illegal characters
 // (`<`, `>`, `:`, `"`, `|`, `?`, `*` — drive-letter prefix excluded),
 // and literal `..` traversal segments after `path.normalize`.
+// On Windows it also rejects a path in which a file or directory name is
+// reserved for a device (`CON`, `nul.txt`, `COM1`, ...) or ends with a dot or a
+// space, because Windows can open something else than the path says.
 const pathValidation = validatePath('path/to/output.txt');
 
 // Optional: enforce that the input path resolves inside an allowed root.
@@ -772,7 +826,9 @@ const pathValidation = validatePath('path/to/output.txt');
 // segment-aware (no `/etc/sec` ↔ `/etc/secret` collision) and on Windows
 // is case-insensitive and forward-slash-tolerant. NOTE: this is a
 // syntactic / resolved-string check; it does NOT defend against
-// symlink-based escapes.
+// symlink-based escapes ("Input Validation" below shows how to add that).
+// On POSIX, `allowedRoot: '/'` does not mean "anywhere": it refuses every path
+// except `/` itself. Leave `allowedRoot` out if every path is allowed.
 const inProject = validatePath('/home/user/project/data/file.txt', {
   allowedRoot: '/home/user/project',
 });
@@ -822,10 +878,14 @@ const ext = getFileExtension('photo.JPG'); // ".jpg"
 // Check if file is text file
 const isText = isTextFile('document.txt');
 
-// Sanitize filename
+// Turn a string somebody else chose into one safe file name. The rules are in
+// the note below this block.
 const safeName = sanitizeFilename('file<name>.txt'); // "file_name_.txt"
+sanitizeFilename('../../etc/passwd'); // "______etc_passwd"
+sanitizeFilename('nul.txt'); // "_nul.txt" (reserved on Windows)
 
-// Create backup path
+// Create backup path. A very long name is shortened; the timestamp and the random
+// part always stay.
 const backupPath = createBackupPath('file.txt'); // "file_2026-06-30T12-00-00_a1b2c3.backup.txt"
 
 // Validate base64
@@ -837,14 +897,17 @@ const isValid = isValidBase64('SGVsbG8gV29ybGQ=');
 // Identical behaviour, but only the lowercase spelling exists in the browser build.
 const isValidUrl = isValidBase64Url('SGVsbG8gV29ybGQ');
 
-// Create progress bar (width defaults to 30; out-of-range inputs are clamped,
-// a non-positive/non-integer width falls back to 30, and total <= 0 yields 0%)
+// Create progress bar (width defaults to 30; `current` is clamped to 0..total,
+// a non-positive/non-integer width falls back to 30, and total <= 0 yields 0%).
+// `width` has no upper limit, and one too long for a string throws a RangeError:
+// do not take it from untrusted input.
 const progress = createProgressBar(50, 100); // "[███████████████░░░░░░░░░░░░░░░] 50%"
 
 // Sleep for specified time
 await sleep(1000); // Sleep for 1 second
 
-// Retry with exponential backoff
+// Retry with exponential backoff. Does not repeat a call that failed because of a
+// wrong password; the note below this block says what is retried.
 const result = await retryWithBackoff(
   async () => {
     // Some async operation that might fail
@@ -859,6 +922,17 @@ console.log('Size:', fileInfo.size);
 console.log('Extension:', fileInfo.extension);
 console.log('Is Text:', fileInfo.isTextFile);
 ```
+
+> **What `sanitizeFilename` does.** It replaces `<>:"/\|?*`, white space, control characters and Unicode format characters (zero-width and bidirectional ones, for example) with `_`, and `..` with `__`. It cuts the name to 255 characters (UTF-16 units, as `string.length` counts them) before the extension, drops a dot at the end, and puts `_` before a name that is reserved on Windows, on every platform. An empty result becomes `'file'`.
+>
+> - Two inputs can give the same name, and the name can already exist. Write with `flag: 'wx'`, or add something unique to it.
+> - Many file systems on Linux limit a name to 255 bytes. A long name outside ASCII can exceed that, and writing it then fails with `ENAMETOOLONG`.
+> - Some real names change, because Persian and other scripts, and combined emoji, use zero-width characters. If you want to show the original name, keep it separately.
+> - A few characters that look blank but are not format characters stay, such as U+2800 and U+3164. So a long name can still push its extension out of view. Decide by the extension, not by how the name looks.
+
+> **What `retryWithBackoff` retries.** Every error that is not a `CryptoError`, and these `CryptoError`s: `ARGON2_NOT_AVAILABLE`, and any whose [`cause`](#the-original-error-cause) has the code `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT` (a file in use, no free file descriptor, an interrupted call, a timeout). Every other `CryptoError` is re-thrown after the first call, whatever its type, for example after a wrong password (which costs a full key derivation each time), damaged data or a full disk. The system error code alone cannot show that a failure is permanent: an output path that is itself a [mount point](#output-files) also gives `EBUSY`, so that call is repeated until the retries are used up. A lock that Windows reports as `EPERM` is not retried. To decide yourself, pass `shouldRetry: (error, attempt) => boolean`; it replaces this policy completely, so `() => true` also repeats a wrong password. If your function throws something that is not an `Error`, that counts as an error too: it becomes the `cause` of a new `Error`.
+>
+> `maxRetries` is an integer from 0 to 30 and `baseDelay` a finite number of milliseconds, 0 or more. If you pass a config object, both are required; `shouldRetry` is a function or left out (`null` is refused). Anything else throws `CryptoError(INVALID_INPUT, 'INVALID_RETRY_CONFIG')` before your function is called. The delay doubles after each failed attempt, up to `2 ** 31 - 1` ms (about 25 days), the longest a timer can hold.
 
 > **Sizing random secrets for a post-quantum margin.** `generateRandomString` and `generateRandomHex` draw from the OS CSPRNG, so their strength is purely a function of length. Grover's algorithm halves the effective entropy of a random secret against a quantum adversary, so to preserve a 128-bit post-quantum margin, size bearer secrets (API keys, session tokens, capability URLs) at **256 bits**: `generateRandomHex(64)` (64 hex chars) or `generateRandomString(44)` (≈262 bits). The defaults (32 chars) are ample for identifiers and classical threat models. `generateUUID` output carries 122 random bits and is designed as a collision-resistant _identifier_ — do not use it as an unguessable bearer token where post-quantum unpredictability matters. See [Post-Quantum Security](#-post-quantum-security).
 
@@ -884,6 +958,7 @@ import {
   HEADER_LENGTH, // 22
   FORMAT_VERSION, // 0x01 — v1 text/file ciphertext
   CONTAINER_VERSION, // 0x02 — v2 container
+  FORMAT_VERSION_COMMITTED, // 0x03 — v3 key-committing text/file ciphertext
   KDF_ID_ARGON2ID, // 0x00
   KDF_ID_PBKDF2_SHA256, // 0x01
 
@@ -913,7 +988,7 @@ import {
 } from '@hiprax/crypto';
 ```
 
-Three notes that decide whether code written against these behaves the same in both runtimes:
+Four notes to read before you write code against these. The first three decide whether it behaves the same in both runtimes:
 
 - **`MAGIC_BYTES` and the header helpers are typed per runtime**, and on the Node entry two
   of them are **`Buffer`-only by contract**. `hasMagic` returns `false` for a plain
@@ -941,15 +1016,21 @@ Three notes that decide whether code written against these behaves the same in b
   line-wrapped input decodes), accepts the standard `+`/`/` alphabet as aliases, and
   discards an incomplete trailing sextet. `isValidBase64url`, by contrast, is a strict
   **canonical** check: it returns `true` for exactly the strings `bytesToBase64url` emits.
+  `decryptText` and `decryptTextSync` are as lenient as `base64urlToBytes` unless
+  `strictEncoding` is on; see [One ciphertext, many strings](#one-ciphertext-many-strings).
 - **`packHeader` / `parseHeader` run the same logic the library runs on itself**, DoS caps
   and RFC 9106 floor included, so a header `parseHeader` rejects is one no decrypt path
   would have honoured.
+- **A parsed header is not always one of v1.** `FORMAT_VERSION_COMMITTED` (`0x03`) marks the
+  [key-committing format](#key-committing-format-v3). `parseHeader` and `inspectHeader` report it
+  as `version: 3`, and `packHeader` writes it when you pass it as the third argument. The body
+  behind it is laid out differently, so check `version` before you take one apart yourself.
 
 ### Full export surface at a glance
 
 |                                                                                                              | Node entry                    | Browser entry                        |
 | ------------------------------------------------------------------------------------------------------------ | ----------------------------- | ------------------------------------ |
-| Runtime bindings                                                                                             | **56** (55 named + `default`) | **37** (36 named + `default`)        |
+| Runtime bindings                                                                                             | **57** (56 named + `default`) | **38** (37 named + `default`)        |
 | `CryptoManager`, `SECURITY_THRESHOLDS`, `isValidPassword`, `CONTAINER_VERSION`                               | ✅                            | ✅                                   |
 | `CryptoError`, `CryptoErrorType`, `SecurityLevel`, `EncryptionAlgorithm`                                     | ✅                            | ✅                                   |
 | Wire-format constants + `hasMagic`/`packHeader`/`parseHeader`                                                | ✅ (`Buffer`-typed)           | ✅ (`Uint8Array`-typed)              |
@@ -958,7 +1039,9 @@ Three notes that decide whether code written against these behaves the same in b
 | The 19 `utils` helpers (`validatePath`, `sha256`, `sleep`, …)                                                | ✅                            | ❌ Node-only (`node:fs`/`node:path`) |
 | `EncryptionResult`, `ValidatePathOptions` (types)                                                            | ✅                            | ❌ Node-only                         |
 
-Count them yourself against a build:
+The `@hiprax/crypto/crypto-manager` subpath also exports `__resetArgon2ModuleCacheForTesting` and `__peekArgon2ProviderForTesting`. They exist for this library's own tests, are not part of the supported API and can change or disappear in any release, so do not call them. They give access to no key and no password: the first makes the next call load its Argon2id provider again, the second says which one is loaded. To ask which provider answers, use [`getArgon2Provider()`](#which-provider-answered-and-why-it-matters).
+
+Count the bindings yourself against a build:
 
 ```bash
 node -e "import('@hiprax/crypto').then(m => console.log(Object.keys(m).sort().join('\n')))"
@@ -970,7 +1053,7 @@ node -e "import('@hiprax/crypto').then(m => console.log(Object.keys(m).sort().jo
 
 ### Isomorphic in-memory API
 
-`encryptBytes(data, password?)` / `decryptBytes(data, password?)` are the foundation: they take and return `Uint8Array`, and `encryptText` / `decryptText` are thin base64url wrappers over them (one wire format, one code path).
+`encryptBytes(data, password?)` / `decryptBytes(data, password?)` are the foundation: they take and return `Uint8Array`, and `encryptText` / `decryptText` are thin base64url wrappers over them (one code path, and the same wire format in both runtimes).
 
 ```ts
 import { CryptoManager } from '@hiprax/crypto';
@@ -1041,7 +1124,7 @@ Browser large-file handling is **in-memory** (read the file, `encryptBytes`/`dec
 
 The Node default is 128 MiB Argon2id (`memoryCost = 2 ** 17`, classified `HIGH`). The **browser default is a lighter 32 MiB** profile (`memoryCost = 2 ** 15`, `timeCost = 3`, `parallelism = 1`) — which still **strictly exceeds OWASP's stated minimum configuration on both axes**: 32 MiB against its 19 MiB, at `t=3` against its `t=2`. That is ≈1.68x the minimum's memory with an extra iteration on top. It is nevertheless classified `MEDIUM` by `getSecurityLevel()`, because 32 MiB is below this library's own `HIGH` threshold. This is a runtime-specific **default**, not a format change; you can pass an explicit `memoryCost`, and every ciphertext carries its own KDF parameters on the wire.
 
-> **⚠️ Decrypt-side memory caveat.** Because each ciphertext header embeds the _exact_ `memoryCost` used to derive its key, decrypting a ciphertext produced at 128 MiB requires allocating 128 MiB — which can OOM a memory-constrained mobile browser tab (iOS Safari WASM ceilings are as low as ~64–120 MB). **Data intended to be decrypted in browsers should be encrypted at ≤ the browser memory profile** (e.g. the 32 MiB browser default). The wire format is identical across runtimes; only the affordable KDF cost differs. Node → browser interop is only reliable when the Node side encrypts within the browser's memory budget.
+> **⚠️ Decrypt-side memory caveat.** Because each ciphertext header embeds the _exact_ `memoryCost` used to derive its key, decrypting a ciphertext produced at 128 MiB requires allocating 128 MiB — which can OOM a memory-constrained mobile browser tab (iOS Safari WASM ceilings are as low as ~64–120 MB). **Data intended to be decrypted in browsers should be encrypted at ≤ the browser memory profile** (e.g. the 32 MiB browser default). The wire format is identical across runtimes; only the affordable KDF cost differs. Before it derives a key, a browser manager also refuses a ciphertext that costs more than its [`decryptKdfLimits`](#decrypting-untrusted-ciphertext) accept: by default, for example, one made with 512 MiB (the `ULTRA` level). Node → browser interop is only reliable when the Node side encrypts within the browser's memory budget.
 
 ### Content-Security-Policy (WASM)
 
@@ -1059,7 +1142,8 @@ The browser build is honest about weaker memory hygiene than Node:
 
 - **Opaque `CryptoKey`.** Web Crypto `importKey` copies the raw key bytes into a `CryptoKey` object the library can no longer reach — so `secureClear` cannot scrub it. The engine zeroes the transient raw-key copy it owns immediately after import, but the `CryptoKey` itself lives until GC.
 - **Immutable V8 strings.** As in Node, passwords and decrypted text are JavaScript strings; they are GC-managed and cannot be zeroed (see [Threat Model](#-threat-model)).
-- **Secure context required.** `crypto.subtle` is only available in a [secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Secure_Contexts) (HTTPS or `localhost`). On an insecure origin, `globalThis.crypto.subtle` is `undefined` and the key import raises a `TypeError`. What you catch differs by direction: on the encrypt path that `TypeError` propagates unchanged, while on the decrypt path it is converted to `CryptoError` with code `DECRYPTION_FAILED`, because the decrypt engine wraps the whole operation.
+- **`hash-wasm` keeps copies too**, of the password and of its own working data. [Memory Security](#memory-security) has the full list of what is cleared and what cannot be reached.
+- **Secure context required.** `crypto.subtle` is only available in a [secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Secure_Contexts) (HTTPS or `localhost`). On an insecure origin, `globalThis.crypto.subtle` is `undefined`, and every encrypt and decrypt call fails with a `CryptoError` whose [`cause`](#the-original-error-cause) is a `TypeError`. The code is `ENCRYPTION_FAILED` from `encryptBytes` and `encryptText`, `CONTAINER_ENCRYPTION_FAILED` from `encryptContainer`, and `DECRYPTION_FAILED` from the three methods that decrypt.
 
 ### Node-only methods throw in the browser
 
@@ -1071,7 +1155,7 @@ The synchronous (PBKDF2) paths, the streaming file paths, and the `Buffer`-typed
 
 Container mode is an **optional, additive** wire format (magic `HPCR`, version `0x02`) for sealing a payload **together with confidential metadata and an end-to-end integrity check**. It is separate from the v1 text/file ciphertext — it does not touch `encryptBytes`/`decryptBytes` — and, like the rest of the in-memory API, it is **isomorphic** (available in Node and the browser). It differs from `encryptBytes` in three ways:
 
-1. **Two-layer keying (KEK/DEK).** An Argon2id key-encryption key (KEK), derived from the password, AES-256-GCM-wraps a fresh random 32-byte data-encryption key (DEK); the DEK encrypts the metadata and the payload.
+1. **Two-layer keying (KEK/DEK).** An Argon2id key-encryption key (KEK), derived from the password, wraps a fresh random 32-byte data-encryption key (DEK) with AES-256-GCM; the DEK encrypts the metadata and the payload.
 2. **Confidential metadata.** The optional `filename` / `mime` (plus the derived `size` and the plaintext SHA-256) are packed into a metadata block that is itself encrypted under the DEK — none of it appears in cleartext anywhere in the output.
 3. **End-to-end integrity.** The SHA-256 of the plaintext is embedded and re-verified on decrypt (`CONTAINER_INTEGRITY_FAILED` on mismatch), on top of the per-segment GCM authentication.
 
@@ -1114,14 +1198,36 @@ writeFileSync(
 const blob = new Blob([await cm.encryptContainer(bytes, pw, { filename })]);
 ```
 
-> The container is memory-bounded (the whole payload is held in memory to hash and encrypt it); it is intended for small-to-medium payloads. For arbitrarily large files in Node, prefer the streaming `encryptFile` / `decryptFile` (v1) methods.
+> The container is memory-bounded (the whole payload is held in memory to hash and encrypt it); it is intended for small-to-medium payloads. For arbitrarily large files in Node, prefer the streaming `encryptFile` / `decryptFile` methods.
+
+### The sender chooses the file name and the MIME type
+
+`meta.filename` and `meta.mime` are exactly what the person who sealed the container wrote. That they are authenticated means that nobody changed them on the way. It does not mean that they are harmless: `filename` can be `../../etc/cron.d/job`, `CON`, or a name that is displayed as `reportexe.txt` but ends in `.exe`. If you accept containers from people you do not trust, treat both as untrusted input.
+
+**Pass a value through `sanitizeFilename` before it becomes a file name, or part of one:**
+
+```ts
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { sanitizeFilename } from '@hiprax/crypto';
+
+const { data, meta } = await cm.decryptContainer(container, pw);
+const name = sanitizeFilename(meta.filename ?? ''); // 'file' if there is none
+// 'wx' fails instead of replacing a file that already has this name.
+await writeFile(path.join(inboxDir, name), data, { flag: 'wx', mode: 0o600 });
+```
+
+- **Use a directory that holds nothing else**, and not one that a web server serves. A sanitized name stays inside the directory, but it can still be `.htaccess` or `index.html`.
+- **To ask whether a name was sealed at all, use `Object.hasOwn(meta, 'filename')`.** `meta` is an ordinary object. If a flaw elsewhere in your application lets an attacker write to `Object.prototype` (prototype pollution), `meta.filename` of a container without a file name reads as the attacker's value, and so does `meta.mime`. A plain read cannot show the difference.
+- **Do not trust `mime` as a content type.** Compare it with a list of the types you expect before you send it as a `Content-Type` header or give it to a `Blob`. A page that opens a `text/html` blob URL runs the scripts in it with the rights of your site.
+- **In a browser, `sanitizeFilename` is not available**, because the `utils` helpers are Node-only. A browser replaces path separators in the name of an `<a download>` link itself, but the sender still chooses the extension, such as `.exe`. Put the name on the page as text (`textContent`), never as HTML. If you send it to a server, sanitize it there.
 
 ### Version isolation
 
-Container mode and the v1 ciphertext path reject each other's blobs:
+Container mode and the methods for text, bytes and files reject each other's blobs:
 
-- Feeding a v2 container to `decryptBytes` / `decryptText` throws `CryptoError` (in the default `legacyMode: 'auto'` the v1 header parser rejects the `0x02` version and the v0 fallback cannot rescue it, surfacing as `DECRYPTION_FAILED`; `strict` / `reject` surface `UNSUPPORTED_VERSION`).
-- Feeding a v0/v1 blob to `decryptContainer` is rejected by a pure, DoS-bounded header parse **before any key derivation runs** (no `HPCR` magic → `CONTAINER_INVALID_MAGIC`; wrong version → `CONTAINER_UNSUPPORTED_VERSION`).
+- Feeding a v2 container to `decryptBytes` / `decryptText` throws `CryptoError` (in the default `legacyMode: 'auto'` the header parser rejects the `0x02` version and the v0 fallback cannot rescue it, surfacing as `DECRYPTION_FAILED`; `strict` / `reject` surface `UNSUPPORTED_VERSION`).
+- Feeding a v0, v1 or v3 blob to `decryptContainer` is rejected by a pure, DoS-bounded header parse **before any key derivation runs** (shorter than the 174-byte fixed overhead → `TRUNCATED_CONTAINER`; otherwise no `HPCR` magic → `CONTAINER_INVALID_MAGIC`, wrong version → `CONTAINER_UNSUPPORTED_VERSION`).
 
 ### Container error codes
 
@@ -1133,7 +1239,9 @@ The complete set, grouped by when it can fire:
 - **Post-authentication**: `CONTAINER_METADATA_MALFORMED` (the decrypted metadata block has an unknown flag bit, a length prefix that overruns, or trailing bytes), `CONTAINER_INTEGRITY_FAILED` (the decrypted payload does not match its embedded SHA-256, or its length does not match the sealed `size`).
 - **Operation wrappers**, for a non-`CryptoError` that escapes the engine: `CONTAINER_ENCRYPTION_FAILED` (type `ENCRYPTION_FAILED`) and `CONTAINER_DECRYPTION_FAILED` (type `DECRYPTION_FAILED`).
 
-Every code above carries type `DECRYPTION_FAILED` except `INVALID_ENCRYPTED_DATA`, `TRUNCATED_CONTAINER`, `CONTAINER_KDF_PARAMS_OUT_OF_BOUNDS`, `CONTAINER_KDF_COST_EXCEEDS_DECRYPT_LIMITS`, `CONTAINER_KDF_COST_BELOW_DECRYPT_MINIMUM`, `INVALID_CONTAINER_META`, `CONTAINER_METADATA_TOO_LARGE`, `CONTAINER_DATA_TOO_LARGE` and the unreachable `INVALID_CONTAINER_INPUT`, which are `INVALID_INPUT`, and `CONTAINER_ENCRYPTION_FAILED`, which is `ENCRYPTION_FAILED`. All of the above were confirmed by probe against this build. A wrong password, a mismatched `aad`, or any single-bit tamper surfaces as the generic `DECRYPTION_FAILED` — never as one of the specific codes — so there is no oracle. The byte layout is documented under [Container Format (v2)](#container-format-v2).
+Every code above carries type `DECRYPTION_FAILED` except `INVALID_ENCRYPTED_DATA`, `TRUNCATED_CONTAINER`, `CONTAINER_KDF_PARAMS_OUT_OF_BOUNDS`, `CONTAINER_KDF_COST_EXCEEDS_DECRYPT_LIMITS`, `CONTAINER_KDF_COST_BELOW_DECRYPT_MINIMUM`, `INVALID_CONTAINER_META`, `CONTAINER_METADATA_TOO_LARGE`, `CONTAINER_DATA_TOO_LARGE` and the unreachable `INVALID_CONTAINER_INPUT`, which are `INVALID_INPUT`, and `CONTAINER_ENCRYPTION_FAILED`, which is `ENCRYPTION_FAILED`. All of the above were confirmed by probe against this build. The byte layout is documented under [Container Format (v2)](#container-format-v2).
+
+**What the codes give away.** A wrong password, a mismatched `aad` and a flipped bit in the encrypted parts all give the generic `DECRYPTION_FAILED`. A changed header or length field can give one of the structural codes instead, before a key is derived and whatever the password, so those say nothing about it. The two post-authentication codes do: they appear only after the password has unlocked the container. Someone who builds a container, or who exchanges the encrypted parts of a genuine one, can therefore tell from them that the password was right, although the call failed. Treat them like a success when you decide what an untrusted caller may see; [the deployment rule](#deployment-rule-a-held-passphrase-facing-untrusted-input) says what to do.
 
 ## 🔧 Configuration
 
@@ -1155,7 +1263,7 @@ The library provides both asynchronous and synchronous versions of encryption/de
 - Useful for simple scripts or when async/await is not available
 - Methods: `encryptTextSync()`, `decryptTextSync()`, `encryptFileSync()`, `decryptFileSync()`
 
-**Note**: Synchronous operations use PBKDF2 with **600,000 iterations** (SHA-256) by default — matching the OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256 (still current in 2026). The iteration count is configurable via the constructor option `pbkdf2Iterations` and is embedded in every v1 ciphertext header so changing it later does not break old data. Argon2id (used by the async paths) remains the stronger choice for production use because it is memory-hard.
+**Note**: Synchronous operations use PBKDF2 with **600,000 iterations** (SHA-256) by default — matching the OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256 (still current in 2026). The iteration count is configurable via the constructor option `pbkdf2Iterations` and is embedded in every ciphertext header, so changing it later does not break old data, unless the iteration count of that data is outside the manager's [`decryptKdfLimits`](#decrypting-untrusted-ciphertext) (by default they accept up to 2,000,000, or up to the manager's own count if that is higher). Argon2id (used by the async paths) remains the stronger choice for production use because it is memory-hard.
 
 **Backward compatibility**: Versions of this library prior to 0.11.0 used 100,000 PBKDF2 iterations and did not embed the iteration count in the ciphertext. Such legacy v0 ciphertexts continue to decrypt successfully under the default `legacyMode: 'auto'`; the decoder uses `legacyPbkdf2Iterations` (default 100,000) as the assumed iteration count. Override `legacyPbkdf2Iterations` only if you have legacy data that was produced with a non-default value.
 
@@ -1176,11 +1284,11 @@ All four file methods accept an optional fourth argument: a `progress` callback 
 | `encryptFileSync` | `(0, totalBytes)` | _none_ — no per-chunk events | `(totalBytes, totalBytes)` | input file size (plaintext bytes) |
 | `decryptFileSync` | `(0, totalBytes)` | per 64 KiB chunk             | `(totalBytes, totalBytes)` | input file size (ciphertext)      |
 
-Universal invariants: `processed` is monotonically non-decreasing across events for a single call, every event reports the same `total`, and the **final** invocation always has `processed === total` (so callers can rely on a single "100% done" signal).
+Universal invariants: `processed` is monotonically non-decreasing across events for a single call, every event reports the same `total`, and the **final** invocation always has `processed === total` (so a call always ends with a "100% done" event). It is the only event that comes after the output is in place. Except in `encryptFileSync`, the last chunk usually reports `processed === total` as well, before the rename, so wait until the call has finished before you use the file.
 
 #### Throwing inside a progress callback aborts the operation
 
-If the supplied callback throws, the throw propagates out of the file method and aborts the encryption/decryption — the temp file is cleaned up, no partial output is written to `outputPath`, and the original error reaches the caller. The library preserves the caller's error identity (e.g. `instanceof MyError` continues to work) rather than wrapping the throw in `CryptoError(FILE_ENCRYPTION_FAILED)`. This is the intentional design: a callback that throws is a caller-side bug, and silently swallowing it would hand back a "successful" encryption to a caller who thought they had aborted.
+If the supplied callback throws, the throw propagates out of the file method and aborts the encryption/decryption — the temp file is cleaned up, no partial output is written to `outputPath`, and the original error reaches the caller. The last event (`total`, `total`) comes after the rename, so an exception thrown there cannot undo it: the call reports the error, but the complete new output is already at `outputPath`. The library preserves the caller's error identity (e.g. `instanceof MyError` continues to work) rather than wrapping the throw in `CryptoError(FILE_ENCRYPTION_FAILED)`. Only a value that the library cannot mark as yours (an object that cannot be extended, such as a frozen one, a function, or a primitive such as a string) arrives as the `cause` of a plain `Error`. This is the intentional design: a callback that throws is a caller-side bug, and silently swallowing it would hand back a "successful" encryption to a caller who thought they had aborted.
 
 If you want best-effort progress reporting that never aborts the underlying op, wrap your callback in a try/catch yourself:
 
@@ -1289,7 +1397,7 @@ if (
 
 v1.1.0 ships **two security fixes** that change the on-disk wire format for v1 ciphertexts (a security-fix patch release; v0 ciphertexts are unaffected):
 
-1. **The 22-byte v1 header is now bound to the AES-GCM auth tag** (via the AAD). Pre-fix, an attacker could flip bits in the header's reserved-byte regions (offsets 16–21 for Argon2id, 10–21 for PBKDF2-SHA256) without invalidating the auth tag — a categorical break of the integrity contract. Post-fix, ANY mutation of the header bytes (including reserved-byte regions) flips the GCM tag and decryption fails with `DECRYPTION_FAILED`.
+1. **The 22-byte v1 header is now bound to the AES-GCM auth tag** (via the AAD). Pre-fix, an attacker could flip bits in the header's reserved-byte regions (offsets 16–21 for Argon2id, 10–21 for PBKDF2-SHA256) without invalidating the auth tag — a categorical break of the integrity contract. Post-fix, ANY mutation of the header bytes (including reserved-byte regions) makes decryption fail: with `DECRYPTION_FAILED` (in the file methods `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED`) where only the GCM tag can notice it, as in a reserved byte, or with a more specific code where the header is refused before that (in the default `legacyMode: 'auto'` only the codes about KDF cost and bounds are kept, and the others normally become the generic code).
 2. **`parseHeader` rejects out-of-range KDF parameters** with `KDF_PARAMS_OUT_OF_BOUNDS` BEFORE invoking the KDF. Caps: Argon2id `memoryCost <= 2^22` (4 GiB), `timeCost <= 100`, `parallelism <= 64`; PBKDF2 `iterations <= 10_000_000`. Note these bounds are **inclusive**, so they do not by themselves stop a ~100-byte ciphertext from requesting `memoryCost = 4 GiB`: that is what the per-instance `decryptKdfLimits` budget added in 1.8.0 is for — see [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext). Additionally, `parseHeader` enforces the Argon2id RFC 9106 §3.1 cross-field floor `memoryCost >= 8 * parallelism` (code `INVALID_HEADER_PARAM`); no legitimately-produced ciphertext can violate this floor since the constructor enforces it at construction time.
 
 **Impact on existing v1 ciphertexts:** v1 ciphertexts produced by **v1.0.0 specifically** were encrypted with the unbound AAD and therefore will NOT decrypt under v1.1.0's default. Two migration paths:
@@ -1321,24 +1429,26 @@ A password is accepted if **either** of the following holds:
    - at least one digit (`\d`)
    - at least one **non-alphanumeric** character (any character outside `[A-Za-z0-9]` — so `_`, `-`, `+`, `[`, `]`, non-ASCII punctuation, etc. all count as "special").
 
-Validation runs on `encryptText` / `encryptTextSync` / `encryptFile` / `encryptFileSync` so that newly produced ciphertexts always use a strong key. It does **not** run on decryption — once encrypted, data stays decryptable with whatever password was accepted at encryption time.
+Validation runs in every method that encrypts with a password: `encryptText`, `encryptTextSync`, `encryptBytes`, `encryptContainer`, `encryptFile` and `encryptFileSync`. A password that meets neither rule is refused with `WEAK_PASSWORD` before anything is encrypted. Validation does **not** run on decryption — once encrypted, data stays decryptable with whatever password was accepted at encryption time — and it does not run in the low-level `deriveKey` and `deriveKeySync`, which accept any non-empty password.
 
-`defaultPassphrase` (constructor option) is also validated at construction time so misconfiguration fails fast with `WEAK_PASSWORD` rather than at first use. If you need to decrypt legacy data encrypted under a weaker password, pass `skipPasswordValidation: true` to bypass the constructor check (this does **not** disable encryption-time validation, and does **not** disable Unicode NFC normalisation in `deriveKey`/`deriveKeySync`).
+A `defaultPassphrase` (constructor option) that is not empty is also validated at construction time, so a weak one fails fast with `WEAK_PASSWORD` rather than at first use. An empty one counts as not set. If you need to decrypt legacy data encrypted under a weaker password, pass `skipPasswordValidation: true` to bypass the constructor check (this does **not** disable encryption-time validation, and does **not** disable Unicode NFC normalisation in `deriveKey`/`deriveKeySync`).
 
 **Memory hygiene of `defaultPassphrase`.** The library stores the configured `defaultPassphrase` on the instance as a plain V8 string. V8 strings are immutable and GC-managed, so `secureClear` (which only zero-fills `Buffer`-backed allocations) cannot scrub them — the password stays resident for the full lifetime of the `CryptoManager` instance plus an unbounded GC tail for any internal V8 string copies. For sensitive workloads, **prefer passing the password explicitly to each `encrypt*` / `decrypt*` call** so the password's V8-string lifetime is bounded by the call frame rather than the manager instance. `defaultPassphrase` is a convenience for short-lived scripts and CLI tools where the additional retention is not part of your threat model. See [Threat Model](#-threat-model) for the broader memory-hygiene picture.
 
-Passwords are NFC-normalised (`String.prototype.normalize('NFC')`) before key derivation. This means `'café'` typed as a precomposed `é` (U+00E9) and the same character typed as `e + U+0301` (combining acute accent) derive the **same** key — visually identical input always produces identical ciphertexts regardless of how the input method composed it.
+Passwords are NFC-normalised (`String.prototype.normalize('NFC')`) before key derivation. This means `'café'` typed as a precomposed `é` (U+00E9) and the same character typed as `e + U+0301` (combining acute accent) derive the **same** key, however the input method composed it.
+
+The two rules above are applied before that normalisation, to the string as you passed it, and they count UTF-16 units (`string.length`). A passphrase typed with combining characters can therefore reach 20 with fewer visible characters, and most emoji count as two or more. The key is always derived from the normalised form, so this changes which passwords are accepted, not how strong an accepted one is.
 
 ### Ciphertext Format (v1)
 
-Every ciphertext produced by this library — text or file, async or sync — begins with a 22-byte versioned header. This makes the format self-describing: the KDF used and its exact parameters travel with the ciphertext, so a `CryptoManager` configured with different defaults can still decrypt data produced by another instance.
+This is the format every text, bytes and file method writes, async or sync, unless you turn on `keyCommitment`: then they write [v3](#key-committing-format-v3). It begins with a 22-byte versioned header. This makes the format self-describing: the KDF used and its exact parameters travel with the ciphertext, so a `CryptoManager` configured with different defaults can still decrypt data produced by another instance, if its cost is within the reading manager's [`decryptKdfLimits`](#decrypting-untrusted-ciphertext).
 
 **Header layout (22 bytes total)**
 
 | Offset | Length | Field        | Meaning                                                        |
 | ------ | ------ | ------------ | -------------------------------------------------------------- |
-| 0      | 4      | `magic`      | ASCII `"HPCR"` — identifies a v1 ciphertext                    |
-| 4      | 1      | `version`    | `0x01` — current format version                                |
+| 0      | 4      | `magic`      | ASCII `"HPCR"`, also in v2 and v3; `version` tells them apart  |
+| 4      | 1      | `version`    | `0x01`                                                         |
 | 5      | 1      | `kdf-id`     | `0x00` = Argon2id (async paths), `0x01` = PBKDF2-SHA256 (sync) |
 | 6      | 16     | `kdf-params` | KDF-specific parameter block (see below)                       |
 
@@ -1380,7 +1490,7 @@ Ciphertexts produced before this format was introduced (no magic bytes) are stil
 - `'strict'`: legacy v0 ciphertexts are rejected with `CryptoError` code `LEGACY_FORMAT_REJECTED`.
 - `'reject'`: legacy v0 ciphertexts are rejected with `CryptoError` code `UNSUPPORTED_FORMAT`.
 
-Encryption always produces v1 — there is no option to fall back to v0.
+There is no option to encrypt in v0.
 
 ```typescript
 import { CryptoManager } from '@hiprax/crypto';
@@ -1388,7 +1498,7 @@ import { CryptoManager } from '@hiprax/crypto';
 // Default: accept legacy v0 ciphertexts.
 const auto = new CryptoManager();
 
-// Refuse to decrypt anything that lacks the v1 header.
+// Refuse to decrypt anything that lacks a header.
 const strict = new CryptoManager({ legacyMode: 'strict' });
 
 // Inspect the format of an existing ciphertext without decrypting:
@@ -1399,24 +1509,69 @@ console.log(header); // { version: 1, kdfId: 0, params: { kind: 'argon2id', ... 
 
 **Decryption error codes specific to the format header**
 
-- `UNSUPPORTED_VERSION`: header magic matches but the version byte is not `0x01` — most often a [v2 container](#container-format-v2) (version `0x02`) fed to a v1 path. `inspectHeader` reports it unconditionally; the decrypt methods do not always (see the note below).
+- `UNSUPPORTED_VERSION`: header magic matches but the version byte is not one the method reads — most often a [v2 container](#container-format-v2) (version `0x02`) fed to a method for text, bytes or files. They read `0x01` and `0x03` ([v3](#key-committing-format-v3)), and so does `inspectHeader`. `inspectHeader` reports the code unconditionally; the decrypt methods do not always (see the note below).
 - `UNSUPPORTED_KDF`: header KDF identifier is unknown.
 - `KDF_MISMATCH`: ciphertext was produced by the sync path but is being decrypted by the async path (or vice-versa).
 - `INVALID_MAGIC`: only emitted by the low-level `parseHeader` helper when the magic check fails (the high-level decrypt methods treat that case as v0 and apply `legacyMode`).
-- `TRUNCATED_HEADER`, `INVALID_HEADER_PARAM`: defensive parser errors for malformed v1 input.
+- `TRUNCATED_HEADER`, `INVALID_HEADER_PARAM`: defensive parser errors for a malformed v1 or v3 header.
 - `KDF_PARAMS_OUT_OF_BOUNDS`: a header asking for KDF work beyond the wire-format caps.
 - `KDF_COST_EXCEEDS_DECRYPT_LIMITS` / `KDF_COST_BELOW_DECRYPT_MINIMUM`: a header within the wire-format caps but outside this manager's own `decryptKdfLimits` budget. Raised before any key derivation; the message names which ceiling fired.
 - `LEGACY_FORMAT_REJECTED` / `UNSUPPORTED_FORMAT`: emitted in `'strict'`/`'reject'` modes when a v0 ciphertext is presented.
+- `KEY_COMMITMENT_REQUIRED` (type `INVALID_INPUT`): the manager has `requireKeyCommitment` and the input is not [v3](#key-committing-format-v3). Raised before any key derivation. A few codes come before it: `KDF_PARAMS_OUT_OF_BOUNDS` in every mode, and in `'strict'`/`'reject'` modes the codes for a missing, unreadable or unsupported header. The `decryptKdfLimits` codes come after it, so they are only reported for v3.
 
 **In the default `legacyMode: 'auto'`, most of the codes above are not what a decrypt call will actually report.** `auto` treats _any_ header-parse failure as "this might be a v0 ciphertext whose 32-byte random salt happened to start with `HPCR`", so it swallows the specific code and retries the blob as v0. Concretely:
 
-|                                                | Behaviour                                                                                                                                                                                                                                                                      |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Masked in `auto`, visible in `strict`/`reject` | `UNSUPPORTED_VERSION`, `UNSUPPORTED_KDF`, `KDF_MISMATCH`, `INVALID_HEADER_PARAM`, `TRUNCATED_HEADER`                                                                                                                                                                           |
-| Never masked, in any mode                      | `KDF_PARAMS_OUT_OF_BOUNDS`, `KDF_COST_EXCEEDS_DECRYPT_LIMITS`, `KDF_COST_BELOW_DECRYPT_MINIMUM`, and (since v1.9.0, only when a floor is configured) `FALLBACK_KDF_COST_BELOW_DECRYPT_MINIMUM` — DoS rejection is never traded away for legacy recovery. All four are enforced _outside_ the header-parse `try`/`catch`, so `auto` structurally cannot swallow them |
-| What `auto` reports instead                    | `INVALID_ENCRYPTED_DATA_SIZE` if the blob is under 60 bytes, otherwise the generic `DECRYPTION_FAILED` — unless a `minWork`/`minPbkdf2Iterations` floor is configured and this manager's fallback cost does not meet it, in which case `FALLBACK_KDF_COST_BELOW_DECRYPT_MINIMUM` is reported ahead of both, because that check precedes the minimum-size check |
+|                                                | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Masked in `auto`, visible in `strict`/`reject` | `UNSUPPORTED_VERSION`, `UNSUPPORTED_KDF`, `KDF_MISMATCH`, `INVALID_HEADER_PARAM`, `TRUNCATED_HEADER`                                                                                                                                                                                                                                                                                                                                       |
+| Never masked, in any mode                      | `KDF_PARAMS_OUT_OF_BOUNDS`, `KDF_COST_EXCEEDS_DECRYPT_LIMITS`, `KDF_COST_BELOW_DECRYPT_MINIMUM`, and (since v1.9.0, only when a floor is configured) `FALLBACK_KDF_COST_BELOW_DECRYPT_MINIMUM` — DoS rejection is never traded away for legacy recovery. All four are enforced _outside_ the header-parse `try`/`catch`, so `auto` structurally cannot swallow them. The same holds for `KEY_COMMITMENT_REQUIRED`                          |
+| What `auto` reports instead                    | `INVALID_ENCRYPTED_DATA_SIZE` if the blob is under 60 bytes, otherwise the generic `DECRYPTION_FAILED` — unless a `minWork`/`minPbkdf2Iterations` floor is configured and this manager's fallback cost does not meet it, in which case `FALLBACK_KDF_COST_BELOW_DECRYPT_MINIMUM` is reported ahead of both, because that check precedes the minimum-size check. With `requireKeyCommitment`, `KEY_COMMITMENT_REQUIRED` is reported instead |
 
 That 60 is `salt + iv + tag` (32 + 12 + 16): the v0 retry treats the whole blob as a body with no header, so anything shorter fails the minimum-size check before any key derivation, and anything longer reaches GCM and fails authentication. Measured on this build: `decryptText` of an `encryptTextSync` ciphertext reports `DECRYPTION_FAILED` under `auto` and `KDF_MISMATCH` under `strict`; a 10-byte blob beginning `HPCR` reports `INVALID_ENCRYPTED_DATA_SIZE` under `auto` and `TRUNCATED_HEADER` under `strict`. **If you are debugging a format problem, construct a `strict` manager to see the real reason.**
+
+### Key-committing format (v3)
+
+AES-GCM does not commit to its key: someone who knows several candidate passwords can build one v1 ciphertext that opens under all of them, and so test several guesses with one attempt (see [AES-GCM is not key-committing](#aes-gcm-is-not-key-committing)). A v3 ciphertext carries a commitment to the key it was made with, and opens under that one only.
+
+```typescript
+const cm = new CryptoManager({
+  keyCommitment: true, // write v3
+  requireKeyCommitment: true, // and open nothing else
+});
+
+const token = await cm.encryptText('hello', 'MyP@ssw0rd123!');
+await cm.decryptText(token, 'MyP@ssw0rd123!'); // 'hello'
+await cm.decryptText(v1Ciphertext, 'MyP@ssw0rd123!'); // throws KEY_COMMITMENT_REQUIRED
+```
+
+- **`keyCommitment` alone does not protect a service.** It decides what you write. An attacker can still send v1, and a manager without `requireKeyCommitment` opens it. A service that decrypts input from strangers needs both.
+- **Both options cover every method for text, bytes and files, async and synchronous.** They do not cover [containers](#-container-mode-v2-envelope), which have a format of their own, or the low-level `encryptData` / `decryptData`. Do not pass untrusted input to `decryptContainer` or `decryptData` in the belief that `requireKeyCommitment` covers it.
+- **Every manager of this version opens v3**, with or without the options. Version 1.9.1 and older ones cannot. In the default `'auto'` mode they report `DECRYPTION_FAILED`, and their file methods `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED`; in `'strict'` and `'reject'` modes all of them report `UNSUPPORTED_VERSION`. Upgrade every reader before you turn `keyCommitment` on.
+- **Before you turn `requireKeyCommitment` on**, open the v0 and v1 data you still hold with a manager without it, and encrypt it again.
+- **A wrong password and data changed behind the header give the same error**, with the code `DECRYPTION_FAILED` and no `cause`. This holds for files too, where v1 gives `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED`; an error in reading or writing a v3 file keeps its own code and `cause`. A changed header or a shortened ciphertext can give another code, whatever the password. The time can differ, more so for a large ciphertext, because after a wrong password nothing is decrypted. A `progress` callback can also tell the two apart: `decryptFile` and `decryptFileSync` never call it for a v3 file after a wrong password, but do call it when only the ciphertext or the tag was changed.
+- **In the synchronous methods some passwords are the same key**, in every format. PBKDF2 uses HMAC, which pads a short password with zero bytes and hashes one longer than 64 bytes. So a password with a NUL character added at the end opens what the password itself opens, up to 64 bytes in all. This gives an attacker no further guesses worth having.
+
+Text (base64url-encoded) and bytes:
+
+```text
+[header, version 0x03: 22][salt: 32][iv: 12][commitment: 32][tag: 16][ciphertext: variable]
+```
+
+File (binary), with the tag at the end as in v1:
+
+```text
+[header, version 0x03: 22][salt: 32][iv: 12][commitment: 32][ciphertext: variable][tag: 16]
+```
+
+The header is the one of v1 with another version byte. `K` is the key that Argon2id, or PBKDF2 in the synchronous methods, derives from the password, `||` joins bytes, and `aad` is the manager's `aad` option:
+
+```text
+AES key    = HMAC-SHA-256(K, "@hiprax/crypto v3 enc" || 0x01)
+commitment = HMAC-SHA-256(K, "@hiprax/crypto v3 commit" || 0x00 || header || salt || iv || aad)
+AES-GCM additional data = aad || header
+```
+
+The commitment is checked, in constant time, before anything is decrypted. `legacyHeaderAad` has no effect on v3: the header is always authenticated.
 
 ### Container Format (v2)
 
@@ -1432,12 +1587,19 @@ That 60 is `salt + iv + tag` (32 + 12 + 16): the v0 retry treats the whole blob 
 
 The `kdf-params` block is the same Argon2id layout as v1 (`[memoryCost u32BE][timeCost u32BE][parallelism u16BE][reserved 6×0x00]`); containers are always Argon2id. The `encMeta` segment decrypts (under the DEK) to a canonical serialization of `{ flags, size, sha256, filename?, mime? }` — the filename/mime bytes are present **only** inside this encrypted block and never in cleartext. After the payload decrypts, its SHA-256 (and length) are re-checked against the sealed-in values; a mismatch throws `CONTAINER_INTEGRITY_FAILED`. See [Container Mode](#-container-mode-v2-envelope) for the API and error codes.
 
+The three encrypted parts share the same additional data, and none carries a label that says which part it is. Someone without the password can therefore exchange the metadata and the payload of a container, and AES-GCM accepts both in the wrong place. `decryptContainer` still refuses the result: the payload is then read as metadata and has to be a valid metadata block (otherwise `CONTAINER_METADATA_MALFORMED`), and after that the SHA-256 in it has to match (otherwise `CONTAINER_INTEGRITY_FAILED`).
+
 #### Telling the formats apart
 
-The version byte sits at offset 4 in both formats, and both version constants are exported from the Node **and** the browser entry point — `FORMAT_VERSION` (`0x01`, v1 text/file ciphertext) and `CONTAINER_VERSION` (`0x02`, v2 container). So a consumer holding raw bytes can route them without decrypting and without hard-coding a magic number:
+The version byte sits at offset 4 in every format that has a header, and the version constants are exported from the Node **and** the browser entry point — `FORMAT_VERSION` (`0x01`, v1 text/file ciphertext), `CONTAINER_VERSION` (`0x02`, v2 container) and `FORMAT_VERSION_COMMITTED` (`0x03`, v3 text/file ciphertext). So a consumer holding raw bytes can route them without decrypting and without hard-coding a magic number:
 
 ```typescript
-import { CONTAINER_VERSION, FORMAT_VERSION, MAGIC_BYTES } from '@hiprax/crypto';
+import {
+  CONTAINER_VERSION,
+  FORMAT_VERSION,
+  FORMAT_VERSION_COMMITTED,
+  MAGIC_BYTES,
+} from '@hiprax/crypto';
 
 const hasHpcrMagic = (bytes: Uint8Array): boolean =>
   bytes.length > MAGIC_BYTES.length &&
@@ -1448,13 +1610,17 @@ const isHpcr = hasHpcrMagic(bytes);
 if (isHpcr && bytes[4] === CONTAINER_VERSION) {
   // v2 container: metadata and the integrity check come back with the payload.
   const { data, meta } = await cm.decryptContainer(bytes, password);
-} else if (isHpcr && bytes[4] === FORMAT_VERSION) {
-  // v1: the only branch on which `inspectHeader` is safe to call.
-  const header = cm.inspectHeader(bytes); // { version: 1, kdfId, params, headerLen }
+} else if (
+  isHpcr &&
+  (bytes[4] === FORMAT_VERSION || bytes[4] === FORMAT_VERSION_COMMITTED)
+) {
+  // v1 or v3. On a container `inspectHeader` would throw, so call it here.
+  const header = cm.inspectHeader(bytes); // { version, kdfId, params, headerLen }
   const plaintext = await cm.decryptBytes(bytes, password);
 } else {
-  // Legacy v0, or not this library's output at all. `decryptBytes` applies the
-  // configured `legacyMode` here; `'strict'`/`'reject'` refuse it outright.
+  // Legacy v0, a version no method decrypts, or not this library's output at all.
+  // `decryptBytes` refuses the last two. For v0 it applies the configured
+  // `legacyMode`: `'strict'`/`'reject'` refuse it outright.
   const plaintext = await cm.decryptBytes(bytes, password);
 }
 ```
@@ -1464,7 +1630,29 @@ Two details make this correct rather than merely plausible:
 - **Check the magic before reading byte 4.** A legacy v0 ciphertext opens with a 32-byte random salt, so roughly one in `2 ** 32` of them begins with the four `HPCR` bytes by chance (the library's `legacyMode: 'auto'` recovery exists for exactly that case). Reading `bytes[4]` on its own would misclassify any v0 blob whose fifth byte happens to be `0x02`.
 - **Use `MAGIC_BYTES`, not the exported `hasMagic()`, on a `Uint8Array`.** The Node entry's `hasMagic` keeps its original contract of accepting only a real `Buffer` and returns `false` for anything else, while `encryptBytes` / `encryptContainer` return a plain `Uint8Array` in both runtimes. The browser entry's `hasMagic` accepts any `Uint8Array`. The byte comparison above behaves identically on both entries; `hasMagic` does not. Wrap the value (`hasMagic(Buffer.from(bytes))`) if you want the Node helper specifically. The same `Buffer`-only contract applies to the exported **`parseHeader`**, which throws `INVALID_HEADER_INPUT` on a plain `Uint8Array` from the Node entry — the `inspectHeader` _method_ used above takes `Uint8Array` and works on both entries, which is why the example calls that instead.
 
-Note that `inspectHeader` is deliberately **not** part of this decision: it parses v1 headers only and throws `UNSUPPORTED_VERSION` on a container. Classify first, then call it on the v1 branch.
+Note that `inspectHeader` is deliberately **not** part of this decision: it throws `UNSUPPORTED_VERSION` on a container. Classify first, then call it on the branch for v1 and v3.
+
+#### One ciphertext, many strings
+
+By default `decryptText` and `decryptTextSync` read their input as Node's own decoder does: they skip characters that do not belong to the encoding, stop at the first `=`, take `+` and `/` for `-` and `_`, and take some non-ASCII characters for a letter (`Ł` for `A`). A ciphertext that was line-wrapped or converted to standard base64 on its way therefore still opens.
+
+It also means that anyone can write one ciphertext as any number of other strings that open, without knowing the password. They learn nothing and cannot change the text. But an application that recognises a ciphertext **by its string** is fooled: a used token with a space added is not found in the list of used tokens. If yours does that, turn the leniency off:
+
+```typescript
+const cm = new CryptoManager({ strictEncoding: true });
+
+await cm.decryptText(token, password); // the exact string: opens
+await cm.decryptText(`${token} `, password); // throws INVALID_BASE64URL
+```
+
+The refusal comes before any key derivation. With the option on, nobody without the password can turn a string that opens into a different one that opens (`legacyHeaderAad` is an exception, see below). Someone who has the password can always encrypt the same text again, so an ID inside the encrypted text is the better thing to remember.
+
+What to know before you turn it on:
+
+- **Text encrypted by version 0.9.0 or older** is standard base64, and most of it is refused. Convert the stored strings once with `bytesToBase64url(base64urlToBytes(text))`. Do not convert each string as it arrives and then look up the original: that brings the other forms back.
+- **A list of used tokens that you already have** may hold some in another form. Convert its entries in the same way, or such a token opens once more in its exact form.
+- **With `legacyHeaderAad: true`** the header is not authenticated: it can be changed, and sometimes removed, and the ciphertext still opens.
+- **Only the two text methods change.** The methods for bytes, containers and files do not take the ciphertext as a string, and `inspectHeader` always requires the exact form.
 
 ### Decrypting untrusted ciphertext
 
@@ -1512,9 +1700,9 @@ not have to set the option: the defaults below are already applied.
 
 **An omitted ceiling widens to this instance's own cost.** A manager configured
 with `memoryCost: 2 ** 21` carries a `maxMemoryCost` of `2 ** 21`, so **a manager
-can always decrypt its own output** and upgrading cannot make stored data
-unreadable. A ceiling you set explicitly is used exactly as given and never
-widened. Read the effective budget with `getDecryptKdfLimits()`; the exported
+can always decrypt its own output**, unless you set a ceiling below its own cost
+or a floor above it. A ceiling you set explicitly is used exactly as given and
+never widened. Read the effective budget with `getDecryptKdfLimits()`; the exported
 `DEFAULT_DECRYPT_KDF_LIMITS` is the default _table_, not your instance's budget.
 
 **Why `maxWork` exists alongside the per-axis caps.** Argon2id's cost is
@@ -1589,8 +1777,11 @@ product budget — yet asks for roughly 25,600 OS thread create/joins.
   [128 MiB-decrypt caveat](#browser-argon2id-profile-32-mib-default-and-the-128-mib-decrypt-caveat)
   above: rather than trusting whoever produced the ciphertext, cap what you will
   honour.
-- **Do not echo `CryptoError.message` to untrusted callers.** It names the
-  configured budget and the offending value, which is for your logs.
+- **Do not echo `CryptoError.message` or `CryptoError.cause` to untrusted callers.**
+  They are for your logs. A message can name the configured budget and the
+  offending value, an input or output path, the text of a system or OpenSSL error
+  and, with `ARGON2_NOT_AVAILABLE`, what went wrong with each Argon2id provider.
+  `cause` can add a stack trace. Show end users a text of your own instead.
 - **The budget is probeable, but only if you configured it above the defaults.**
   Because an omitted ceiling widens to this instance's own cost, an attacker who
   can submit ciphertexts and observe accept-versus-reject can binary-search each
@@ -1617,7 +1808,7 @@ both entry points.
 applies the wire-format caps only, and those are inclusive: on their own they
 still admit `memoryCost = 2 ** 22` (4 GiB). Apply the budget yourself.
 
-**Classify the format before calling it.** `inspectHeader` is a v1 inspector, not
+**Classify the format before calling it.** `inspectHeader` is not
 a format sniffer: a v2 container shares the `HPCR` magic and makes it **throw**
 `UNSUPPORTED_VERSION`, so a gateway that handles both formats must branch on the
 version byte first.
@@ -1626,22 +1817,25 @@ version byte first.
 import {
   MAGIC_BYTES,
   MAGIC_LENGTH,
-  FORMAT_VERSION,
   CONTAINER_VERSION,
+  FORMAT_VERSION,
+  FORMAT_VERSION_COMMITTED,
   assertKdfWithinDecryptLimits,
 } from '@hiprax/crypto';
 
 const isHpcr =
   blob.length > MAGIC_LENGTH && MAGIC_BYTES.every((b, i) => blob[i] === b);
 
-if (isHpcr && blob[MAGIC_LENGTH] === FORMAT_VERSION) {
+const version = isHpcr ? blob[MAGIC_LENGTH] : undefined;
+
+if (version === FORMAT_VERSION || version === FORMAT_VERSION_COMMITTED) {
   const header = cm.inspectHeader(blob); // never null on this branch
   // Throws before you spend anything.
   assertKdfWithinDecryptLimits(header!.params, cm.getDecryptKdfLimits());
-} else if (isHpcr && blob[MAGIC_LENGTH] === CONTAINER_VERSION) {
+} else if (version === CONTAINER_VERSION) {
   // v2 container: decryptContainer applies the budget itself.
 } else {
-  // Legacy v0, or not ours at all.
+  // Legacy v0, a version no method decrypts, or not ours at all.
 }
 ```
 
@@ -1707,7 +1901,10 @@ An attacker can also make a ciphertext **too cheap**. If a service decrypts
 attacker-supplied blobs using a held `defaultPassphrase` and the outcome is
 observable, a header asking for minimal work removes the KDF cost that was
 supposed to rate-limit guessing, turning the service into a cheap oracle for
-candidates computed offline. `minWork` and `minPbkdf2Iterations` set a floor.
+candidates computed offline. The smallest work a header can ask for is
+Argon2id at `memoryCost = 8`, `timeCost = 1`, `parallelism = 1` on the async
+paths, and **a single PBKDF2 iteration** (`iterations = 1`) on the synchronous
+paths. `minWork` and `minPbkdf2Iterations` set a floor.
 
 **Since v1.9.0 a floor binds headerless input too.** A v0 ciphertext carries no
 header, so there are no attacker-supplied parameters to police: the derivation
@@ -1722,8 +1919,14 @@ it does not, the input is refused with
 key is derived. If it does, the input is accepted exactly as before, so **raising
 `legacyPbkdf2Iterations` (or your own `memoryCost`/`timeCost`) to meet the floor
 remains a working remedy**, as does `legacyMode: 'strict'`/`'reject'`. Together
-with the ceilings this gives the complete invariant the option is supposed to
-mean: every derivation this manager performs costs at least the floor.
+with the ceilings this gives an invariant **per derivation**: every derivation
+a decrypt method performs costs at least the floor. It is **not** an invariant per
+password guess. AES-GCM is not key-committing, so one v1 ciphertext can be built to
+authenticate under several candidate passwords at once, and a single derivation
+on your side can then answer for all of them. A floor makes the attacker pay at
+least the floor for each candidate, but it does not reduce how many candidates
+one query tests. See [AES-GCM is not key-committing](#aes-gcm-is-not-key-committing)
+below.
 
 Note the check is reached for anything the default `legacyMode: 'auto'` routes to
 the headerless path, which includes a ciphertext handed to the wrong sync/async
@@ -1735,19 +1938,198 @@ low-cost ciphertext — this library's own browser default is 32 MiB, and the
 `MEDIUM` tier is only 32,768 work. More importantly a floor is in direct tension
 with the ceilings beside it: enforcing a minimum forces a full Argon2id
 derivation on _your_ server for every request an attacker sends. Application-level
-rate limiting remains the primary defence there. One knob is enough for both
+rate limiting remains the primary defence against that load (against guessing,
+see the [deployment rule](#deployment-rule-a-held-passphrase-facing-untrusted-input)
+below). One knob is enough for both
 axes: since `timeCost <= maxTimeCost`, requiring `m × t >= minWork` implies
 `m >= minWork / maxTimeCost`, so at the default `maxTimeCost` of 10 a `minWork`
 of 393,216 already forces `memoryCost >= ~38 MiB`.
 
-## 🛡️ Security Features
+#### AES-GCM is not key-committing
+
+An AES-GCM tag proves that a ciphertext authenticates under the key you
+decrypted it with. It does **not** prove that this is the only key it
+authenticates under: AES-GCM is not _key-committing_. Someone who builds a
+ciphertext, instead of encrypting a real message, can choose its bytes so that it
+authenticates under several keys of their choosing at once, and under each of
+those keys it decrypts to bytes that nobody sealed. The technique is published
+(Len, Grubbs and Ristenpart, "Partitioning Oracle Attacks", USENIX Security
+2021). Each additional key costs the builder about one more 16-byte block, and
+the keys can come from k candidate passwords, because the salt and the KDF
+parameters that turn a password into a key travel inside the blob the builder
+writes.
+
+**Who is exposed.** The property does nothing to someone decrypting their own
+data with their own password, and an attacker who cannot submit ciphertext to
+you, or cannot tell whether your decrypt succeeded, learns nothing from it. It
+matters for a service that does all three of these:
+
+- decrypts input an attacker can submit,
+- with a passphrase the service holds (a `defaultPassphrase`, or a fixed
+  password it passes on each call),
+- and lets the submitter observe whether the decrypt succeeded, through its
+  response, its status, its timing or what it does next.
+
+Such a service is a _partitioning oracle_. One query no longer asks "is the
+passphrase this guess?" but "is the passphrase any of these k guesses?", so a
+rate limit of N queries becomes N × k guesses, and once a query succeeds, about
+log2(k) further queries narrow the k candidates down to one. Success alone is the
+signal; nothing has to name the password. `decryptText` does not fail on such a
+decrypt either: the recovered bytes are almost never valid UTF-8, and the
+decoder substitutes U+FFFD instead of throwing, so "no exception" is the signal
+there.
+
+**What the header adds, and what floors change.** The blob also names its own
+KDF cost, and without a floor it can name the minimum given in the previous
+subsection, so the attacker derives the k candidate keys offline almost for
+free. A floor at your own cost makes each candidate cost them at least the
+floor's work (`memoryCost × timeCost`, or the PBKDF2 iteration count), though
+`minWork` still lets a header trade memory for passes. That raises the price of
+every query, but **each query still tests k candidates**. Ceilings and floors
+are cost controls; neither one is key commitment.
+
+**Where it applies.** Every format the decrypt methods accept except v3: v1 on the async
+and the synchronous paths (the header is bound into the AAD, but the attacker
+writes the header), and v0 wherever `legacyMode` admits it. A v2 container
+limits it to at most three candidates per container, because the password
+unlocks a fixed-size wrapped data key rather than a body whose length the sender
+chooses; the container-specific error codes that follow a successful unwrap still
+make that small multiplier observable.
+
+**Bounding k.** k grows with the length of the blob. A service that knows the
+size of what it decrypts (a session token, a fixed-format record) can refuse
+anything longer before decrypting, which caps k at roughly the body length
+divided by 16. It does not bring k down to 1.
+
+**Bringing k down to 1.** Create the manager with `keyCommitment: true` and
+`requireKeyCommitment: true`. Its methods for text, bytes and files, async and
+synchronous, then open only the
+[key-committing format](#key-committing-format-v3), in which a ciphertext
+authenticates under one key, so one query tests one password. `decryptContainer`
+does not apply the option. For containers, item 1 of the deployment rule below is
+what makes the multiplier harmless, and it is worth following in either case: with
+k at 1, a guessable passphrase can still be guessed.
+
+#### Deployment rule: a held passphrase facing untrusted input
+
+If a service decrypts input an attacker can submit, with a passphrase the
+service holds, apply all six of these. The first is the one that makes the
+multiplier harmless. The other five are defence in depth: neither alone nor
+together do they stop one query from testing k candidates. What does stop it, for
+everything but containers, is a manager with `keyCommitment: true` and
+`requireKeyCommitment: true` (see
+[Key-committing format (v3)](#key-committing-format-v3)). Add both as well.
+
+1. **A random passphrase of at least 128 bits, never a chosen one.** Against
+   2^128 possibilities, k guesses per query gives an attacker nothing usable.
+   Password validation is not an entropy check: the composition rule accepts
+   eight-character passwords that sit near the top of every guessing list.
+   Generate the passphrase once, store it as a secret (never in source), and
+   load it at start-up:
+
+   ```typescript
+   // Node: 22 characters from a 62-symbol alphabet, 22 × log2(62) ≈ 131 bits.
+   // Longer is fine; 21 characters would be ≈ 125 bits, below the rule.
+   import { generateRandomString } from '@hiprax/crypto';
+   const passphrase = generateRandomString(22);
+   ```
+
+   ```typescript
+   // Browser (generateRandomString is Node-only): 32 random bytes = 256 bits,
+   // written as 43 base64url characters.
+   import { bytesToBase64url } from '@hiprax/crypto';
+   const passphrase = bytesToBase64url(
+     crypto.getRandomValues(new Uint8Array(32))
+   );
+   ```
+
+   Both are at least 20 characters long, so both pass the passphrase rule of
+   [Password Requirements](#password-requirements) as a `defaultPassphrase`
+   without `skipPasswordValidation`.
+
+2. **Floors at the manager's own cost:** `minWork` equal to
+   `memoryCost × timeCost` (393,216 at the Node defaults) and
+   `minPbkdf2Iterations` equal to `pbkdf2Iterations` (600,000 by default). A
+   cheap header is then refused before any derivation, so every candidate costs
+   the attacker at least the floor's work. Ciphertext you produced earlier at a
+   lower cost is refused as well (data sealed at the browser's 32 MiB default,
+   for example): re-encrypt it before you set the floor.
+3. **`legacyMode: 'strict'`** (or `'reject'`). Under the default `'auto'`, a
+   malformed blob of 60 bytes or more is retried as headerless v0 and receives a
+   full derivation at your own fallback cost, unless parsing rejects its KDF
+   parameters as over the wire-format caps or a configured floor sits above that
+   fallback cost (both refuse it first). `'strict'` refuses malformed and headerless input
+   before deriving anything, so only a well-formed header reaches the KDF and
+   the budget. It refuses legitimate v0 data too: re-encrypt any you
+   still hold first.
+4. **Rate limiting and concurrency control**, per client and overall, sized on
+   the understanding that each attempt may test k candidates. The
+   `boundedDecrypt` sketch under [What this does not buy you](#what-this-does-not-buy-you)
+   bounds concurrency; rate limiting is yours to add.
+5. **No externally visible difference between success and failure.** The
+   response, its status and shape, its timing, and anything the service does
+   next should not reveal whether a submitted blob authenticated, failed, or was
+   refused by policy; never return `CryptoError.code`, `CryptoError.message` or
+   `CryptoError.cause`.
+   Because a decrypt under a colliding candidate returns bytes nobody sealed,
+   validate the plaintext as strictly as your format allows and answer a
+   malformed one exactly as you answer a failed decrypt. This narrows the signal
+   rather than removing it, which is why item 1 does not depend on it.
+6. **A per-application `aad`.** The default, `'secure-crypto-tool-v2'`, is
+   shared by every application that keeps it, so a ciphertext sealed by any of
+   them under the same passphrase authenticates in all of them. Your own string
+   (for example `'example.com/session-token/v1'`) separates your ciphertext from
+   everyone else's. It is domain separation, not a secret: assume an attacker
+   knows it, and it does not reduce k. Choose it before you seal anything,
+   because changing it makes every existing ciphertext fail with
+   `DECRYPTION_FAILED`; for data already sealed under the default, keep a
+   manager with the old value for reading and re-encrypt.
+
+Use the manager that holds the passphrase only for input that is meant to be
+opened with it. If the same service also accepts passwords from its callers,
+give those calls a second manager without a `defaultPassphrase`: a missing
+password arrives as `undefined` and would select the held one (see
+[Using Default Passphrase](#using-default-passphrase)).
+
+On Node, items 1, 2, 3 and 6 and the two key-commitment options look like this
+together; items 4 and 5 live in your application, not in the manager:
+
+```typescript
+import { CryptoManager } from '@hiprax/crypto';
+
+// The >= 128-bit random passphrase from item 1, loaded from your secret store.
+const passphrase = process.env.TOKEN_PASSPHRASE;
+if (!passphrase) throw new Error('TOKEN_PASSPHRASE is not set');
+
+// This manager's own cost (the Node defaults, spelled out so the floors match).
+const memoryCost = 2 ** 17;
+const timeCost = 3;
+const pbkdf2Iterations = 600_000;
+
+const tokens = new CryptoManager({
+  memoryCost,
+  timeCost,
+  pbkdf2Iterations,
+  defaultPassphrase: passphrase,
+  aad: 'example.com/session-token/v1', // item 6
+  legacyMode: 'strict', // item 3
+  decryptKdfLimits: {
+    minWork: memoryCost * timeCost, // item 2
+    minPbkdf2Iterations: pbkdf2Iterations,
+  },
+  keyCommitment: true, // write v3
+  requireKeyCommitment: true, // open nothing else: one query, one candidate
+});
+```
+
+## 🔒 Security Features
 
 ### Cryptographic Security
 
 - **AES-256-GCM**: Authenticated encryption with Galois/Counter Mode
 - **Argon2id**: Memory-hard key derivation function (winner of Password Hashing Competition)
 - **Secure Random**: every salt, IV and temp-file suffix comes from the platform CSPRNG — `crypto.randomBytes()` in Node, `crypto.getRandomValues()` in the browser. There is no userland PRNG anywhere in the library
-- **Constant-time Operations**: `crypto.timingSafeEqual` for `secureStringCompare`, and a constant-time byte compare for the container's embedded SHA-256 check
+- **Constant-time Operations**: `crypto.timingSafeEqual` for `secureStringCompare` and for the commitment of a [v3](#key-committing-format-v3) ciphertext (in the browser, `SubtleCrypto.verify`), and a constant-time byte compare for the container's embedded SHA-256 check
 
 ### AES-GCM (key, IV) reuse — security boundary for the low-level API
 
@@ -1763,15 +2145,65 @@ of 393,216 already forces `memoryCost >= ~38 MiB`.
 
 ### Memory Security
 
-- **Secure Clearing**: derived keys, plaintext copies and decoded ciphertext buffers are zero-filled after use, on both the success and the failure path
-- **Bounded retention**: the file paths scrub their 64 KiB reuse buffer and their key/salt/IV/tag material; the container path scrubs the KEK, the DEK and the cleartext metadata block
-- **Best-effort, not forensic**: this reaches byte arrays only. Immutable V8 strings (passwords, decrypted text, a configured `defaultPassphrase`) and Web Crypto's opaque `CryptoKey` cannot be scrubbed — see [Threat Model](#-threat-model) for the exact boundary
+Zero-filled after use, whether the call returns or throws, once the input has been accepted:
+
+- **Keys**: every key a method derives for itself, including the buffer the Argon2id provider delivered it in, the encryption key that v3 makes from it, and a container's key-encryption and data keys
+- **Plaintext**: the library's own copies in the text, bytes and container methods, in `decryptData` and in the synchronous file methods. That includes what the decipher releases before the tag has been checked, and a container's metadata block, SHA-256 digest, file name and MIME type
+- **Ciphertext**: the decoded input of `decryptText` and `decryptTextSync`, and the 64 KiB read buffer of `decryptFileSync`. Ciphertext, salts, IVs and tags are not secret, and other copies of them may remain
+
+Left for you to clear, for example with `secureClear`:
+
+- the buffers you pass in, and the ones you get back: the key from `deriveKey` / `deriveKeySync`, and the plaintext from `decryptBytes`, `decryptData` and `decryptContainer`
+
+Out of the library's reach:
+
+- **The file data that `encryptFile` and `decryptFile` stream.** Node owns those chunks. The derived key is still cleared
+- **Whatever the code underneath keeps for itself**: Node's `crypto` and OpenSSL, the `argon2` and `hash-wasm` packages, and Web Crypto with its opaque `CryptoKey`. This is not only native or WebAssembly memory. Both packages also copy the password into ordinary JavaScript byte arrays that they do not clear, and `hash-wasm` leaves working data there from which the derived key can be computed
+- **JavaScript strings**: passwords, decrypted text, a configured `defaultPassphrase`
+
+This is best-effort hygiene, not a forensic wipe. See [Threat Model](#-threat-model) for the boundary.
 
 ### Input Validation
 
-- **Path Sanitization**: Prevents path traversal attacks
-- **Type Safety**: Full TypeScript support prevents type-related vulnerabilities
-- **Parameter Validation**: Comprehensive input validation with detailed error messages
+**Values are checked at run time.** The constructor checks its options (with the exceptions listed under [Constructor](#constructor)), and the `CryptoManager` methods check passwords, data, keys, salts, IVs and tags before they use them. A value that cannot be used is refused with a `CryptoError` whose `code` says what was wrong. This does not depend on TypeScript, so it covers JavaScript callers as well.
+
+**Paths are not checked.** `encryptFile`, `decryptFile`, `encryptFileSync` and `decryptFileSync` use `inputPath` and `outputPath` exactly as you pass them. They do not call `validatePath`. `..` works, symbolic links are followed, and missing output directories are created. Only a link at `outputPath` itself is replaced instead of followed, and on Windows not always: if the rename fails there, the data is copied, and the copy follows the link (see [Output files](#output-files)). If a path, or a part of one, comes from someone else, check it before the call:
+
+```typescript
+import { realpath } from 'node:fs/promises';
+import path from 'node:path';
+import { CryptoManager, validatePath } from '@hiprax/crypto';
+
+const cm = new CryptoManager();
+
+/** Decrypts `sourceName` to `targetName`; both have to be inside `directory`. */
+async function decryptInside(
+  directory: string,
+  sourceName: string,
+  targetName: string,
+  password: string
+): Promise<void> {
+  const root = await realpath(directory);
+  const inside = (file: string): string => {
+    const check = validatePath(file, { allowedRoot: root });
+    if (!check.isValid) throw new Error(check.error);
+    return file;
+  };
+
+  // First the text of each path, then where it really leads.
+  const source = inside(await realpath(inside(path.resolve(root, sourceName))));
+  const target = inside(path.resolve(root, targetName));
+  inside(await realpath(path.dirname(target)));
+
+  await cm.decryptFile(source, target, password);
+}
+```
+
+- **Both steps are needed.** `validatePath` looks only at the text of a path. It cannot see that `uploads/link` is a symbolic link to `/etc`; `realpath` can.
+- **Use a directory that no other user can write to** (mode `0700`), and decrypt into it. Someone else who can write there can put a link in place between the check and the call, and on Windows a link that is already at the target can be followed.
+- **The directory of the target must exist.** `realpath` fails if it does not, so the call never creates one in the wrong place.
+- **`validatePath` is strict about characters.** It refuses `<>:"|?*` on every platform, although POSIX allows them in a name. It accepts invisible and bidirectional characters, because they change only how a path looks, not where it leads.
+- **If you only need a file name**, not a path, pass it through `sanitizeFilename` and join it to your directory, as for [the file name in a container](#the-sender-chooses-the-file-name-and-the-mime-type).
 
 ## 🔮 Post-Quantum Security
 
@@ -1784,17 +2216,18 @@ Quantum computers threaten cryptography through two very different algorithms:
 
 The NIST post-quantum standards (FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA) replace **public-key** primitives only; NIST states explicitly that its symmetric standards are **not** part of the PQC transition. A symmetric-only library therefore needs **no post-quantum migration** — no algorithm swap, no format change, and nothing for consumers to update, ever, for quantum reasons.
 
-This posture is **identical in the browser build.** The [isomorphic browser build](#-isomorphic-api--browser-support) uses the same symmetric primitives (AES-256-GCM, Argon2id, SHA-256) over the same wire format — Web Crypto and WebAssembly Argon2id are different _implementations_ of the same algorithms, not different algorithms. The only cross-runtime difference is the Argon2id default _memory cost_ (32 MiB in the browser vs 128 MiB in Node), which changes brute-force cost, not the post-quantum standing of any primitive.
+This posture is **identical in the browser build.** The [isomorphic browser build](#-isomorphic-api--browser-support) uses the same symmetric primitives (AES-256-GCM, Argon2id, HMAC-SHA-256, SHA-256) over the same wire format — Web Crypto and WebAssembly Argon2id are different _implementations_ of the same algorithms, not different algorithms. The only cross-runtime difference is the Argon2id default _memory cost_ (32 MiB in the browser vs 128 MiB in Node), which changes brute-force cost, not the post-quantum standing of any primitive.
 
 ### Primitive-by-primitive
 
-| Primitive                         | Role                     | Post-quantum status                                                                                                                                                                                                               |
-| --------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **AES-256-GCM**                   | Authenticated encryption | NIST post-quantum security **Category 5** (the highest tier). NSA CNSA 2.0 retains AES-256 for National Security Systems **up to TOP SECRET** in the quantum era. BSI recommends 256-bit symmetric keys for long-term protection. |
-| **Argon2id** (async KDF)          | Password → key           | Memory-hardness _survives_ quantum evaluation: peer-reviewed analysis shows the memory cost carries over into the reversible circuits Grover requires, making every quantum guess astronomically expensive.                       |
-| **PBKDF2-HMAC-SHA256** (sync KDF) | Password → key           | HMAC and KDF constructions are listed by NIST IR 8547 among the symmetric standards that will **not** be transitioned. 256-bit output ≈ 128-bit effective post-quantum strength.                                                  |
-| **SHA-256** (utility)             | Hashing                  | 256-bit preimage strength = NIST post-quantum **Category 5**.                                                                                                                                                                     |
-| **CSPRNG** (`crypto.randomBytes`) | Salts, IVs               | OS-level SP 800-90A DRBGs reseeded from kernel entropy; quantum computing changes nothing structural about their security.                                                                                                        |
+| Primitive                         | Role                       | Post-quantum status                                                                                                                                                                                                               |
+| --------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **AES-256-GCM**                   | Authenticated encryption   | NIST post-quantum security **Category 5** (the highest tier). NSA CNSA 2.0 retains AES-256 for National Security Systems **up to TOP SECRET** in the quantum era. BSI recommends 256-bit symmetric keys for long-term protection. |
+| **Argon2id** (async KDF)          | Password → key             | Memory-hardness _survives_ quantum evaluation: peer-reviewed analysis shows the memory cost carries over into the reversible circuits Grover requires, making every quantum guess astronomically expensive.                       |
+| **PBKDF2-HMAC-SHA256** (sync KDF) | Password → key             | HMAC and KDF constructions are listed by NIST IR 8547 among the symmetric standards that will **not** be transitioned. 256-bit output ≈ 128-bit effective post-quantum strength.                                                  |
+| **HMAC-SHA-256** (v3 format)      | Key separation, commitment | A symmetric standard that NIST IR 8547 leaves out of the transition, with a 256-bit key and a 256-bit output. Used only by the [key-committing format](#key-committing-format-v3).                                                |
+| **SHA-256** (utility)             | Hashing                    | 256-bit preimage strength = NIST post-quantum **Category 5**.                                                                                                                                                                     |
+| **CSPRNG** (`crypto.randomBytes`) | Salts, IVs                 | OS-level SP 800-90A DRBGs reseeded from kernel entropy; quantum computing changes nothing structural about their security.                                                                                                        |
 
 ### The proofs
 
@@ -1825,7 +2258,7 @@ Because it would be security theater. ML-KEM (Kyber) protects **key exchange**; 
 
 ### Crypto-agility, just in case
 
-Every v1 ciphertext embeds its own KDF identifier and full KDF parameters in the [versioned header](#ciphertext-format-v1), so stronger defaults or an additional KDF can ship in a **minor release** while every old ciphertext remains decryptable forever — they are self-describing. The header's version byte reserves a clean, well-defined escape hatch for a cipher change if cryptographic guidance ever demands one — `0x01` is this v1 ciphertext format and `0x02` is the additive [v2 container](#container-format-v2), so `0x03` onward remain unallocated; none is needed or foreseen. One layer is deliberately out of this library's hands: the distribution channel (npm provenance signatures, registry TLS) relies on the ecosystem's classical public-key infrastructure. That layer is npm's and Sigstore's to migrate, is a real-time integrity check rather than harvestable ciphertext, and has no bearing on the confidentiality of anything you encrypt.
+Every v1 and v3 ciphertext embeds its own KDF identifier and full KDF parameters in the [versioned header](#ciphertext-format-v1), so stronger defaults or an additional KDF can ship in a **minor release** while every old ciphertext remains decryptable forever — they are self-describing. The header's version byte reserves a clean, well-defined escape hatch for a cipher change if cryptographic guidance ever demands one — `0x01` is this v1 ciphertext format, `0x02` is the additive [v2 container](#container-format-v2) and `0x03` is the additive [key-committing format](#key-committing-format-v3), so `0x04` onward remain unallocated; no change of cipher is needed or foreseen. One layer is deliberately out of this library's hands: the distribution channel (npm provenance signatures, registry TLS) relies on the ecosystem's classical public-key infrastructure. That layer is npm's and Sigstore's to migrate, is a real-time integrity check rather than harvestable ciphertext, and has no bearing on the confidentiality of anything you encrypt.
 
 The formal, audit-facing version of this posture lives in [SECURITY.md](SECURITY.md#post-quantum-posture).
 
@@ -1864,17 +2297,270 @@ Everything above is chained into a single command, which stops at the first fail
 npm run verify
 ```
 
-It runs `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball`, and takes roughly two minutes. `prepublishOnly` is defined as exactly `npm run verify`, so the gate that guards a release and the gate a contributor runs are one command and cannot drift apart. `npm run test:coverage` enforces the coverage floor separately (a one-way ratchet: currently 96% statements, 87% branches, 98% functions, 96% lines), and `npm run test:browser` covers the real-Chromium tier.
+It runs `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball`, and takes one to two minutes. `prepublishOnly` is defined as exactly `npm run verify`, and the release workflow runs the same command before it packs, so the gate that guards a release and the gate a contributor runs cannot drift apart. `npm run test:coverage` enforces the coverage floor separately (a one-way ratchet: currently 98% statements, 93% branches, 98% functions, 98% lines), and `npm run test:browser` covers the real-Chromium tier.
 
-Those commands form three tiers, measured on **2026-09-22** on Node v24.19.0 at the current 28 suites / 1,224 tests. Read FAST and the 1 m 56 s FULL figure as one paired measurement from a single session — that pairing is what makes FULL equal FAST plus the four `check:*` gates. The Jest step dominates every tier and its run-to-run spread is wide (observed 92 s to 140 s across sessions and machine loads), so treat these as an order of magnitude rather than a budget, and re-measure when a tier's contents change:
+Those commands form the first three of four tiers. The times were measured on **2026-12-22** with Node v24.22.3, on a quiet machine with 48 threads; FAST and FULL come from one run, with 42 suites and 2,835 tests. The Jest step takes most of the time. The same `npm run verify` took up to 1 m 55 s that day while other work was using the machine, so treat the figures as an order of magnitude, and measure again when the contents of a tier change:
 
-| Tier    | Command                                                           | Measured                                                                                 | When                                                                                              |
-| ------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| FAST    | `npm run lint && npm run type-check && npm run build && npm test` | ~1 m 41 s (lint 6.9 s, type-check 1.3 s, build 1.7 s, test 91.0 s)                       | every change                                                                                      |
-| FULL    | `npm run verify`                                                  | 1 m 56 s paired with the FAST row above — FAST plus the four `check:*` gates             | before every push; also `prepublishOnly`                                                          |
-| BROWSER | `npm run build && npm run test:browser`                           | ~5 s (37 Chromium tests), after a one-time `npx playwright install --with-deps chromium` | when the browser graph, the wire format or the container format changes, and before every release |
+| Tier     | Command                                                           | Measured                                                                                            | When                                                                                              |
+| -------- | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| FAST     | `npm run lint && npm run type-check && npm run build && npm test` | 1 m 14 s (lint 6.5 s, type-check 1.7 s, build 1.4 s, test 64.2 s)                                   | every change                                                                                      |
+| FULL     | `npm run verify`                                                  | 1 m 19 s: FAST plus the four `check:*` gates                                                        | before every push; also `prepublishOnly`                                                          |
+| BROWSER  | `npm run build && npm run test:browser`                           | about 5 to 11 s (51 Chromium tests), after a one-time `npx playwright install --with-deps chromium` | when the browser graph, the wire format or the container format changes, and before every release |
+| SECURITY | `npm run check:security`                                          | about 14 to 23 s, 2 min on a heavily loaded machine                                                 | before a push that changes dependencies or workflows, and before every release                    |
 
-FAST is a strict prefix of FULL, and within one session the ~9 seconds between them buy all four remaining gates, so there is no reason to run FAST when FULL is affordable. The coverage ratchet is enforced by `npm run test:coverage`, which CI runs in its equivalent form (`npm test -- --coverage`) on its Ubuntu / Node 22 leg; note that `npm run verify` runs Jest without `--coverage`, so a green `verify` does not by itself assert the coverage floor.
+FAST is a strict prefix of FULL, and the four remaining gates add about 5 seconds, so there is no reason to run FAST when FULL is affordable. The coverage ratchet is enforced by `npm run test:coverage`, which CI runs in its equivalent form (`npm test -- --coverage`) on its Ubuntu / Node 22 leg; note that `npm run verify` runs Jest without `--coverage`, so a green `verify` does not by itself assert the coverage floor.
+
+The SECURITY tier runs every security scanner of the project in one command: `npm audit` (all dependencies, and those a consumer installs) and `npm audit signatures`, [gitleaks](https://github.com/gitleaks/gitleaks) over the whole git history and over the files that would be published, [osv-scanner](https://github.com/google/osv-scanner), [zizmor](https://github.com/zizmorcore/zizmor) and [actionlint](https://github.com/rhysd/actionlint) over the workflows, and [semgrep](https://github.com/semgrep/semgrep) over the sources and the package. It fails on a high or critical advisory (on any advisory in what a consumer installs), on a secret, on a finding in a workflow or in the code, and when a scanner is missing, has another version than the recorded one, or did not read what it was given. Lower advisories are counted in its output but do not fail it. It needs a network connection and tools that `npm ci` does not install (it prints where to get each one), so it is not part of `npm run verify` or of any workflow. The reports stay in a temporary directory, whose path it prints.
+
+To run all of this on another machine, see the [remote test execution guide](#remote-test-execution-guide).
+
+## REMOTE TEST EXECUTION GUIDE
+
+How to run every gate of this repository on another machine over SSH, so that a lost connection does not stop it. It is for contributors; users of the package do not need it. It assumes a machine that you can already reach with `ssh spare`. Nothing in it is specific to a cloud provider.
+
+### What you are signing up for
+
+Minutes, not hours. One run does the following, in this order:
+
+| Gate | Command | 4 CPUs, 8 GB | 48 threads, busy |
+| --- | --- | --- | --- |
+| `install` | `npm ci` | 4 s | 4 s |
+| `verify` | `npm run verify` | 103 s | 97 s |
+| `coverage` | `npm run test:coverage` | 76 s | 77 s |
+| `browser` | `npm run build && npm run test:browser` | 13 s | 17 s |
+| `security` | `npm run check:security` | 78 s | 77 s |
+| | all five | **4 min 34 s** | **4 min 32 s** |
+
+Measured on 2026-12-22 with Node.js 24.22.3, both at the same time: a 48-thread machine that other work was using too, and on it a clean Ubuntu 24.04 container limited to 4 CPUs and 8 GB of memory. The Jest suite takes most of the time, once in `verify` and once more with coverage; the larger machine was hardly faster. `security` varies most: an earlier run in the container took 48 s.
+
+The benchmarks (`npm run bench`) belong to no tier and are not part of this.
+
+### Provision the machine, once
+
+The commands are for Ubuntu 24.04 on x86-64. On another system, install the same tools from the release pages that they come from. First the system packages:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl git rsync tar xz-utils
+```
+
+Then Node.js, checked against its SHA-256 before it is unpacked. Skip this block if the machine has version 24 or newer, or 22.13 or a later 22: the package itself supports every 22, but ESLint does not.
+
+```bash
+mkdir -p ~/crypto-tools ~/.local/bin && cd ~/crypto-tools
+curl -fsSLO https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz
+echo '4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb  node-v24.22.3-linux-x64.tar.xz' | sha256sum --check &&
+  tar -xJf node-v24.22.3-linux-x64.tar.xz -C ~/.local --strip-components=1
+```
+
+Then the scanners, checked in the same way:
+
+```bash
+mkdir -p ~/crypto-tools ~/.local/bin && cd ~/crypto-tools
+github=https://github.com
+curl -fsSLO $github/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+curl -fsSLO $github/google/osv-scanner/releases/download/v2.4.0/osv-scanner_linux_amd64
+curl -fsSLO $github/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+curl -fsSLO $github/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+curl -fsSLO $github/astral-sh/uv/releases/download/0.13.6/uv-x86_64-unknown-linux-gnu.tar.gz
+
+sha256sum --check <<'SUMS' || echo 'STOP: do not unpack these files'
+551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks_8.30.1_linux_x64.tar.gz
+15314940c10d26af9c6649f150b8a47c1262e8fc7e17b1d1029b0e479e8ed8a0  osv-scanner_linux_amd64
+8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz
+8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  shellcheck-v0.11.0.linux.x86_64.tar.xz
+f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645  uv-x86_64-unknown-linux-gnu.tar.gz
+SUMS
+```
+
+If every line says `OK`, unpack them:
+
+```bash
+cd ~/crypto-tools
+tar -xzf gitleaks_8.30.1_linux_x64.tar.gz -C ~/.local/bin gitleaks
+tar -xzf actionlint_1.7.12_linux_amd64.tar.gz -C ~/.local/bin actionlint
+tar -xJf shellcheck-v0.11.0.linux.x86_64.tar.xz -C ~/.local/bin --strip-components=1 shellcheck-v0.11.0/shellcheck
+tar -xzf uv-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin --strip-components=1
+install -m 755 osv-scanner_linux_amd64 ~/.local/bin/osv-scanner
+export PATH="$HOME/.local/bin:$PATH"
+uv tool install --python 3.13 semgrep==1.179.0
+```
+
+`uvx`, which comes with uv, downloads zizmor 1.33.1 on first use. The versions are not a suggestion: `npm run check:security` fails on any other one, because its results are recorded for these.
+
+| Tool | Needed by | If it is missing |
+| --- | --- | --- |
+| Node.js 22 or newer | everything | `npm ci` only warns (`EBADENGINE`), skips `argon2` and then fails in the build with `Cannot find module 'argon2'` |
+| gitleaks, osv-scanner, semgrep, actionlint, shellcheck, uv | `check:security` | the gate `tools` fails and prints where to get it |
+| `git`, `tar` | `check:security` | without `git` the gates that list files or read the history fail, without `tar` those that read the package |
+| `mkfifo` (part of every normal Linux) | `verify`, `test:coverage` | the tests that use a named pipe fail with `spawnSync mkfifo ENOENT` |
+| Chromium and its system libraries | `test:browser` | see below |
+| Network access | `npm ci`, `check:security` | `npm ci` fails; the audits, osv-scanner and semgrep fail |
+
+Then the repository, with its whole history (no `--depth`: the secret scan reads every commit), and the browser. For a branch other than `main`, push it, clone the repository or fork that has it, and add `-b <branch>` to `git clone`.
+
+```bash
+git clone https://github.com/Hiprax/crypto.git ~/crypto
+cd ~/crypto
+npm ci
+npx playwright install --with-deps chromium
+```
+
+**Chromium is the one prerequisite that is easy to miss, because nothing declares it.** `npm ci` does not install it and no script checks for it. Without it `npm run test:browser` fails with `Executable doesn't exist` and `no tests`, and without `--with-deps` it fails with `error while loading shared libraries`. Both look like a broken suite; neither is. Run the last command again after every upgrade of `playwright`, which wants its own Chromium version.
+
+Plan for 4 GB of disk space. A home directory with everything above in it, after one run, came to 2.5 GB: `~/.local` 786 MB (mostly Node.js and semgrep), Chromium 700 MB, the npm cache 388 MB, the cache of uv 376 MB (partly shared with `~/.local`), the checkout 251 MB (`node_modules/` 242 MB, `coverage/` 3 MB, `dist/` under 1 MB) and the vulnerability database of osv-scanner 216 MB. The system packages, most of them for Chromium, add about 450 MB, and each run directory 18 MB. The processes of a run used up to 2 GB of memory with 4 CPUs; Jest starts one worker less than there are CPUs, so more CPUs need more memory. The run keeps its temporary files in its own directory (up to 64 MB), not in `/tmp`, which on many systems is held in memory.
+
+### Confirm the machine before you start
+
+```bash
+cd ~/crypto
+node --input-type=module -e '
+import { execFileSync } from "node:child_process";
+import { chromium } from "playwright";
+import { TOOLS } from "./scripts/security-gates.mjs";
+console.log("node", process.version);
+for (const [name, tool] of Object.entries(TOOLS)) {
+  let found = "MISSING";
+  try {
+    const out = execFileSync(tool.command, tool.versionArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    found = tool.pattern.exec(out)?.[1] ?? "UNREADABLE";
+  } catch {}
+  console.log(name, found, found === tool.version ? "ok" : `WRONG, needs ${tool.version}: ${tool.hint}`);
+}
+const browser = await chromium.launch();
+console.log("chromium", browser.version(), "ok");
+await browser.close();
+'
+df -h ~/crypto
+```
+
+The line of every tool and of Chromium must end in `ok`. This takes a few seconds, and it really starts Chromium.
+
+### Start it so that a lost connection cannot stop it
+
+Write the script once. It stays outside the checkout, because the source scan also reads untracked files:
+
+```bash
+cat > ~/crypto-run.sh <<'SCRIPT'
+#!/bin/sh
+# crypto-run.sh <checkout> <run directory>
+run=$2
+: > "$run/gates.txt"
+echo $$ > "$run/pid"
+export PATH="$HOME/.local/bin:$PATH" TMPDIR="$run/tmp"
+
+finish() {
+  echo "$1" > "$run/exit-code"
+  exit "$1"
+}
+
+failed=0
+gate() {
+  name=$1
+  shift
+  echo "$name" > "$run/current"
+  start=$(date +%s)
+  "$@" > "$run/$name.log" 2>&1
+  code=$?
+  echo "$name exit=$code $(($(date +%s) - start))s" >> "$run/gates.txt"
+  [ "$code" -eq 0 ] || failed=1
+  return "$code"
+}
+
+cd "$1" || finish 2
+gate install npm ci || finish 2
+gate verify npm run verify
+gate coverage npm run test:coverage
+gate browser sh -c 'npm run build && npm run test:browser'
+gate security npm run check:security
+finish "$failed"
+SCRIPT
+```
+
+Then start it, once per run:
+
+```bash
+RUN=~/crypto-runs/$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p "$RUN/tmp"
+setsid --fork sh ~/crypto-run.sh ~/crypto "$RUN" > "$RUN/run.log" 2>&1 < /dev/null
+sleep 1
+ps -o pid,ppid,sid,tty,cmd -p "$(cat "$RUN/pid")"
+```
+
+The line that `ps` prints is the proof that you can log out: the parent is process 1 and there is no terminal (`?`). `setsid --fork` gives the run a session of its own, which the end of your SSH session does not reach. The script goes on after a failed gate, so that one failure does not hide the next, and stops early only if `npm ci` fails.
+
+### Check on it, and tell finished from killed
+
+```bash
+RUN=$(ls -d ~/crypto-runs/* | tail -n 1)
+cat "$RUN/gates.txt"
+if [ -f "$RUN/exit-code" ]; then
+  echo "FINISHED, exit $(cat "$RUN/exit-code")"
+elif pgrep -s "$(cat "$RUN/pid")" > /dev/null; then
+  echo "RUNNING: $(cat "$RUN/current")"
+else
+  echo "KILLED during $(cat "$RUN/current"): it left no verdict"
+fi
+```
+
+This is one check for all three questions, from any later connection. `exit-code` is written last, so it is the only proof that a run finished; a process ID is not, because another process can get the same one. To follow the gate that is running: `tail -f "$RUN/$(cat "$RUN/current").log"`. It can stay silent for more than a minute while Jest runs its slowest suites, and `check:security` prints its results only at the end, so compare the time with the table above before you call a gate stuck. In `check:security` every scanner is stopped after five minutes, which counts as a failure.
+
+A run that was killed says so and names the gate. The script cannot know why. The usual reasons are a restart (`uptime -s`), too little memory (the kernel log says so, and reading it needs administrator rights), or a system that ends all processes of a user at logout (`KillUserProcesses=yes` in the configuration of `systemd-logind`; Ubuntu does not do that by default).
+
+### Read the verdict
+
+| `exit-code` | Meaning |
+| --- | --- |
+| `0` | every gate passed |
+| `1` | at least one gate failed: `grep -v exit=0 "$RUN/gates.txt"` names it, `$RUN/<gate>.log` has its output |
+| `2` | nothing was tested: the checkout is missing (`run.log` says so) or `npm ci` failed (`install.log`) |
+| no file | still running, or killed |
+
+### Re-running only what failed
+
+Fix the cause, then run that command alone in the checkout, for example `npm run check:security`. `verify` stops at its first failure, so everything after the step that failed was not run: repeat the step, for example `npm run lint`, and then all of `npm run verify`. `test:browser` tests `dist/`, so run `npm run build` before it. This is only for finding the cause. The verdict that counts is a new complete run with `exit-code` 0. To test newer commits, run `git pull --ff-only` first.
+
+Do not start a second run in the same checkout while one is running: every gate but `coverage` deletes and rebuilds `dist/`.
+
+### When something goes wrong
+
+- **`uv tool install` ends with `No such file or directory: 'cc'`.** uv chose a Python version for which a dependency of semgrep has no ready-made build. Use the command above with `--python 3.13`; it needs no compiler.
+- **`npm: command not found` from `ssh spare 'npm …'`.** Such a command does not read your login profile, so `~/.local/bin` is not in `PATH`. Use `ssh spare "bash -lc 'cd crypto && npm run lint'"`. The run script sets `PATH` itself.
+- **`the clone is shallow`** in `security.log`. Run `git fetch --unshallow`.
+- **`re-baseline deliberately`** in `security.log`. A scanner has another version than the one listed above. Install the listed one.
+- **`printed no report of the expected shape`** for the npm gates, together with failures of osv-scanner and semgrep. The machine has no network access, or a proxy blocks it.
+- **`check:security` fails although nothing changed.** It asks for today's advisories and rules, so a new one can turn it red. Read the finding; do not repeat the run until it passes.
+- **A gate has `exit=137`, and its log ends with `Killed`.** Something ended that process, usually the kernel because memory ran out.
+
+### Bring the results home
+
+Run this on your own machine:
+
+```bash
+rsync -az spare:crypto-runs/ crypto-runs/
+```
+
+One run is about 18 MB. The reports of the scanners are in `tmp/crypto-security-*`; `summary.json` there has every verdict. The coverage report stays in the checkout, in `coverage/`.
+
+A run changes no tracked file. In the checkout it writes only to `node_modules/`, `dist/` and `coverage/`, which git ignores; everything else goes to the run directory and to the caches of the tools. Nothing has to be committed afterwards, and nothing should be: the logs contain your user name, absolute paths and the list of every dependency.
+
+### When it is over
+
+To stop a run, end its whole session, not only the script. It then counts as killed. Do this only while the check above says `RUNNING`: later the same number can belong to another process.
+
+```bash
+RUN=$(ls -d ~/crypto-runs/* | tail -n 1)
+pkill -TERM -s "$(cat "$RUN/pid")"
+```
+
+To remove what this guide put on the machine, except the system packages, the contents of `~/.local` and `~/.npm`, and a few small files of semgrep:
+
+```bash
+rm -rf ~/crypto ~/crypto-run.sh ~/crypto-runs ~/crypto-tools
+rm -rf ~/.cache/ms-playwright ~/.cache/osv-scanner ~/.cache/uv
+```
+
+The second line empties caches that other projects of the same user may share.
 
 ## ⚡ Benchmarks
 
@@ -1926,20 +2612,37 @@ try {
 - `MEMORY_ERROR`: Memory-related errors
 - `VALIDATION_ERROR`: Validation failures
 
-**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **84** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
+**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **91** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
 
 Two consequences worth knowing when writing handlers:
 
-- **A code is not pinned to one type.** `INVALID_HEADER_PARAM` is `INVALID_INPUT` when `packHeader` rejects an out-of-width value and `DECRYPTION_FAILED` when `parseHeader` rejects a non-positive parameter; `UNSUPPORTED_KDF` splits the same way. Matching on `code` alone is correct in both.
+- **A code is not pinned to one type.** `INVALID_HEADER_PARAM` is `INVALID_INPUT` when `packHeader` rejects an out-of-width value and `DECRYPTION_FAILED` when `parseHeader` rejects a non-positive parameter; `UNSUPPORTED_KDF` and `UNSUPPORTED_VERSION` split the same way. Matching on `code` alone is correct in both.
 - **A key-derivation failure is re-typed on decrypt paths.** `KEY_DERIVATION_FAILED` / `SYNC_KEY_DERIVATION_FAILED` carry `ENCRYPTION_FAILED` when raised by a direct `deriveKey` / `deriveKeySync` call (a derivation is neither direction), and are re-typed to `DECRYPTION_FAILED` when they surface inside a decrypt. The `code` is preserved either way.
 
-Notable codes beyond the format/parser codes above: `UNSUPPORTED_IN_BROWSER` (type `INVALID_INPUT`) — a Node-only method was called on the [browser build](#-isomorphic-api--browser-support); `ARGON2_NOT_AVAILABLE` (type `MEMORY_ERROR`) — no Argon2id provider is available (in Node, run on 24.7.0+ for the built-in, or install native build tools or `hash-wasm` — see [Argon2 providers](#argon2-providers-native-node-built-in-wasm); in the browser, install `hash-wasm`); `DATA_TOO_LARGE_FOR_GCM` (type `INVALID_INPUT`) — see below; and the [container-mode codes](#container-error-codes) such as `CONTAINER_INTEGRITY_FAILED`.
+Notable codes beyond the format/parser codes above: `UNSUPPORTED_IN_BROWSER` (type `INVALID_INPUT`) — a Node-only method was called on the [browser build](#-isomorphic-api--browser-support); `ARGON2_NOT_AVAILABLE` (type `MEMORY_ERROR`) — no Argon2id provider is available (in Node, run on 24.7.0+ for the built-in, or install native build tools or `hash-wasm` — see [Argon2 providers](#argon2-providers-native-node-built-in-wasm); in the browser, install `hash-wasm`); `DATA_TOO_LARGE_FOR_GCM` (type `INVALID_INPUT`) — see below; `INPUT_FILE_NOT_FOUND`, `INPUT_FILE_NOT_REGULAR` and `INPUT_FILE_CHANGED` (type `FILE_ERROR`) — a file method cannot use its input, see [Input files](#input-files); and the [container-mode codes](#container-error-codes) such as `CONTAINER_INTEGRITY_FAILED`.
+
+### The original error (`cause`)
+
+When the library turns another error into a `CryptoError`, such as a system error, an OpenSSL or Web Crypto error or a failure inside an Argon2 package, `error.cause` holds the original. Use it to tell apart reasons that share one `code`:
+
+```typescript
+try {
+  await crypto.encryptFile('input.txt', 'output.enc', password);
+} catch (error) {
+  if (error instanceof CryptoError && error.code === 'FILE_ENCRYPTION_FAILED') {
+    const reason = (error.cause as { code?: string } | undefined)?.code;
+    if (reason === 'ENOSPC') console.error('The disk is full');
+  }
+}
+```
+
+There is no `cause` when the library found the problem itself, for example a weak password. A [v3](#key-committing-format-v3) ciphertext that fails to authenticate never has one either, because it would tell that the password was right; a failure of the platform inside AES-GCM decryption looks the same there. When no Argon2id provider could be loaded (`ARGON2_NOT_AVAILABLE`), it is the error of the last one tried, and the message names all of them. `cause` belongs in your own logs, not in a response: it can contain file paths and a stack trace. The same is true of `message`, which can contain paths as well. `JSON.stringify(error)` leaves `cause` out, but `console.log` and many loggers print it.
 
 ### The AES-GCM per-invocation size limit
 
 NIST [SP 800-38D](https://nvlpubs.nist.gov/nistpubs/legacy/sp/nistspecialpublication800-38d.pdf) section 5.2.1.1 caps a single AES-GCM invocation at `2 ** 39 - 256` bits of plaintext — `2 ** 36 - 32` bytes, 68,719,476,704 bytes, about 64 GiB. Beyond that the 32-bit block counter wraps, the keystream repeats, and the result has **neither confidentiality nor authenticity**. Neither OpenSSL's EVP layer nor Node's `crypto.createCipheriv` enforces it, so a library that does not check simply returns broken ciphertext.
 
-This library checks. `encryptBytes`, `decryptBytes`, `encryptData`, `decryptData`, `encryptFile`, `encryptFileSync`, `decryptFile` and `decryptFileSync` throw `CryptoError` with type `INVALID_INPUT` and code `DATA_TOO_LARGE_FOR_GCM` for anything past the bound. The check runs **before** any key derivation, before any temp file is created and before any cipher is constructed, so a refused call leaves no output file, no `.tmp` file, and no wasted Argon2id run. There is deliberately **no opt-out**: an opt-out would be an opt-in to a broken construction. Inputs at exactly the limit are accepted.
+This library checks. `encryptBytes`, `decryptBytes`, `encryptData`, `decryptData`, `encryptFile`, `encryptFileSync`, `decryptFile` and `decryptFileSync` throw `CryptoError` with type `INVALID_INPUT` and code `DATA_TOO_LARGE_FOR_GCM` for anything past the bound. The check runs **before** any key derivation, before any temp file is created and before any cipher is constructed, so a refused call leaves no output file, no `.tmp` file, and no wasted Argon2id run. There is deliberately **no opt-out**: an opt-out would be an opt-in to a broken construction. Inputs at exactly the limit are accepted. For a file, the size is taken when it is opened, and the encrypt methods refuse to go past it if the file [grows meanwhile](#input-files).
 
 The bound is asserted on the ciphertext body too, which has one consequence when upgrading: a ciphertext larger than the bound produced by **1.5.0 or earlier** is now refused on decryption rather than decrypted. Counter wrap is deterministic and the tag mask is fixed, so an earlier version could read back its own oversized output even though that output had neither confidentiality nor authenticity. If you hold such an artifact — a single file over 68,719,476,704 bytes — pin `@hiprax/crypto@1.5.0` to recover the plaintext, then re-encrypt it in chunks.
 
@@ -1957,7 +2660,7 @@ console.log(MAX_GCM_PLAINTEXT_BYTES); // 68719476704
 assertGcmPlaintextLimit(fileSizeInBytes);
 ```
 
-In practice this is a bound on a _single_ call, not on how much data the library can protect: split larger payloads across separate calls, each of which gets its own fresh salt, key and IV. Container mode is already stricter — a v2 container's payload is capped at `0xffffffff` bytes (just under 4 GiB, the width of the size field in its metadata block) and rejects anything larger with `CONTAINER_DATA_TOO_LARGE`, well below the GCM limit — and the text API is bounded far earlier still by V8's maximum string length. Read it off your own runtime rather than trusting a figure here: `require('buffer').constants.MAX_STRING_LENGTH` is `536870888` (512 MiB of characters) on Node 24.19.0, and base64url expands 4:3, so `encryptText` tops out near **384 MiB of plaintext**. `encryptBytes` has no such ceiling — it never materialises a string.
+In practice this is a bound on a _single_ call, not on how much data the library can protect: split larger payloads across separate calls, each of which gets its own fresh salt, key and IV. Container mode is already stricter — a v2 container's payload is capped at `0xffffffff` bytes (just under 4 GiB, the width of the size field in its metadata block) and rejects anything larger with `CONTAINER_DATA_TOO_LARGE`, well below the GCM limit. `decryptContainer` has no size check of its own, neither for this cap nor for the GCM bound: a larger container cannot open, because its payload has to have the length in that 32-bit field, but it is refused only after it has been decrypted. If you accept containers from others, limit their size before the call. The text API is bounded far earlier still by V8's maximum string length. Read it off your own runtime rather than trusting a figure here: `require('buffer').constants.MAX_STRING_LENGTH` is `536870888` (512 MiB of characters) on Node 24.19.0, and base64url expands 4:3, so `encryptText` tops out near **384 MiB of plaintext**. `encryptBytes` has no such ceiling — it never materialises a string.
 
 ## 📦 Development
 
@@ -1967,7 +2670,7 @@ In practice this is a bound on a _single_ call, not on how much data the library
 npm run verify
 ```
 
-The single gate. It chains `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball` and stops at the first failure (roughly two minutes). `prepublishOnly` is defined as exactly this command, so a change cannot pass a working session and then fail a release. Run it before opening a pull request; the individual steps below are for iterating.
+The single gate. It chains `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball` and stops at the first failure (one to two minutes). `prepublishOnly` is defined as exactly this command and the release workflow runs it before packing, so a release passes the same gate as a working session. Run it before opening a pull request; the individual steps below are for iterating.
 
 ### Building
 
@@ -2003,7 +2706,7 @@ npm run type-check
 5. Ensure all tests pass
 6. Submit a pull request
 
-## 🛡️ Threat Model
+## 🎯 Threat Model
 
 A cryptography library is only as useful as its honesty about what it does and does not protect against. The list below is descriptive, not aspirational — it documents the actual security boundary of this codebase. The companion [SECURITY.md](SECURITY.md) covers the disclosure policy and the formal in-scope / out-of-scope split for vulnerability reports; the section below is the engineering-level rationale.
 
@@ -2011,24 +2714,24 @@ A cryptography library is only as useful as its honesty about what it does and d
 
 - **Confidentiality of plaintext** under a strong password, against a passive observer who captures the ciphertext at rest or in transit. Confidentiality is bounded by AES-256-GCM and the chosen KDF (Argon2id or PBKDF2-HMAC-SHA256 — see [Security Levels](#security-levels)).
 - **Ciphertext indistinguishability under chosen-plaintext attack (IND-CPA).** Each encryption draws a fresh 32-byte salt and a fresh 96-bit IV from the OS CSPRNG, so two encryptions of the same plaintext under the same password are distinct ciphertexts and cannot be correlated by an observer who has seen previous outputs. AES-256-GCM's underlying CTR-mode keystream provides the standard IND-CPA guarantee.
-- **Authenticity and integrity of ciphertext (including the v1 header).** AES-256-GCM produces a 128-bit authentication tag covering the salt, IV, ciphertext body, and AAD. As of v1.1.0 the AAD bound to v1 ciphertexts includes the configured AAD context string (`"secure-crypto-tool-v2"` by default) **concatenated with the verbatim 22 bytes of the v1 header** — so any single-bit modification to the ciphertext, salt, IV, header (including the reserved-byte regions inside the KDF parameter block), or AAD context causes `decrypt*` to fail with `DECRYPTION_FAILED` rather than return wrong plaintext. v0 (legacy) ciphertexts use just the AAD context string for AAD, since they have no header to bind. v1 ciphertexts produced by v1.0.0 (which pre-dates the header binding) can be decrypted by setting the constructor option `legacyHeaderAad: true` — see [Migration: v1.0.0 → v1.1.0](#migration-v100--v110) below.
+- **Authenticity and integrity of ciphertext (including the header).** AES-256-GCM produces a 128-bit authentication tag covering the salt, IV, ciphertext body, and AAD. As of v1.1.0 the AAD bound to v1 ciphertexts includes the configured AAD context string (`"secure-crypto-tool-v2"` by default) **concatenated with the verbatim 22 bytes of the v1 header** — so any single-bit modification to the ciphertext, salt, IV, header (including the reserved-byte regions inside the KDF parameter block), or AAD context makes `decrypt*` fail rather than return wrong plaintext. The code is `DECRYPTION_FAILED`, or the method's own one in the file methods; a changed header can also give a more specific one. v0 (legacy) ciphertexts use just the AAD context string for AAD, since they have no header to bind. v1 ciphertexts produced by v1.0.0 (which pre-dates the header binding) can be decrypted by setting the constructor option `legacyHeaderAad: true` — see [Migration: v1.0.0 → v1.1.0](#migration-v100--v110) below. Authenticity is relative to the key that verifies: AES-GCM is not key-committing, so a v1 ciphertext an attacker _builds_, rather than modifies from a genuine one, can authenticate under several candidate passwords at once. That matters to a service that decrypts attacker-supplied input with a passphrase it holds; see [AES-GCM is not key-committing](#aes-gcm-is-not-key-committing) and the deployment rule after it. The [v3 format](#key-committing-format-v3) removes this, for a manager that accepts nothing else.
 - **DoS protection against attacker-controlled KDF cost, in two layers.** The header of a ciphertext carries the KDF parameters that produced it, and those bytes are unauthenticated at the moment they are read — the GCM tag covering them cannot be checked until a key has been derived, which is the expensive step they control. **Layer one, the wire-format caps:** `parseHeader` refuses `memoryCost > 2^22` (4 GiB), `timeCost > 100`, `parallelism > 64`, or PBKDF2 `iterations > 10_000_000` with `CryptoError(INVALID_INPUT, 'KDF_PARAMS_OUT_OF_BOUNDS')`. These bound what the format can _express_, and they apply to `inspectHeader` too, so tooling sees the same bounded values as decrypt. **Layer two, the per-instance decrypt budget** (`decryptKdfLimits`, added in 1.8.0): what _this process_ is willing to spend before it knows the ciphertext is genuine, defaulting to 512 MiB / `2^22` KiB-passes on Node and tighter in the browser. Both layers reject before any key derivation, so a malicious ~100-byte ciphertext cannot pin gigabytes of RAM or burn minutes of CPU. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext) for what the second layer does and does not buy — in particular, the synchronous PBKDF2 paths remain unsuitable for untrusted input.
-- **Format integrity.** The v1 ciphertext header (`HPCR` magic + version + KDF id + KDF params) is parsed with explicit length checks and bounded numeric ranges; malformed input surfaces as `CryptoError` with a specific code (`TRUNCATED_HEADER`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`, `UNSUPPORTED_VERSION`, etc.) rather than a crash, infinite loop, or out-of-bounds read. See [Ciphertext Format (v1)](#ciphertext-format-v1).
-- **Path traversal in the file APIs (syntactic).** `validatePath` rejects null bytes, ASCII control characters (`< 0x20` or `0x7F`), Windows-illegal characters, and literal `..` segments after `path.normalize`. The optional `allowedRoot` option performs a segment-aware resolved-prefix containment check so within-drive cross-traversal (e.g. `C:\\Users\\..\\Windows` against `allowedRoot: 'C:\\Users'`) is caught even though `path.normalize` collapses the `..` to a clean string. `sanitizeFilename` neutralises literal `..` sequences and preserves the file extension when truncating to 255 chars.
+- **Format integrity.** The v1 and v3 ciphertext header (`HPCR` magic + version + KDF id + KDF params) is parsed with explicit length checks and bounded numeric ranges; malformed input surfaces as `CryptoError` with a specific code (`TRUNCATED_HEADER`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`, `UNSUPPORTED_VERSION`, etc.) rather than a crash, infinite loop, or out-of-bounds read. See [Ciphertext Format (v1)](#ciphertext-format-v1).
+- **Path traversal, where you check a path with the helpers (syntactic).** The four file methods use a path as it is; [Input Validation](#input-validation) shows how to check one first. `validatePath` rejects null bytes, ASCII control characters (`< 0x20` or `0x7F`), Windows-illegal characters, and literal `..` segments after `path.normalize`. The optional `allowedRoot` option performs a segment-aware resolved-prefix containment check so within-drive cross-traversal (e.g. `C:\\Users\\..\\Windows` against `allowedRoot: 'C:\\Users'`) is caught even though `path.normalize` collapses the `..` to a clean string. On Windows it also rejects reserved device names (`CON`, `nul.txt`) and names that end with a dot or a space. `sanitizeFilename` turns an untrusted string into a single file name: it replaces separators, control characters, Unicode format characters (such as the bidirectional ones) and `..`, and disarms reserved device names. The [file name in a container](#the-sender-chooses-the-file-name-and-the-mime-type) is such a string.
 - **Constant-time comparison primitives.** `secureStringCompare` uses `crypto.timingSafeEqual` so equal-length string compares do not leak bytewise differences via timing. (Length itself is leaked — see Out of Scope.)
-- **Memory hygiene for buffer-resident secrets.** `secureClear` zeroes Buffer-backed allocations holding key material and plaintext after use, on a best-effort basis (see Out of Scope for the V8 caveat).
+- **Memory hygiene for buffer-resident secrets.** The library zeroes the byte arrays in which it held key material and plaintext, on a best-effort basis. [Memory Security](#memory-security) lists what is cleared, what is left to you and what cannot be reached (see also Out of Scope for the V8 caveat).
 
 ### What this library does NOT defend against (out of scope)
 
 - **Rubber-hose cryptanalysis.** If the password is coerced out of the user, the library cannot help. Strong-password validation does not survive an attacker who can compel the user to reveal it.
 - **Weak passwords.** Encryption is only as strong as the password. The library validates strength at encryption time (8-char composition rule OR ≥20-char passphrase rule — see [Password Requirements](#password-requirements)), but the caller is responsible for sourcing high-entropy inputs and protecting against credential reuse. A weak password makes Argon2id/PBKDF2 brute-force tractable regardless of the parameters.
-- **Side-channel attacks beyond constant-time comparison.** The library uses `crypto.timingSafeEqual` for tag/string comparisons, but it does NOT defend against cache-timing, power-analysis, electromagnetic-emanation, or microarchitectural side channels in the underlying AES-256-GCM, Argon2id, or PBKDF2 implementations (which run in OpenSSL via Node.js's `crypto` module and, for Argon2id, in whichever of the three providers resolves — the `argon2` native addon, Node's own `crypto.argon2`, or the `hash-wasm` WebAssembly build). Hardened deployments must rely on the host's mitigations (microcode, hypervisor isolation, etc.).
-- **Low password entropy against a future quantum adversary.** The primitives themselves are quantum-resistant — the library contains no public-key cryptography for Shor's algorithm to break, and AES-256, Argon2id, and PBKDF2-HMAC-SHA256 retain ≥128-bit effective strength under Grover's algorithm per NIST, NSA CNSA 2.0, and BSI guidance (see [Post-Quantum Security](#-post-quantum-security) for the full posture and sources). What no cipher can fix is a weak password: Grover halves the effective entropy of the password search space, so a "harvest now, decrypt later" adversary with future quantum capability attacks the password, not AES-256. If that adversary is in your threat model, use the async (Argon2id) path with a high-entropy passphrase (e.g. 8-10 random diceware words, ≈103-129 bits). The deliberate absence of a Kyber/Dilithium hybrid mode is not a gap: those standards replace key exchange and signatures, and this library performs neither.
+- **Side-channel attacks beyond constant-time comparison.** The library compares secret values in constant time ([Cryptographic Security](#cryptographic-security) lists them), and authentication tags are compared inside OpenSSL or Web Crypto, as part of the decryption. The library does NOT defend against cache-timing, power-analysis, electromagnetic-emanation, or microarchitectural side channels in the underlying AES-256-GCM, Argon2id, or PBKDF2 implementations (which run in OpenSSL via Node.js's `crypto` module and, for Argon2id, in whichever of the three providers resolves — the `argon2` native addon, Node's own `crypto.argon2`, or the `hash-wasm` WebAssembly build). Hardened deployments must rely on the host's mitigations (microcode, hypervisor isolation, etc.).
+- **Low password entropy against a future quantum adversary.** The primitives themselves are quantum-resistant — the library contains no public-key cryptography for Shor's algorithm to break, and AES-256, Argon2id, PBKDF2-HMAC-SHA256, and HMAC-SHA-256 retain ≥128-bit effective strength under Grover's algorithm per NIST, NSA CNSA 2.0, and BSI guidance (see [Post-Quantum Security](#-post-quantum-security) for the full posture and sources). What no cipher can fix is a weak password: Grover halves the effective entropy of the password search space, so a "harvest now, decrypt later" adversary with future quantum capability attacks the password, not AES-256. If that adversary is in your threat model, use the async (Argon2id) path with a high-entropy passphrase (e.g. 8-10 random diceware words, ≈103-129 bits). The deliberate absence of a Kyber/Dilithium hybrid mode is not a gap: those standards replace key exchange and signatures, and this library performs neither.
 - **OS CSPRNG compromise.** All randomness (salt, IV, container DEK, temp-file suffix) is sourced from `crypto.randomBytes`/`crypto.randomUUID` in Node and `crypto.getRandomValues` in the browser, all of which delegate to the host's CSPRNG (`getrandom(2)` on Linux, `BCryptGenRandom` on Windows, `SecRandomCopyBytes` on macOS). If the OS RNG is backdoored, virtualised onto a deterministic shim, or seeded with insufficient entropy at boot, the library inherits that compromise — IVs may collide, salts may be predictable, and the IND-CPA guarantee degrades. Detecting OS-level RNG compromise is outside the library's scope.
 - **String-copy memory leaks via V8.** `secureClear` zeroes the underlying `ArrayBuffer` slab of a Buffer, but V8 may have already created internal string copies of password or plaintext data for hashing, interning, or deoptimisation paths. Those copies are unreachable to `Buffer.fill(0)` and live until garbage collection. Treat `secureClear` as defence-in-depth, not as a forensic-grade wipe. The same caveat applies — more directly, by deliberate retention rather than incidental V8 behaviour — to `CryptoManager` instances configured with `defaultPassphrase`: the library stores the passphrase as a regular V8 string for the manager's lifetime and cannot scrub it. For sensitive workloads, pass the password explicitly to each `encrypt*` / `decrypt*` call instead of configuring `defaultPassphrase`. See [Password Requirements](#password-requirements) for the full retention discussion.
-- **Symlink-based path traversal.** `validatePath` is a syntactic check; it does not call `fs.realpath` and does not prevent a path like `/safe/dir/symlinkToEtc` from escaping via the symlink. Callers that need symlink-safe path validation must perform their own `realpath`-based check or operate inside a chroot/sandbox.
+- **Symlink-based path traversal.** The file methods follow symbolic links. One at `outputPath` itself is replaced, except on Windows if the rename fails: the copy made then follows it. `validatePath` is a syntactic check; it does not call `fs.realpath` and does not prevent a path like `/safe/dir/symlinkToEtc` from escaping via the symlink. Callers that need symlink-safe path validation must perform their own `realpath`-based check, as in [Input Validation](#input-validation), or operate inside a chroot/sandbox.
 - **Length leaks in comparison.** `secureStringCompare` only protects against bytewise timing differences within an equal-length compare. The lengths of the inputs are leaked via the early-return-on-length-mismatch path. For comparing values where length itself is sensitive, hash both sides first.
-- **Denial of service via legitimate-input resource exhaustion.** A caller that asks the library to encrypt a 100 GiB file will see 100 GiB of disk and memory pressure on the streaming write — that is a workload property, not a vulnerability. Argon2id at the default `memoryCost: 2^17` allocates 128 MiB per derivation; an attacker who can trigger many concurrent derivations against a single host can DoS it. Rate-limiting and resource sandboxing are caller responsibilities. Note: DoS _via maliciously-crafted ciphertext headers_ — a ~100-byte ciphertext asking the parser to honour an expensive `memoryCost`/`timeCost`/`iterations` — is **in scope**, and is bounded in two layers: `KDF_PARAMS_OUT_OF_BOUNDS` for anything past the wire-format caps, and `KDF_COST_EXCEEDS_DECRYPT_LIMITS` for anything past this instance's `decryptKdfLimits` budget. Both fire before any KDF work runs. Note that the wire-format caps are _inclusive_: `memoryCost = 4 GiB` is exactly the largest value they accept, which is why the second layer exists. See "What this library defends against" above.
+- **Denial of service via legitimate-input resource exhaustion.** A caller that asks the library to encrypt a 50 GiB file will see 50 GiB read, about as much written, and the CPU time for it, while the memory use stays bounded — that is a workload property, not a vulnerability. Argon2id at the default `memoryCost: 2^17` allocates 128 MiB per derivation; an attacker who can trigger many concurrent derivations against a single host can DoS it. Rate-limiting and resource sandboxing are caller responsibilities. Note: DoS _via maliciously-crafted ciphertext headers_ — a ~100-byte ciphertext asking the parser to honour an expensive `memoryCost`/`timeCost`/`iterations` — is **in scope**, and is bounded in two layers: `KDF_PARAMS_OUT_OF_BOUNDS` for anything past the wire-format caps, and `KDF_COST_EXCEEDS_DECRYPT_LIMITS` for anything past this instance's `decryptKdfLimits` budget. Both fire before any KDF work runs. Note that the wire-format caps are _inclusive_: `memoryCost = 4 GiB` is exactly the largest value they accept, which is why the second layer exists. See "What this library defends against" above.
 
 ### Reporting
 

@@ -2008,8 +2008,9 @@ export abstract class CryptoCore {
    *   refused with `INVALID_PASSWORD`)
    * @returns the recovered plaintext bytes (caller owns the buffer)
    * @throws CryptoError on invalid input, wrong password, tampering, or an
-   *   unsupported/mismatched format (all confidentiality-relevant failures
-   *   surface as the generic `DECRYPTION_FAILED`).
+   *   unsupported/mismatched format. A wrong password and a change behind the
+   *   header give the same generic `DECRYPTION_FAILED`; a changed header or a
+   *   shortened ciphertext can give a more specific code, whatever the password.
    * @throws CryptoError `INVALID_INPUT` / `KEY_COMMITMENT_REQUIRED` if
    *   `requireKeyCommitment` is on and the input is not v3 (in `legacyMode`
    *   `'strict'` and `'reject'` a missing or unreadable header keeps its own
@@ -2310,9 +2311,10 @@ export abstract class CryptoCore {
    * Empty or non-string input is rejected with `INVALID_ENCRYPTED_TEXT`, and,
    * with `strictEncoding`, a string that is not canonical base64url with
    * `INVALID_BASE64URL`. A non-CryptoError that escapes {@link decryptBytes} is wrapped as
-   * `TEXT_DECRYPTION_FAILED`; every confidentiality-relevant failure (wrong
-   * password, tampering) surfaces as the generic `DECRYPTION_FAILED` produced
-   * by {@link decryptBytes} (no padding/auth oracle).
+   * `TEXT_DECRYPTION_FAILED`. A wrong password and a change behind the header
+   * give the same generic `DECRYPTION_FAILED`, produced by {@link decryptBytes};
+   * a changed header or a shortened ciphertext can give a more specific code,
+   * whatever the password.
    *
    * @param encryptedText - base64url-encoded ciphertext (v0, v1 or v3)
    * @param password - decryption password; omit it or pass `undefined` to use
@@ -2903,10 +2905,17 @@ export abstract class CryptoCore {
    * SHA-256(payload) and compare it (in constant time) to the embedded digest.
    * Every segment is GCM-authenticated against the configured context string
    * (`aad`) bound to the verbatim header, so a wrong password, a mismatched
-   * `aad`, any single-bit tamper, or a swapped segment surfaces as a
-   * generic `DECRYPTION_FAILED`; a payload whose recomputed hash (or length)
-   * does not match the sealed-in values throws
-   * `CryptoError(DECRYPTION_FAILED, 'CONTAINER_INTEGRITY_FAILED')`.
+   * `aad` or a changed bit in an encrypted segment surfaces as a generic
+   * `DECRYPTION_FAILED`. A changed header or length field can be refused with a
+   * more specific code by the header parse, before any key derivation.
+   *
+   * The segments share one AAD and carry no label, so GCM does not notice when
+   * the metadata and the payload of a container are exchanged. That is refused
+   * afterwards: the payload is then parsed as the metadata block
+   * (`CONTAINER_METADATA_MALFORMED`), and the recomputed hash and length must
+   * match the values in it, as for any container
+   * (`CONTAINER_INTEGRITY_FAILED`). Both codes appear only after the password
+   * has unlocked the container.
    *
    * Version isolation: a v0/v1 blob (no "HPCR" magic, or a version byte other
    * than 0x02) is rejected by the pure header parse before any key derivation
@@ -2921,7 +2930,7 @@ export abstract class CryptoCore {
    *   `filename` and `mime`; they are returned unchanged, so do not use them in a
    *   path as they are (see {@link ContainerMetadata})
    * @throws CryptoError on a non-container / foreign-version input (see
-   *   {@link parseV2Container}), a wrong password or any tamper
+   *   {@link parseV2Container}), a wrong password or changed encrypted data
    *   (`DECRYPTION_FAILED`), a malformed metadata block
    *   (`CONTAINER_METADATA_MALFORMED`), or a failed integrity check
    *   (`CONTAINER_INTEGRITY_FAILED`).

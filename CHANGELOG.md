@@ -172,6 +172,15 @@
   `src/__tests__/utils.test.ts`). The cut could leave a dot directly before the extension.
 - **The documentation no longer says that a `progress` callback that throws always leaves the output path as it was**
   (`README.md`, `src/crypto-manager.ts`). Its last call comes after the rename, when the new output is already in place.
+- **The documentation no longer promises more than the code does** (`README.md`, `SECURITY.md`, `src/core.ts`,
+  `src/crypto-manager.ts`, `src/types.ts`, `src/utils.ts`, `src/__tests__/gate-surface.test.ts`). The main correction:
+  **the file methods do not validate paths.** They use a path exactly as you pass it, follow symbolic links and create
+  missing directories. The README said that inputs are checked against path traversal; it now shows how to check a path
+  yourself before you pass it on. Also corrected: which methods check the password strength, how authentication tags are
+  compared, what "atomic" means for an output file, which error you get outside a secure context, and which error codes a
+  changed ciphertext can give. `SECURITY.md` has two new sections, "Files written by the library" and "Known
+  limitations". The coverage thresholds in the README are now compared with `jest.config.js` by a test. No executable
+  code changes.
 
 ### Security
 
@@ -183,16 +192,17 @@
 - **The temp file is always a new one** (`src/crypto-manager.ts`). If its name is already taken, also by a symbolic
   link, the call fails instead of writing through it, and does not delete what is there. Outside Windows, a failed
   rename is no longer answered by a copy, which followed a symbolic link at `outputPath`.
-- **The npm publish identity is isolated from all dependency code** (`.github/workflows/release.yml`,
+- **The release workflow keeps the npm publish identity away from all dependency code. This takes effect only
+  together with settings on GitHub and npm** (`.github/workflows/release.yml`,
   `SECURITY.md`, `README.md`, `src/__tests__/workflow-hardening.test.ts`, `package.json`,
   `package-lock.json`). The release ran as one job in which install scripts, the test toolchain, an
   in-place npm upgrade and a third-party release action could all reach the publish credential. It is now four jobs: `build`
   verifies and packs, `rebuild-check` rebuilds the tag without install scripts and requires an identical
-  tarball, `publish` runs behind the protected `npm-publish` environment and only uploads that verified
+  tarball, `publish` runs in the `npm-publish` environment and only uploads that verified
   tarball, and `github-release` writes the release notes. Every action in it is pinned to a commit SHA. A
   manual run no longer takes a tag; it is started on the tag itself and rehearses by default. The new
-  "Release integrity" section of `SECURITY.md` describes the model and the settings the maintainer must
-  apply. The compiled code and the library's behaviour do not change.
+  "Release integrity" section of `SECURITY.md` describes the model and lists the settings: until they are
+  applied, the workflow alone restricts nothing. The compiled code and the library's behaviour do not change.
 - **The CI and CodeQL workflows no longer trust movable action tags, and the Codecov token is kept away
   from dependency code** (`.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, `SECURITY.md`,
   `codecov.yml`, `src/__tests__/workflow-hardening.test.ts`). Every action is pinned to a commit SHA, and
@@ -225,39 +235,32 @@
   gains the subsections "AES-GCM is not key-committing" and "Deployment rule: a held passphrase facing
   untrusted input": a random passphrase of at least 128 bits (with Node and browser recipes), floors at
   the manager's own cost, `legacyMode: 'strict'`, rate limiting, no visible difference between success
-  and failure, and a per-application `aad`. The floors subsection no longer calls its guarantee complete:
-  a floor bounds the cost of each derivation, not the number of passwords one query tests, and the
-  subsection now names the cheapest header (Argon2id `m = 8`, `t = 1`, `p = 1`; a single PBKDF2
-  iteration on the synchronous paths). `SECURITY.md` "Scope" lists this as an in-scope construction
-  property and reconciles it with the weak-password and primitive-attack exclusions; the
+  and failure, and a per-application `aad`. The floors subsection no longer calls its guarantee complete: a floor
+  bounds the cost of each derivation, not the number of passwords one query tests. `SECURITY.md` "Scope" lists this
+  as an in-scope construction property and reconciles it with the weak-password and primitive-attack exclusions; the
   key-committing format is described under "Added". **No executable code, default or wire byte changes.**
 - **Options found only on `Object.prototype` are now ignored** (`src/core.ts`, `src/format-core.ts`,
   `src/utils.ts`, `src/crypto-manager.ts`, `src/codec.ts`, `src/engine.node.ts`, `src/engine.web.ts`). If
   other code in the application let an attacker write to `Object.prototype` (prototype pollution), options the
   caller never passed took the attacker's value: a new `CryptoManager` could lose its header binding, accept a
-  4 GiB key-derivation cost or use an injected default passphrase. Constructor options, `decryptKdfLimits`,
+  4 GiB key-derivation cost or use an injected default passphrase, and a file method could report success on a
+  damaged output. Constructor options, `decryptKdfLimits`,
   container metadata, the `retryWithBackoff` settings and `validatePath`'s `allowedRoot` now ignore a value
-  found only on `Object.prototype`. `decryptContainer` no longer copies such a value into the metadata it
-  returns, and an inherited `secret` or `associatedData` no longer changes the Argon2id key. The four file
-  methods no longer let Node pick up such a value as a stream or directory setting: an inherited `encoding`
-  made `encryptFile` report success on a file that later decrypts, without an error, to different content; an
-  inherited `start` made it report success on a file that cannot be decrypted, and made `decryptFile` write
-  damaged plaintext without an error; an inherited `fd` made `decryptFile` write the plaintext into another
-  open file; and an inherited `mode` set the output's permissions. `encryptFile` and `decryptFile` now also
-  fail, instead of reporting success, when Node ends the stream before all data was written. An inherited
-  `fatal` no longer makes text decryption reject bytes that are not valid UTF-8. Own properties, class
-  instances with getters and objects that inherit from another object work as before. Each constructor option,
-  decrypt limit and retry setting is now read once per call.
-  **Not covered:** the optional `overrides` argument of `deriveKey` when a field is left out; names that
-  Node's streams look up on their own objects (such as `end`, `readable` or `open`), which can still make
-  `encryptFile` or `decryptFile` fail or never finish, or crash the process, as they do for any Node stream;
-  and your own reads of an object this library returns, so while the pollution lasts check
+  found only on `Object.prototype`, and `decryptContainer` no longer copies one into the metadata it returns.
+  The option objects that the library itself passes to Node, to Web Crypto and to the Argon2 packages now state
+  every setting that those read, so an inherited value can no longer change a derived key, the content, the place or
+  the permissions of an output file, or how text is decoded. `encryptFile` and `decryptFile` now also fail, instead
+  of reporting success, when Node ends the stream before all data was written. Own properties, class instances with
+  getters and objects that inherit from another object work as before. Each constructor option, decrypt limit and
+  retry setting is now read once per call.
+  **Not covered:** the optional `overrides` argument of `deriveKey` when a field is left out; names that Node looks
+  up on objects it creates itself, which can still make a file method fail, never finish or end the process, as they
+  do for any Node stream; and your own reads of an object this library returns, so while the pollution lasts check
   `Object.hasOwn(meta, 'filename')` (or `'mime'`) before trusting container metadata.
 - **Writing to the exported `MAGIC_BYTES` no longer affects the library in the browser build**
   (`src/format-core.ts`, `src/core.ts`). The browser entry exported the very array that the parser and the
   encoder use, so one write made every v1 ciphertext unrecognisable. It is now a copy, as it already was
   on the Node entry. No export, default or wire byte changes.
-
 - **An empty password can no longer unlock data sealed under a held passphrase** (`src/core.ts`,
   `src/crypto-manager.ts`). All ten places that choose between the `password` argument and
   `defaultPassphrase` treated any falsy argument as absent. A service that held a default passphrase and

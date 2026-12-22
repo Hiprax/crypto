@@ -301,6 +301,31 @@ describe('gate surface: coverage ratchet', () => {
       ALLOWED_COVERAGE_EXCLUSIONS
     );
   });
+
+  it('README states the enforced thresholds, and no others, wherever it names them', async () => {
+    const configUrl = pathToFileURL(
+      path.join(REPO_ROOT, 'jest.config.js')
+    ).href;
+    const mod = (await import(configUrl)) as {
+      default: { coverageThreshold: { global: Record<string, number> } };
+    };
+    const { statements, branches, functions, lines } =
+      mod.default.coverageThreshold.global;
+
+    const readme = readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+    const stated = [
+      ...readme.matchAll(
+        /(\d+)% statements\W+(\d+)% branches\W+(\d+)% functions\W+(\d+)% lines/g
+      ),
+    ].map(([, ...figures]) => figures.map(Number));
+
+    // "Features" and "Testing". A third mention, or a reworded one that the
+    // pattern no longer sees, has to be looked at.
+    expect(stated).toEqual([
+      [statements, branches, functions, lines],
+      [statements, branches, functions, lines],
+    ]);
+  });
 });
 
 describe('gate surface: dependency overrides', () => {

@@ -1057,7 +1057,8 @@ export class CryptoManager extends CryptoCore {
   /**
    * Build a sibling temp-file path for atomic file output. Writers stream to
    * this path and rename to the final `outputPath` only on success; readers
-   * therefore never observe a half-written file at the canonical path.
+   * therefore do not observe a half-written file at the canonical path (except
+   * during the copy that replaces a failed rename on Windows).
    *
    * Using `crypto.randomBytes(8).toString('hex')` yields 64 bits of entropy in
    * the suffix — large enough to make collisions effectively impossible when
@@ -1685,8 +1686,10 @@ export class CryptoManager extends CryptoCore {
    *
    * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`)
    * and atomically renamed to `outputPath` only on success. Readers of
-   * `outputPath` therefore never observe a half-written ciphertext, and any
-   * failure mid-stream leaves no file at the canonical destination. The temp
+   * `outputPath` therefore do not observe a half-written ciphertext (on Windows,
+   * if the rename fails, the data is copied instead, which is not atomic), and a
+   * failure before the rename leaves `outputPath` as it was. Both paths are used
+   * as given: nothing here calls `validatePath`. The temp
    * file is flushed to the disk before the rename. A new output follows the
    * umask; one that replaces a regular file of the same user keeps that file's
    * permissions.
@@ -2105,8 +2108,8 @@ export class CryptoManager extends CryptoCore {
    * commitment, trailing tag) eagerly via direct file-handle reads, then streams the body of the
    * ciphertext through a `Decipher` to a sibling temp file. On successful
    * `decipher.final()` (which authenticates the GCM tag), the temp file is
-   * atomically renamed to `outputPath`. The full ciphertext is never held in
-   * memory at once, so this works for arbitrarily large files.
+   * renamed to `outputPath` (see `encryptFile` for how Windows differs). The
+   * full ciphertext is never held in memory at once, so this works for arbitrarily large files.
    *
    * **Permissions (POSIX):** the temp file and a new output are readable by
    * their owner only (at most `0600`). An output that replaces a
@@ -2597,8 +2600,8 @@ export class CryptoManager extends CryptoCore {
    * with the `keyCommitment` option.
    *
    * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`)
-   * and atomically renamed to `outputPath` only on success. It is flushed to
-   * the disk before that, and permissions are handled as in `encryptFile`.
+   * and renamed to `outputPath` only on success. It is flushed to
+   * the disk before that, and permissions and Windows are handled as in `encryptFile`.
    *
    * Reads the input in fixed 64 KiB chunks via `fs.readSync`, feeds each
    * chunk through `cipher.update()`, and writes the resulting ciphertext
@@ -2893,9 +2896,9 @@ export class CryptoManager extends CryptoCore {
    * chunk through `decipher.update()`, and writes the resulting plaintext
    * chunk to a sibling temp file via `fs.writeFileSync(fd, ...)`. This keeps peak memory
    * proportional to the chunk size, regardless of input file size. The
-   * temp file is renamed atomically to `outputPath` only after
+   * temp file is renamed to `outputPath` only after
    * `decipher.final()` validates the GCM auth tag. It is flushed to the disk
-   * before that, and permissions are handled as in `decryptFile`.
+   * before that, and permissions and Windows are handled as in `decryptFile`.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before the body stream starts (a

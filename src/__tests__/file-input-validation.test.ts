@@ -1,5 +1,5 @@
 /**
- * What the four file methods accept as input (SF-13).
+ * What the four file methods accept as input.
  *
  * Every file is one AES-GCM message whose size is checked against the GCM bound
  * before the work starts. That check is worth something only if the size is

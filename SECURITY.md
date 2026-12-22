@@ -138,12 +138,22 @@ treated as security incidents:
   not tell apart, such as one with and without a NUL character at its end (see
   `README.md`, "Key-committing format (v3)"). The low-level `decryptData` and containers are not covered by these
   options; for containers see "Containers and key commitment" below.
-- **Path traversal in the file APIs.** Any path that lets an attacker-supplied
-  string write outside the intended directory tree, beyond the documented
-  syntactic guarantees of `validatePath`. That `decryptContainer` returns the
-  file name and MIME type exactly as the sender wrote them is documented
-  behaviour; a string that `sanitizeFilename` turns into a name that leaves the
-  directory it is joined to is in scope.
+- **Path handling.** In scope: a path that `validatePath` accepts although its
+  documented rules exclude it, for example one that resolves outside
+  `allowedRoot`; a string that `sanitizeFilename` turns into a name that leaves
+  the directory it is joined to; and a file method that reads or writes anything
+  other than the paths it was given, its temp file and the directories it has to
+  create. Documented behaviour, and not a vulnerability: `encryptFile`,
+  `decryptFile` and their synchronous forms use both paths exactly as they are
+  given. They do not check them, they follow symbolic links on the way, and they
+  create missing output directories. `validatePath` looks only at the text of a
+  path and does not see symbolic links. An application that takes a path from
+  someone else has to check it first; `README.md` "Input Validation" shows how.
+  That `decryptContainer` returns the file name and MIME type exactly as the
+  sender wrote them is documented behaviour too.
+- **Exposure of decrypted files.** A decrypted file, or the temp file it is
+  written to, that other local users can read contrary to the rules in "Files
+  written by the library" below.
 - **Vulnerabilities in `argon2` or other runtime dependencies that materially
   weaken the library's guarantees.** These will be fixed by bumping the
   affected dep; please report them privately the same way. Note that as of
@@ -161,10 +171,10 @@ The following are **not** treated as security issues by this project. Please
 file them as regular GitHub issues instead — we still want the bug reports,
 just through the normal channel:
 
-- **Denial of service via large _legitimate_ input.** Encrypting a 100 GiB
-  file is going to use a lot of disk and memory; that's not a vulnerability,
-  that's how encryption works. The library streams inputs where possible (see
-  the README "File Encryption" section), but a caller that passes
+- **Denial of service via large _legitimate_ input.** Encrypting a 50 GiB
+  file is going to use a lot of disk and CPU time; that's not a vulnerability,
+  that's how encryption works. The file methods stream, so their memory use stays
+  bounded (see the README "File Encryption" section), but a caller that passes
   pathologically large inputs is responsible for their own resource limits.
   **This exclusion is about cost proportional to input size only.** Resource
   _amplification_ — a small attacker-controlled ciphertext causing
@@ -380,8 +390,18 @@ please call that out explicitly in the report.
   three. The three encrypted parts of a
   container (the wrapped key, the metadata and the payload) also share the same
   additional data, so none of them carries a label that says which part it is.
+  Someone without the password can therefore exchange the metadata and the payload
+  of a container, and AES-GCM accepts both. The checks behind it refuse the result:
+  the payload must then be a valid metadata block, and the SHA-256 in it must match.
   Commitment and such labels both need a new container version; they are deferred
   until there is one.
+- **Default passphrase**: none. If you configure a `defaultPassphrase`, every
+  method that encrypts or decrypts with a password uses it when the password is
+  omitted or `undefined`. An empty string, `null` or any other unusable value is refused
+  with `INVALID_PASSWORD`. A missing JSON property arrives as `undefined`, so a
+  manager that holds a default passphrase must not be given passwords that come
+  from callers: a request without one would be answered with yours. Use a second
+  manager without a default for those (`README.md`, "Using Default Passphrase").
 - **AAD**: `"secure-crypto-tool-v2"` by default, configurable per instance.
   The default is shared by every application that keeps it, so a service that
   decrypts untrusted input should set its own (README "Deployment rule: a held
@@ -433,11 +453,104 @@ please call that out explicitly in the report.
 
 See the [README](README.md) for the full parameter reference.
 
+## Files written by the library
+
+This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
+`decryptFileSync` (Node only). `README.md` "Output files" has every detail.
+
+- **Decrypted files are private on POSIX systems.** A new decrypted file has the
+  mode `0600`, or less if the umask takes away even that. So does the temp file
+  that receives the data before it is authenticated. A mount that shows the same
+  fixed permissions for every file is an exception. New encrypted files follow the
+  umask.
+- **A replaced file passes its permissions on**, if it is a regular file of the
+  same user. When decrypting, they are set only after the contents have been
+  authenticated. A decrypted file that an earlier version left at `0644` stays at
+  `0644` until you change it. Owner, group and ACLs are not kept.
+- **The temp file is always a new one**, next to the output. If its name is taken,
+  also by a symbolic link, the call fails. A symbolic link at `outputPath` is
+  replaced, not followed (see Windows below).
+- **The output gets its name only when it is complete.** The data is written, the
+  tag is checked when decrypting, the temp file is flushed to the disk, and then
+  it is renamed. The directory is not flushed, so after a power failure either the
+  old or the new file can be there.
+- **Windows differs.** It has no such permission bits, so access depends on the
+  folder. If the rename fails there, the data is copied to `outputPath` instead. A
+  crash or a full disk during that copy can leave the output incomplete, and the
+  copy follows a symbolic link at `outputPath`.
+- **The directory has to be yours.** Someone else who can write to it can replace
+  files in it, also between two steps of a call.
+
+## Known limitations
+
+These are known and documented. A report that only repeats one of them is not
+needed; a way to do more with it than is described here is welcome.
+
+- **A killed process can leave a temp file** (`<output>.<random>.tmp`) next to the
+  output. After a decrypt it holds plaintext that may not have been
+  authenticated. On POSIX systems it is `0600` until then; once authenticated, it
+  can already have the permissions of the file it was about to replace. Delete it,
+  and do not use it. Keeping unauthenticated data off the disk needs a format that
+  authenticates a file in parts, which this library does not have.
+- **Error messages are for logs.** `message` can contain input and output paths,
+  the configured KDF budget, the text of system errors and, with
+  `ARGON2_NOT_AVAILABLE`, what went wrong with each Argon2id provider. `cause` can
+  add a stack trace. Do not send either to an end user.
+- **A container shows whether its password was right**, even one that is refused:
+  `CONTAINER_METADATA_MALFORMED` and `CONTAINER_INTEGRITY_FAILED` occur only after
+  the password has unlocked it. With one crafted container this answers for at
+  most three candidate passwords (see "Containers and key commitment" above).
+- **`decryptContainer` has no size limit of its own.** A payload of 4 GiB or more
+  cannot open, because its length has to match a 32-bit field, but it is refused
+  only after it has been decrypted. Limit the size of what you accept.
+- **`legacyMode: 'auto'` spends a key derivation on malformed input.** A blob of
+  60 bytes or more without a readable header is tried as the legacy v0 format, at
+  the manager's own Argon2id cost, or `legacyPbkdf2Iterations` in the synchronous
+  methods. `legacyMode: 'strict'` refuses it before that.
+- **`legacyHeaderAad: true` leaves the header of v1 ciphertexts unauthenticated.**
+  The reserved header bytes are not checked to be zero, and in this mode nothing
+  else covers them: the header can be changed, and sometimes removed, and the
+  ciphertext still opens. The option exists only for data written by v1.0.0.
+- **Prototype pollution.** Options that exist only on `Object.prototype` are
+  ignored, except in the `overrides` of `deriveKey` if you leave a field out. The
+  `meta` object that `decryptContainer` returns is an ordinary object, so while
+  `Object.prototype` is polluted, a file name or MIME type that was never sealed
+  reads as the planted value; `Object.hasOwn(meta, 'filename')` tells them apart.
+  Node's own streams also look names up on their objects, which can make a file
+  method fail or never finish, or crash the process.
+- **The passphrase rule counts before normalisation.** The 20 characters are
+  UTF-16 units of the string as it was passed in, while the key is derived from its
+  NFC form, which can be shorter. This does not weaken a key; it only means that the
+  number is not a measure of entropy.
+- **`validatePath` with `allowedRoot: '/'`** refuses every path except `/` itself
+  on POSIX systems. It fails closed.
+- **Some arguments have no upper limit**, because they are the caller's own:
+  the cost parameters of `deriveKey` and `deriveKeySync`, and the `width` of
+  `createProgressBar`, which throws a `RangeError` when the string would be too
+  long. Do not take them from untrusted input.
+- **Two functions for tests are reachable** through the
+  `@hiprax/crypto/crypto-manager` subpath: `__resetArgon2ModuleCacheForTesting` and
+  `__peekArgon2ProviderForTesting`. They reveal no secret and change no key. They are
+  not supported API.
+- **Installing from a git URL runs the build on your machine.** npm then also
+  installs the development dependencies, and there is no registry signature or
+  provenance to check. Install from the npm registry instead.
+
+The default `aad` that all applications share, and the commitment options that are
+off by default, are described under "Security-relevant configuration defaults". The
+limits of the input checks when encrypting a file are in `README.md` "Input files".
+
 ## Release integrity
 
-Starting with the first release after 1.9.1, versions are published by the
+**This section takes effect only together with the settings under "Maintainer
+setup".** They live outside this repository, on GitHub and npmjs.com, and are made
+by hand. Until steps 1 to 3 there are done, the workflow restricts nothing. No file
+in this repository can show whether the settings are in place.
+
+With them in place, versions are published by the
 [`release.yml`](https://github.com/Hiprax/crypto/blob/main/.github/workflows/release.yml)
-workflow, which runs on a `vX.Y.Z` tag. It is split into four jobs so that the code of the development toolchain
+workflow, which runs on a `vX.Y.Z` tag. In its present form, new after version
+1.9.1, it is split into four jobs so that the code of the development toolchain
 never runs beside the identity that can publish.
 
 | Job              | What it does                                                                                                                                 | What it may do                   |
@@ -450,8 +563,8 @@ never runs beside the identity that can publish.
 - **No long-lived npm token is used.** The `publish` job exchanges a short-lived
   GitHub identity for a publish credential
   ([trusted publishing](https://docs.npmjs.com/trusted-publishers/)). The job
-  runs in the protected `npm-publish` environment, which needs the owner's
-  approval.
+  runs in the `npm-publish` environment, which waits for the owner's approval
+  once step 1 of the setup is done.
 - **Provenance is mandatory.** `npm publish` runs with `--provenance` and fails
   if the attestation cannot be produced. You can check the registry signatures
   and attestations of what you installed with `npm audit signatures`.
@@ -467,9 +580,10 @@ command-line tool on every run and checks its signature; the pin does not cover
 that tool. The TypeScript compiler runs in both builds, so a
 compromised `typescript` would alter both in the same way and the comparison
 would not notice. GitHub's runners, GitHub's own actions and the npm registry
-are trusted. The approval and the trusted publisher are settings outside this
-repository, so the workflow restricts nothing until the steps below are done. The
-steps close the route through GitHub Actions. A maintainer who is signed in to
+are trusted. The browser tests in CI take Chromium from the GitHub Actions cache
+if it is there, and do not verify that copy again; that job can only read the
+repository, and no release job uses the cache. The steps below
+close the route through GitHub Actions. A maintainer who is signed in to
 npm, or a write token if one exists, can still publish directly; the npm setting
 in step 5 closes the token route.
 

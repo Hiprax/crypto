@@ -1,5 +1,5 @@
 /**
- * Which password does a call use? (SF-12)
+ * Which password does a call use?
  *
  * A manager can hold a `defaultPassphrase`. Leaving the `password` argument out
  * (or passing `undefined`) selects it. Anything else the caller passes is the

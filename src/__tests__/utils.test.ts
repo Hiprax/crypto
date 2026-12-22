@@ -1795,7 +1795,7 @@ describe('Utils', () => {
   });
 
   // ---------------------------------------------------------------
-  // Names chosen by someone else (SF-14): what sanitizeFilename has to
+  // Names chosen by someone else: what sanitizeFilename has to
   // neutralise, what createBackupPath must keep, and what validatePath
   // refuses on Windows.
   // ---------------------------------------------------------------

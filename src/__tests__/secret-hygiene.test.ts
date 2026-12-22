@@ -1,6 +1,5 @@
 /**
- * What is left in memory after a call, and which GCM tags are accepted
- * (SF-04, SF-11).
+ * What is left in memory after a call, and which GCM tags are accepted.
  *
  * Buffers. A derived key, a container's data key and a decrypted plaintext pass
  * through more than one buffer: the KDF provider's own output, the output of

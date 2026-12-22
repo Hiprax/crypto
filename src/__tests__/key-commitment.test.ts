@@ -1,5 +1,5 @@
 /**
- * One ciphertext, one password (SF-03).
+ * One ciphertext, one password.
  *
  * AES-GCM does not commit to its key. Whoever knows two passwords can build one
  * ciphertext that authenticates under both, and a service that decrypts what

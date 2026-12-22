@@ -1,5 +1,5 @@
 /**
- * How the four file methods create their output (SF-02).
+ * How the four file methods create their output.
  *
  * Every output is written to a temp file beside it and renamed into place, so:
  *

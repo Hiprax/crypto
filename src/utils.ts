@@ -732,8 +732,10 @@ export function secureStringCompare(a: string, b: string): boolean {
  * Generate a progress bar
  * @param current - Current value
  * @param total - Total value
- * @param width - Bar width (default: 30)
- * @returns Progress bar string — never throws; clamps out-of-range inputs
+ * @param width - Bar width (default: 30, also used for a value that is not a
+ *   positive integer). It has no upper limit, so do not take it from untrusted input
+ * @returns Progress bar string. `current` is clamped to 0..`total`
+ * @throws RangeError if `width` is too large for a string
  */
 export function createProgressBar(
   current: number,
@@ -744,8 +746,8 @@ export function createProgressBar(
     return '[░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 0%';
   }
 
-  // Clamp to [0, 1]; treat non-finite current or total as 0 progress so the
-  // helper never surfaces a raw RangeError or emits "NaN%" in its output.
+  // Clamp to [0, 1]; treat non-finite current or total as 0 progress, so that
+  // neither can cause a RangeError or put "NaN%" into the output.
   const percentage =
     Number.isFinite(current) && Number.isFinite(total)
       ? Math.min(Math.max(current / total, 0), 1)

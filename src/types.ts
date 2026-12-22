@@ -255,11 +255,11 @@ export interface CryptoManagerOptions {
    *
    * Use this only when you need to decrypt legacy data that was encrypted
    * under a password that does not meet the current strength rules. It does
-   * NOT relax password validation on encryption — calls to `encryptText` /
-   * `encryptFile` (and their sync siblings) still enforce the strength rules
-   * on whatever password they end up using. It also does NOT affect Unicode
-   * normalisation: passwords are still NFC-normalised before key derivation
-   * regardless of this flag.
+   * NOT relax password validation on encryption — `encryptText`,
+   * `encryptBytes`, `encryptContainer`, `encryptFile` and the sync siblings
+   * still enforce the strength rules on whatever password they end up using. It
+   * also does NOT affect Unicode normalisation: passwords are still
+   * NFC-normalised before key derivation regardless of this flag.
    */
   skipPasswordValidation?: boolean;
   /**

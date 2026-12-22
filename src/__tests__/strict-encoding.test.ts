@@ -1,5 +1,5 @@
 /**
- * How many strings open the same ciphertext? (SF-08)
+ * How many strings open the same ciphertext?
  *
  * A base64url decoder that skips what it does not know, stops at `=` and accepts
  * `+` and `/` reads one ciphertext from any number of different strings. The

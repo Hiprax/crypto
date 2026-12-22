@@ -23,6 +23,21 @@
   means no report on Codecov. `actions/cache` moves from v4 to v5, which ends GitHub's Node.js 20
   deprecation warning. Two comments that gave the branch-coverage threshold as 87 now say 88. Triggers,
   the test matrix and the names of the existing checks do not change.
+- **`npm audit` no longer reports a critical or high advisory in this repository** (`package.json`,
+  `package-lock.json`, `src/__tests__/gate-surface.test.ts`). It reported 3 critical and 3 high packages.
+  `cross-spawn`, `handlebars`, `source-map-js`, `tinyexec`, `vite` and `ws` now have minimum versions in
+  `overrides`; `vitest`, `@vitest/browser`, `@vitest/browser-playwright`, `playwright`, `prettier`, `eslint`
+  and the two `@typescript-eslint` packages have higher declared ranges; `brace-expansion` and `semver` are
+  fixed in the lockfile. Four moderate advisories in `glob` and `minimatch` remain, because the newest
+  `jest` still requires the affected majors. Some development tools (`glob`, `jiti`, `playwright`,
+  `prettier`, `tinyexec`, `vite`, `vitest`) also carry older copies of such packages, or code taken from
+  them, inside their own code, some with a high advisory. `npm audit` cannot see those, and only a newer
+  release of the tool replaces them. All of these tools run only while this repository is built and tested,
+  on its own files and on local connections.
+  **The compiled code does not change**, and this repository's lockfile and overrides do not reach an
+  installation. `cross-spawn` is the one package named here that is also installed with the optional
+  `argon2`. A fresh install already gets the fixed 7.1.2; if your own lockfile still holds an older 7.x,
+  `npm audit fix` updates it. The flaw affects Windows only.
 
 ## [1.9.1] - 2026-09-28
 

@@ -18,7 +18,11 @@
  *      cheapest possible way to turn a red run green while making the suite
  *      weaker. Both moves fail here.
  *
- * Both read the real repo-root files (not a fixture), because the shipped
+ *   3. The dependency `overrides`. A floor written as `>=x`, or placed on a
+ *      package its parents need at another major, silently installs a release
+ *      those parents were never built for.
+ *
+ * All read the real repo-root files (not a fixture), because the shipped
  * configuration is the thing under test.
  */
 import { describe, it, expect } from '@jest/globals';
@@ -86,7 +90,19 @@ const ALLOWED_COVERAGE_EXCLUSIONS = [
   '!src/__tests__/**',
 ];
 
-type PackageJson = { scripts?: Record<string, string> };
+type PackageJson = {
+  scripts?: Record<string, string>;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  overrides?: Record<string, unknown>;
+};
+
+type LockedPackage = {
+  version?: string;
+  dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+};
 
 const readPackageJson = (): PackageJson =>
   JSON.parse(
@@ -231,4 +247,65 @@ describe('gate surface: coverage ratchet', () => {
       ALLOWED_COVERAGE_EXCLUSIONS
     );
   });
+});
+
+describe('gate surface: dependency overrides', () => {
+  const manifest = readPackageJson();
+  const { packages } = JSON.parse(
+    readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8')
+  ) as { packages: Record<string, LockedPackage> };
+  const overrides = Object.entries(manifest.overrides ?? {});
+
+  it.each(overrides)(
+    'holds %s at a caret floor that moves no parent to another major',
+    (name, floor) => {
+      // `>=x` or `*` would let npm jump to the next major.
+      expect(floor).toMatch(/^\^\d+\.\d+\.\d+$/);
+      const wanted = (floor as string).slice(1).split('.').map(Number);
+      const major = wanted[0] as number;
+
+      // A direct dependency is raised in its own range, never overridden.
+      expect({
+        ...manifest.dependencies,
+        ...manifest.devDependencies,
+        ...manifest.optionalDependencies,
+      }).not.toHaveProperty([name]);
+
+      // Every installed copy sits on the floor's major, at or above the floor.
+      // No copy at all means the override is stale and should be removed.
+      const versions = Object.entries(packages)
+        .filter(([location]) => location.endsWith(`node_modules/${name}`))
+        .map(([, locked]) => locked.version ?? '');
+      expect(versions.length).toBeGreaterThan(0);
+      for (const version of versions) {
+        expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+        const got = version.split('.').map(Number);
+        expect(got[0]).toBe(major);
+        const firstDifference = got
+          .map((part, i) => part - (wanted[i] as number))
+          .find(difference => difference !== 0);
+        expect(firstDifference ?? 0).toBeGreaterThanOrEqual(0);
+      }
+
+      // The rule against a blanket floor on a package used at several majors:
+      // each parent's own declared range must admit the floor's major. Caret,
+      // tilde, exact and `>=` spellings count; peer ranges are not read.
+      const admitsMajor = new RegExp(`^(\\^|~|>=)?\\s*${major}(\\.|$)`);
+      const parentsOffThisMajor = Object.entries(packages)
+        .map(([location, locked]) => ({
+          location,
+          range: { ...locked.optionalDependencies, ...locked.dependencies }[
+            name
+          ],
+        }))
+        .filter(({ range }) => range !== undefined)
+        .filter(
+          ({ range }) =>
+            !(range as string)
+              .split('||')
+              .some(part => admitsMajor.test(part.trim()))
+        );
+      expect(parentsOffThisMajor).toEqual([]);
+    }
+  );
 });

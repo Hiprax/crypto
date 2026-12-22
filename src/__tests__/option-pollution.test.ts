@@ -21,10 +21,9 @@
  *    The settings Node reads have no such option here; for those, the test was
  *    seen to fail with the guard of each stream and directory call removed.
  *    Some of the names change nothing that can be observed; they are planted
- *    because Node reads them. `transform` and the two duplex high-water marks,
- *    which only a Transform such as a cipher reads, are planted ahead of need:
- *    nothing hands a cipher an options object today, and the test was seen to
- *    fail when one that inherits was handed to it.
+ *    because Node reads them. `transform` and the two duplex high-water marks
+ *    are read only by a Transform such as a cipher; the test was seen to fail
+ *    when the ciphers were given an options object that inherits.
  *  - No assertion runs while the prototype is polluted: results are collected
  *    inside the window and compared after it has been cleaned up.
  */
@@ -928,14 +927,14 @@ describe('Node stream options inherited from Object.prototype', () => {
   // descriptor belonged to.
   //
   // A cipher or decipher is a stream too (a Transform), and the async file
-  // methods pipe through one. It is created without an options object, so it
-  // reads none of these. Handed one that inherits, it would: measured with
-  // `{ authTagLength: 16 }`, an inherited `flush` made `decryptFile` accept a
-  // tampered file and an inherited `transform` made `encryptFile` write the
-  // plaintext, and spreading `NO_INHERITED_STREAM_OPTIONS` into it still left
-  // `transform` open. Such an object needs a null prototype. The file streams
-  // are different: Node copies their options into a plain object of its own, so
-  // they keep the spread.
+  // methods pipe through one. Its options object (`GCM_OPTIONS` in
+  // `engine.node.ts`) has a null prototype, so it passes on none of these. One
+  // that inherits would: measured with a plain `{ authTagLength: 16 }`, an
+  // inherited `flush` made `decryptFile` accept a tampered file and an inherited
+  // `transform` made `encryptFile` write the plaintext, and spreading
+  // `NO_INHERITED_STREAM_OPTIONS` into it still left `transform` open. The file
+  // streams are different: Node copies their options into a plain object of its
+  // own, so they keep the spread.
   //
   // This runs in a real Node process, not in Jest: Jest gives a test its own
   // `Object.prototype`, so the objects Node creates internally would not see the

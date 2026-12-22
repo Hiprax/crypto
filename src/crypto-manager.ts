@@ -35,7 +35,13 @@ import {
   DEFAULT_DECRYPT_KDF_LIMITS,
 } from './format.js';
 import { CryptoCore, SECURITY_THRESHOLDS, isValidPassword } from './core.js';
-import { loadArgon2, nodeEngine } from './engine.node.js';
+import {
+  createGcmCipher,
+  createGcmDecipher,
+  loadArgon2,
+  nodeEngine,
+  openGcm,
+} from './engine.node.js';
 import type { Argon2Hasher, Argon2Provider } from './engine.node.js';
 
 // The Argon2 lazy-load implementation (native `argon2` → the runtime's built-in
@@ -625,11 +631,7 @@ export class CryptoManager extends CryptoCore {
     assertGcmPlaintextLimit(data.length, 'DATA_TOO_LARGE_FOR_GCM');
 
     try {
-      const cipher = crypto.createCipheriv(
-        this.algorithm,
-        key,
-        iv
-      ) as crypto.CipherGCM;
+      const cipher = createGcmCipher(key, iv);
       cipher.setAAD(aadOverride ?? this.aad);
 
       let encrypted = cipher.update(data);
@@ -740,18 +742,11 @@ export class CryptoManager extends CryptoCore {
     assertGcmPlaintextLimit(encryptedData.length, 'DATA_TOO_LARGE_FOR_GCM');
 
     try {
-      const decipher = crypto.createDecipheriv(
-        this.algorithm,
-        key,
-        iv
-      ) as crypto.DecipherGCM;
+      const decipher = createGcmDecipher(key, iv);
       decipher.setAAD(aadOverride ?? this.aad);
       decipher.setAuthTag(tag);
 
-      let decrypted = decipher.update(encryptedData);
-      decrypted = Buffer.concat([decrypted, decipher.final()]);
-
-      return decrypted;
+      return openGcm(decipher, encryptedData);
     } catch (error) {
       throw new CryptoError(
         `Decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -942,6 +937,20 @@ export class CryptoManager extends CryptoCore {
   }
 
   /**
+   * Write decrypted bytes to `fd`, then zero them, whether or not the write
+   * succeeds. The tag has not been checked when the first of them arrive.
+   */
+  private writeAndClearSync(fd: number, plaintext: Buffer): void {
+    try {
+      if (plaintext.length > 0) {
+        writeFileSync(fd, plaintext);
+      }
+    } finally {
+      this.secureClear(plaintext);
+    }
+  }
+
+  /**
    * Encrypt text with password (synchronous version)
    * @param text - Text to encrypt (the empty string `''` is accepted and
    *   produces a valid authenticated ciphertext; only `null` and `undefined`
@@ -1057,9 +1066,11 @@ export class CryptoManager extends CryptoCore {
     // Hoisted so the catch block can scrub the decrypted buffer if the
     // operation fails in the narrow window after decryptData returns.
     let decrypted: Buffer | null = null;
+    // Hoisted for the same reason, as in `decryptText`.
+    let combined: Buffer | null = null;
     try {
       // Decode base64url
-      const combined = Buffer.from(encryptedText, 'base64url');
+      combined = Buffer.from(encryptedText, 'base64url');
 
       // Detect format version (v1 magic vs legacy v0).
       // For v1 ciphertexts, the iteration count is read from the header.
@@ -1188,6 +1199,9 @@ export class CryptoManager extends CryptoCore {
       // Scrub the decrypted buffer if it was allocated before the failure.
       if (decrypted !== null) {
         this.secureClear(decrypted);
+      }
+      if (combined !== null) {
+        this.secureClear(combined);
       }
       if (key !== null) {
         this.secureClear(key);
@@ -1342,11 +1356,7 @@ export class CryptoManager extends CryptoCore {
         // Create encryption transform stream. AAD binds the on-disk v1
         // header bytes so any tampering with the header (including
         // reserved-byte regions) flips the GCM tag and decryption fails.
-        const cipher = crypto.createCipheriv(
-          this.algorithm,
-          key,
-          iv
-        ) as crypto.CipherGCM;
+        const cipher = createGcmCipher(key, iv);
         cipher.setAAD(this.aadForV1(versionHeader));
 
         // Open the temp output file once and stream everything through it.
@@ -1900,11 +1910,7 @@ export class CryptoManager extends CryptoCore {
         // — flips the GCM tag and decryption fails). For v0 ciphertexts
         // (no header) the AAD is just `this.aad` to preserve backward
         // compatibility with pre-v1 ciphertexts.
-        const decipher = crypto.createDecipheriv(
-          this.algorithm,
-          key,
-          iv
-        ) as crypto.DecipherGCM;
+        const decipher = createGcmDecipher(key, iv);
         const decipherAad =
           headerForAad === null ? this.aad : this.aadForV1(headerForAad);
         decipher.setAAD(decipherAad);
@@ -2247,11 +2253,7 @@ export class CryptoManager extends CryptoCore {
       const versionHeader = this.buildHeader(KDF_ID_PBKDF2_SHA256);
 
       // Create encryption transform with header-bound AAD.
-      const cipher = crypto.createCipheriv(
-        this.algorithm,
-        key,
-        iv
-      ) as crypto.CipherGCM;
+      const cipher = createGcmCipher(key, iv);
       cipher.setAAD(this.aadForV1(versionHeader));
 
       // Open the temp file for writing. (Input fd was opened at the top of
@@ -2466,6 +2468,9 @@ export class CryptoManager extends CryptoCore {
     let inputFd: number | null = null;
     let outputFd: number | null = null;
     let key: Buffer | null = null;
+    // Hoisted so the catch block can clear it. It holds ciphertext, not
+    // plaintext, and is cleared to match `encryptFileSync`.
+    let chunk: Buffer | null = null;
 
     try {
       // Open the input first to eliminate the TOCTOU race between an
@@ -2659,11 +2664,7 @@ export class CryptoManager extends CryptoCore {
       // (so any tampering — including reserved bytes — flips the GCM tag
       // and decryption fails). For v0 ciphertexts (no header) AAD is just
       // `this.aad` to preserve backward compatibility.
-      const decipher = crypto.createDecipheriv(
-        this.algorithm,
-        key,
-        iv
-      ) as crypto.DecipherGCM;
+      const decipher = createGcmDecipher(key, iv);
       const decipherAad =
         headerForAad === null ? this.aad : this.aadForV1(headerForAad);
       decipher.setAAD(decipherAad);
@@ -2676,7 +2677,7 @@ export class CryptoManager extends CryptoCore {
       // minimum-size check, so the AES-GCM bound could be enforced before the
       // KDF and the temp file — see the comment there.)
       let bodyConsumed = 0;
-      const chunk = Buffer.alloc(this.SYNC_DECRYPT_CHUNK_SIZE);
+      chunk = Buffer.alloc(this.SYNC_DECRYPT_CHUNK_SIZE);
 
       // Initial progress event — a literal `(0, totalSize)` start sentinel,
       // matching the async `decryptFile` contract. The metadata bytes
@@ -2707,10 +2708,7 @@ export class CryptoManager extends CryptoCore {
         }
         const inSlice =
           bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
-        const outSlice = decipher.update(inSlice);
-        if (outSlice.length > 0) {
-          writeFileSync(outputFd, outSlice);
-        }
+        this.writeAndClearSync(outputFd, decipher.update(inSlice));
         bodyConsumed += bytesRead;
 
         // Per-chunk progress: report cumulative ciphertext-byte position
@@ -2729,10 +2727,7 @@ export class CryptoManager extends CryptoCore {
       // Final block — also authenticates the tag. If authentication fails
       // (wrong password, tampered ciphertext, mismatched AAD, ...) this
       // throws and the catch block below cleans up the temp file.
-      const finalBuf = decipher.final();
-      if (finalBuf.length > 0) {
-        writeFileSync(outputFd, finalBuf);
-      }
+      this.writeAndClearSync(outputFd, decipher.final());
 
       // Close the output file BEFORE the rename so Windows lets us replace
       // the destination.
@@ -2771,6 +2766,9 @@ export class CryptoManager extends CryptoCore {
       this.secureClear(iv);
       this.secureClear(tag);
     } catch (error) {
+      if (chunk !== null) {
+        this.secureClear(chunk);
+      }
       if (key !== null) {
         this.secureClear(key);
       }

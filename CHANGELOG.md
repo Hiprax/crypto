@@ -104,6 +104,19 @@
   told apart from an omitted argument and still selects the default. Do not pass caller-supplied passwords
   to a manager that holds a `defaultPassphrase`; use a second manager without one (README, "Using Default
   Passphrase").
+- **Copies of keys and decrypted data that stayed in memory are now zeroed, and every AES-GCM call requires a
+  16-byte tag** (`src/engine.node.ts`, `src/crypto-manager.ts`, `src/core.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/secret-hygiene.test.ts`, `src/__tests__/option-pollution.test.ts`,
+  `src/__tests__/container.test.ts`, `src/__tests__/streaming-cleanup.test.ts`). The README said keys and plaintext are cleared after use, but some
+  copies were missed: the buffer an Argon2id provider returned the key in; what the decipher released, a
+  container's data key included, both on success and when authentication then failed; the plaintext
+  `decryptFileSync` had written; and a container's plaintext digest, file name and MIME type. The README's
+  "Memory Security" section now states what is cleared, what is left to the caller and what cannot be
+  reached: the chunks `encryptFile` and `decryptFile` stream, strings, and what the underlying packages keep,
+  such as the password copies `argon2` and `hash-wasm` make. `SECURITY.md` names the same limits.
+  Node 22 and 24 accept a shortened GCM tag unless told its length, so the library now states it wherever it
+  creates a cipher. No public method let a short tag through before; this is a second line of defence.
+  **No wire byte or public signature changes.**
 
 ## [1.9.1] - 2026-09-28
 

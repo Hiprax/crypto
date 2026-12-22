@@ -536,7 +536,10 @@ export function serializeV2Meta(input: {
     viewOf(lenField).setUint16(0, input.mime.length, false);
     parts.push(lenField, input.mime);
   }
-  return concatBytes(...parts);
+  const block = concatBytes(...parts);
+  // `prefix` held a second copy of the digest.
+  prefix.fill(0);
+  return block;
 }
 
 /** Parsed container metadata (from a decrypted, authenticated meta block). */
@@ -574,16 +577,6 @@ export function parseV2Meta(meta: Uint8Array): ParsedV2Meta {
   const view = viewOf(meta);
   const flags = view.getUint8(0);
   const size = view.getUint32(1, false);
-  // Copy, explicitly: `Buffer.prototype.slice` SHADOWS
-  // `Uint8Array.prototype.slice` and returns an aliasing VIEW, so a bare
-  // `.slice(...)` here would be a copy in the browser and a view in Node —
-  // where `meta` is always a `Buffer`, because `nodeAeadDecrypt` returns
-  // `Buffer.concat(...)`. Wrapping the subarray in `new Uint8Array(...)`
-  // copies in both runtimes, so the caller can scrub the block without
-  // blanking the digest. (Do NOT read that as `new Uint8Array(view)`: `view`
-  // is the DataView bound above, and a DataView is neither a TypedArray nor
-  // iterable, so that spelling would yield an EMPTY array.)
-  const sha256 = new Uint8Array(meta.subarray(5, META_FIXED_PREFIX_BYTES));
   let offset = META_FIXED_PREFIX_BYTES;
 
   const readString = (): string => {
@@ -626,6 +619,17 @@ export function parseV2Meta(meta: Uint8Array): ParsedV2Meta {
     );
   }
 
+  // Copy, explicitly: `Buffer.prototype.slice` SHADOWS
+  // `Uint8Array.prototype.slice` and returns an aliasing VIEW, so a bare
+  // `.slice(...)` here would be a copy in the browser and a view in Node —
+  // where `meta` is always a `Buffer`, because that is what `nodeAeadDecrypt`
+  // returns. Wrapping the subarray in `new Uint8Array(...)` copies in both
+  // runtimes, so the caller can scrub the block without blanking the digest.
+  // (Do NOT read that as `new Uint8Array(view)`: `view` is the DataView bound
+  // above, and a DataView is neither a TypedArray nor iterable, so that
+  // spelling would yield an EMPTY array.) Taken last, after every check above,
+  // so that a malformed block leaves no copy of the digest behind.
+  const sha256 = new Uint8Array(meta.subarray(5, META_FIXED_PREFIX_BYTES));
   const result: ParsedV2Meta = { size, sha256 };
   if (filename !== undefined) {
     result.filename = filename;
@@ -2547,6 +2551,14 @@ export abstract class CryptoCore {
         CryptoErrorType.ENCRYPTION_FAILED,
         'CONTAINER_ENCRYPTION_FAILED'
       );
+    } finally {
+      // The encoded copies of the caller's metadata strings.
+      if (filenameBytes !== undefined) {
+        this.secureClear(filenameBytes);
+      }
+      if (mimeBytes !== undefined) {
+        this.secureClear(mimeBytes);
+      }
     }
   }
 
@@ -2622,6 +2634,7 @@ export abstract class CryptoCore {
     let kek: Uint8Array | null = null;
     let dek: Uint8Array | null = null;
     let metaPlain: Uint8Array | null = null;
+    let sealedSha: Uint8Array | null = null;
     let dataPlain: Uint8Array | null = null;
     try {
       // Derive the KEK using the header-embedded Argon2id params, then unwrap
@@ -2656,6 +2669,7 @@ export abstract class CryptoCore {
         aad
       );
       const meta = parseV2Meta(metaPlain);
+      sealedSha = meta.sha256;
 
       dataPlain = await this.engine.aeadDecrypt(
         dek,
@@ -2671,11 +2685,13 @@ export abstract class CryptoCore {
       // must match what the producer sealed in. Constant-time digest compare.
       const actualSha = await this.engine.sha256(dataPlain);
       const integrityOk =
-        constantTimeEqualBytes(actualSha, meta.sha256) &&
+        constantTimeEqualBytes(actualSha, sealedSha) &&
         meta.size === dataPlain.length;
-      // Scrub the recomputed digest once the comparison is done (matches the
-      // kek/dek/metaPlain scrub discipline).
+      // Scrub both copies of the digest once the comparison is done (matches
+      // the kek/dek/metaPlain scrub discipline).
       this.secureClear(actualSha);
+      this.secureClear(sealedSha);
+      sealedSha = null;
       if (!integrityOk) {
         throw new CryptoError(
           'Container integrity check failed: the decrypted payload does not match its embedded SHA-256 digest.',
@@ -2714,6 +2730,9 @@ export abstract class CryptoCore {
       }
       if (metaPlain !== null) {
         this.secureClear(metaPlain);
+      }
+      if (sealedSha !== null) {
+        this.secureClear(sealedSha);
       }
       if (dataPlain !== null) {
         this.secureClear(dataPlain);

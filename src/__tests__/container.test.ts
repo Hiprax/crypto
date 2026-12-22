@@ -857,13 +857,13 @@ describe('serializeV2Meta / parseV2Meta', () => {
   // `Buffer.prototype.slice` SHADOWS `Uint8Array.prototype.slice` and returns
   // an aliasing VIEW, so the same expression is a copy in the browser and a
   // view in Node — and in the Node build the block is always a `Buffer`,
-  // because `nodeAeadDecrypt` returns `Buffer.concat(...)`. These two twins
+  // because that is what `nodeAeadDecrypt` returns. These two twins
   // pin the contract in BOTH runtime shapes; each asserts the digest survives
   // the scrub AND the negative that must hold for it to keep surviving: the
   // digest shares no backing store with the block it came from.
   it.each([
     [
-      'Node Buffer input (nodeAeadDecrypt returns Buffer.concat)',
+      'Node Buffer input (what nodeAeadDecrypt returns)',
       (block: Uint8Array): Uint8Array => Buffer.from(block),
     ],
     [

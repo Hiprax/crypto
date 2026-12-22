@@ -498,9 +498,10 @@ not reveal that direct `npm publish` was left out in step 3.
 ## Memory-retention caveats
 
 `secureClear` zeroes Buffer-backed allocations holding key material and
-plaintext after use, on a best-effort basis. Two known retention paths
-are NOT closed by `secureClear` and are documented here so callers can
-make informed decisions:
+plaintext after use, on a best-effort basis. README "Memory Security" lists
+which buffers are cleared and which are left to the caller. These known
+retention paths are NOT closed by `secureClear` and are documented here so
+callers can make informed decisions:
 
 - **V8 internal string copies.** Password and plaintext strings passed to
   the library (and any intermediate copies V8 creates for hashing,
@@ -520,6 +521,16 @@ make informed decisions:
   password's V8-string lifetime to the call frame. See the README
   "Default Passphrase" / "Password Requirements" sections for the
   caller-facing version of this guidance.
+- **Streamed file data.** `encryptFile` and `decryptFile` pass the file
+  through Node streams, and Node owns the chunks, so the plaintext in them is
+  not cleared. The derived key is. The synchronous file methods clear their
+  chunks.
+- **Copies made by the code underneath.** Whatever Node's `crypto` and
+  OpenSSL, the `argon2` and `hash-wasm` packages or Web Crypto (its
+  `CryptoKey` included) still hold after a call cannot be reached from here.
+  Part of it is on the JavaScript heap: both packages copy the password into
+  byte arrays that they do not clear, and `hash-wasm` leaves working data
+  there from which the derived key can be computed.
 
 Reports about additional retention paths (e.g. compiler-emitted register
 spills, OS-level swap leaking sensitive pages to disk, debugger

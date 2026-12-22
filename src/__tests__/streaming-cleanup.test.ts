@@ -1294,9 +1294,8 @@ describe('Phase 1 — async 0-byte file end-to-end round-trip (Task 1.3)', () =>
 // `if (chunk !== null) { this.secureClear(chunk); }` runs at the top of the
 // `catch` block (alongside the existing `secureClear(key)` call).
 //
-// Note: this scope covers only `encryptFileSync`'s plaintext chunk.
-// `decryptFileSync`'s chunk holds ciphertext, not plaintext, and is
-// deliberately left unmodified.
+// Note: this scope covers only `encryptFileSync`'s plaintext chunk. The
+// buffers of `decryptFileSync` are pinned in `secret-hygiene.test.ts`.
 
 describe('Phase 3 — encryptFileSync plaintext-chunk scrub on error path (Task 3.1)', () => {
   beforeEach(() => {

@@ -1076,6 +1076,7 @@ The browser build is honest about weaker memory hygiene than Node:
 
 - **Opaque `CryptoKey`.** Web Crypto `importKey` copies the raw key bytes into a `CryptoKey` object the library can no longer reach — so `secureClear` cannot scrub it. The engine zeroes the transient raw-key copy it owns immediately after import, but the `CryptoKey` itself lives until GC.
 - **Immutable V8 strings.** As in Node, passwords and decrypted text are JavaScript strings; they are GC-managed and cannot be zeroed (see [Threat Model](#-threat-model)).
+- **`hash-wasm` keeps copies too**, of the password and of its own working data. [Memory Security](#memory-security) has the full list of what is cleared and what cannot be reached.
 - **Secure context required.** `crypto.subtle` is only available in a [secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Secure_Contexts) (HTTPS or `localhost`). On an insecure origin, `globalThis.crypto.subtle` is `undefined` and the key import raises a `TypeError`. What you catch differs by direction: on the encrypt path that `TypeError` propagates unchanged, while on the decrypt path it is converted to `CryptoError` with code `DECRYPTION_FAILED`, because the decrypt engine wraps the whole operation.
 
 ### Node-only methods throw in the browser
@@ -1958,9 +1959,23 @@ const tokens = new CryptoManager({
 
 ### Memory Security
 
-- **Secure Clearing**: derived keys, plaintext copies and decoded ciphertext buffers are zero-filled after use, on both the success and the failure path
-- **Bounded retention**: the file paths scrub their 64 KiB reuse buffer and their key/salt/IV/tag material; the container path scrubs the KEK, the DEK and the cleartext metadata block
-- **Best-effort, not forensic**: this reaches byte arrays only. Immutable V8 strings (passwords, decrypted text, a configured `defaultPassphrase`) and Web Crypto's opaque `CryptoKey` cannot be scrubbed — see [Threat Model](#-threat-model) for the exact boundary
+Zero-filled after use, whether the call returns or throws, once the input has been accepted:
+
+- **Keys**: every key a method derives for itself, including the buffer the Argon2id provider delivered it in, and a container's key-encryption and data keys
+- **Plaintext**: the library's own copies in the text, bytes and container methods, in `decryptData` and in the synchronous file methods. That includes what the decipher releases before the tag has been checked, and a container's metadata block, SHA-256 digest, file name and MIME type
+- **Ciphertext**: the decoded input of `decryptText` and `decryptTextSync`, and the 64 KiB read buffer of `decryptFileSync`. Ciphertext, salts, IVs and tags are not secret, and other copies of them may remain
+
+Left for you to clear, for example with `secureClear`:
+
+- the buffers you pass in, and the ones you get back: the key from `deriveKey` / `deriveKeySync`, and the plaintext from `decryptBytes`, `decryptData` and `decryptContainer`
+
+Out of the library's reach:
+
+- **The file data that `encryptFile` and `decryptFile` stream.** Node owns those chunks. The derived key is still cleared
+- **Whatever the code underneath keeps for itself**: Node's `crypto` and OpenSSL, the `argon2` and `hash-wasm` packages, and Web Crypto with its opaque `CryptoKey`. This is not only native or WebAssembly memory. Both packages also copy the password into ordinary JavaScript byte arrays that they do not clear, and `hash-wasm` leaves working data there from which the derived key can be computed
+- **JavaScript strings**: passwords, decrypted text, a configured `defaultPassphrase`
+
+This is best-effort hygiene, not a forensic wipe. See [Threat Model](#-threat-model) for the boundary.
 
 ### Input Validation
 
@@ -2211,7 +2226,7 @@ A cryptography library is only as useful as its honesty about what it does and d
 - **Format integrity.** The v1 ciphertext header (`HPCR` magic + version + KDF id + KDF params) is parsed with explicit length checks and bounded numeric ranges; malformed input surfaces as `CryptoError` with a specific code (`TRUNCATED_HEADER`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`, `UNSUPPORTED_VERSION`, etc.) rather than a crash, infinite loop, or out-of-bounds read. See [Ciphertext Format (v1)](#ciphertext-format-v1).
 - **Path traversal in the file APIs (syntactic).** `validatePath` rejects null bytes, ASCII control characters (`< 0x20` or `0x7F`), Windows-illegal characters, and literal `..` segments after `path.normalize`. The optional `allowedRoot` option performs a segment-aware resolved-prefix containment check so within-drive cross-traversal (e.g. `C:\\Users\\..\\Windows` against `allowedRoot: 'C:\\Users'`) is caught even though `path.normalize` collapses the `..` to a clean string. `sanitizeFilename` neutralises literal `..` sequences and preserves the file extension when truncating to 255 chars.
 - **Constant-time comparison primitives.** `secureStringCompare` uses `crypto.timingSafeEqual` so equal-length string compares do not leak bytewise differences via timing. (Length itself is leaked — see Out of Scope.)
-- **Memory hygiene for buffer-resident secrets.** `secureClear` zeroes Buffer-backed allocations holding key material and plaintext after use, on a best-effort basis (see Out of Scope for the V8 caveat).
+- **Memory hygiene for buffer-resident secrets.** The library zeroes the byte arrays in which it held key material and plaintext, on a best-effort basis. [Memory Security](#memory-security) lists what is cleared, what is left to you and what cannot be reached (see also Out of Scope for the V8 caveat).
 
 ### What this library does NOT defend against (out of scope)
 

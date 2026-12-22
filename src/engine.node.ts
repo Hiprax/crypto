@@ -1,7 +1,7 @@
 /**
  * Node (`node:crypto`) implementation of the {@link CryptoEngine} contract.
  *
- * This module hosts two things:
+ * This module hosts three things:
  *
  *  1. **The Argon2id lazy-load machinery** — a three-provider chain, tried in
  *     the order native `argon2` → the runtime's built-in `crypto.argon2`
@@ -14,6 +14,9 @@
  *     `./crypto-manager` continue to resolve unchanged.
  *  2. **`nodeEngine`** — the concrete {@link CryptoEngine} backed by
  *     `node:crypto` (AES-256-GCM, SHA-256, CSPRNG) and the Argon2id loader.
+ *  3. **The AES-256-GCM helpers** — {@link createGcmCipher},
+ *     {@link createGcmDecipher} and {@link openGcm}, which `crypto-manager.ts`
+ *     uses too.
  *
  * The `argon2`/`hash-wasm` imports stay lazy (dynamic `import()` inside the
  * loader functions) so constructing a manager or using only the sync PBKDF2
@@ -23,7 +26,13 @@
  */
 
 import crypto from 'node:crypto';
-import { CryptoError, CryptoErrorType, EncryptionAlgorithm } from './types.js';
+import type {
+  CipherGCM,
+  CipherGCMOptions,
+  CipherGCMTypes,
+  DecipherGCM,
+} from 'node:crypto';
+import { CryptoError, CryptoErrorType } from './types.js';
 import type { CryptoEngine } from './engine.js';
 
 /**
@@ -304,6 +313,17 @@ export async function getArgon2Provider(): Promise<Argon2Provider> {
 }
 
 /**
+ * Copy a derived key out of the buffer a provider returned, then zero that
+ * buffer. The callers clear only the copy they are given, so without this the
+ * key would stay readable in the provider's own output.
+ */
+function takeKey(provided: Uint8Array): Buffer {
+  const key = Buffer.from(provided);
+  provided.fill(0);
+  return key;
+}
+
+/**
  * Perform the actual dynamic import of the `argon2` native module and
  * normalise the CJS/ESM interop, then adapt the result to the unified
  * {@link Argon2Hasher} interface.
@@ -355,7 +375,7 @@ async function importNativeArgon2(): Promise<Argon2Hasher> {
         raw: true,
         ...NO_OPTIONAL_INPUTS,
       });
-      return Buffer.from(out);
+      return takeKey(out);
     },
   };
 }
@@ -396,8 +416,8 @@ async function importNativeArgon2(): Promise<Argon2Hasher> {
  *
  * `crypto.argon2` has no promise form and its callback is mandatory (passing
  * none throws `ERR_INVALID_ARG_TYPE`), so the callback is wrapped by hand
- * below. The derived key arrives as a `Buffer`; it is copied on return, the
- * same discipline the other two adapters follow.
+ * below. The derived key arrives as a `Buffer`; {@link takeKey} copies it and
+ * zeroes the original, as in the other two adapters.
  *
  * Returns a hasher tagged `provider: 'node'`; throws a raw `Error` when the
  * runtime is older than v24.7.0 and the function is simply not there (the
@@ -432,7 +452,7 @@ function importNodeBuiltinArgon2(): Argon2Hasher {
               reject(err);
               return;
             }
-            resolve(Buffer.from(derivedKey));
+            resolve(takeKey(derivedKey));
           }
         );
       }),
@@ -490,7 +510,7 @@ async function importHashWasmArgon2(): Promise<Argon2Hasher> {
         outputType: 'binary',
         ...NO_OPTIONAL_INPUTS,
       });
-      return Buffer.from(out);
+      return takeKey(out);
     },
   };
 }
@@ -707,6 +727,70 @@ async function nodeDeriveArgon2id(
   });
 }
 
+const AES_256_GCM: CipherGCMTypes = 'aes-256-gcm';
+
+/**
+ * The options of every GCM cipher and decipher in this package.
+ *
+ * `authTagLength` makes Node refuse any tag that is not 16 bytes long. Without
+ * it, Node 22 and 24 accept a tag cut down to as little as 4 bytes, which is
+ * far easier to forge.
+ *
+ * The object has no prototype on purpose. A cipher is also a `Transform`
+ * stream, and Node reads the stream settings from this same object, inherited
+ * ones included: with a plain object, a `flush` planted on `Object.prototype`
+ * made `decryptFile` accept a tampered file, and a planted `transform` made
+ * `encryptFile` write the plaintext.
+ */
+const GCM_OPTIONS = Object.freeze(
+  Object.assign(Object.create(null) as CipherGCMOptions, { authTagLength: 16 })
+);
+
+/**
+ * Create an AES-256-GCM cipher. Together with {@link createGcmDecipher}, the
+ * only place in this package where one is created. The calls go through the
+ * default `crypto` import so that a test can observe them.
+ */
+export function createGcmCipher(key: Uint8Array, iv: Uint8Array): CipherGCM {
+  return crypto.createCipheriv(AES_256_GCM, key, iv, GCM_OPTIONS);
+}
+
+/** Create an AES-256-GCM decipher that accepts only 16-byte tags. */
+export function createGcmDecipher(
+  key: Uint8Array,
+  iv: Uint8Array
+): DecipherGCM {
+  return crypto.createDecipheriv(AES_256_GCM, key, iv, GCM_OPTIONS);
+}
+
+/**
+ * Decrypt `ciphertext` and verify the tag already set on `decipher`, leaving
+ * the plaintext in the returned buffer only.
+ *
+ * `update()` hands out plaintext before the tag has been checked, so when
+ * `final()` rejects it, that buffer is zeroed before the error leaves here. In
+ * GCM `final()` returns no bytes, and the `update()` buffer itself is returned
+ * without a copy. Should it ever return some, the two parts are joined and then
+ * zeroed.
+ */
+export function openGcm(decipher: DecipherGCM, ciphertext: Uint8Array): Buffer {
+  const body = decipher.update(ciphertext);
+  let rest: Buffer;
+  try {
+    rest = decipher.final();
+  } catch (error) {
+    body.fill(0);
+    throw error;
+  }
+  if (rest.length === 0) {
+    return body;
+  }
+  const plaintext = Buffer.concat([body, rest]);
+  body.fill(0);
+  rest.fill(0);
+  return plaintext;
+}
+
 /**
  * {@link CryptoEngine.aeadEncrypt} — AES-256-GCM encrypt. The 16-byte auth
  * tag is returned SEPARATELY from the ciphertext (engine contract).
@@ -717,11 +801,7 @@ async function nodeAeadEncrypt(
   plaintext: Uint8Array,
   aad: Uint8Array
 ): Promise<{ ciphertext: Uint8Array; tag: Uint8Array }> {
-  const cipher = crypto.createCipheriv(
-    EncryptionAlgorithm.AES_256_GCM,
-    key,
-    iv
-  ) as crypto.CipherGCM;
+  const cipher = createGcmCipher(key, iv);
   cipher.setAAD(aad);
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
@@ -741,14 +821,10 @@ async function nodeAeadDecrypt(
   aad: Uint8Array
 ): Promise<Uint8Array> {
   try {
-    const decipher = crypto.createDecipheriv(
-      EncryptionAlgorithm.AES_256_GCM,
-      key,
-      iv
-    ) as crypto.DecipherGCM;
+    const decipher = createGcmDecipher(key, iv);
     decipher.setAAD(aad);
     decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return openGcm(decipher, ciphertext);
   } catch (error) {
     throw new CryptoError(
       `Decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,

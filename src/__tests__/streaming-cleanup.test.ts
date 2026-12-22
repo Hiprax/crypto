@@ -2256,3 +2256,155 @@ describe('Phase 5 (v1.6.0) — file-open-once handle discipline', () => {
     }
   }, 30_000);
 });
+
+// ---------------------------------------------------------------------------
+// A progress callback may throw anything
+// ---------------------------------------------------------------------------
+//
+// JavaScript allows `throw` with any value, also with an object that cannot be
+// turned into a string or inspected. The async methods used to try exactly that
+// inside a stream event: the exception escaped there, the stream was never
+// stopped, and the call neither resolved nor rejected.
+
+describe('a progress callback that throws an unusual value', () => {
+  const METHODS = [
+    'encryptFile',
+    'decryptFile',
+    'encryptFileSync',
+    'decryptFileSync',
+  ] as const;
+
+  const AS_IT_IS = 'the value itself';
+  const AS_CAUSE = 'the cause of a plain Error';
+
+  /** Each event throws a new value: the library marks the ones it can. */
+  const VALUES: [name: string, create: () => unknown, arrivesAs: string][] = [
+    ['an ordinary object', (): unknown => ({ reason: 'cancelled' }), AS_IT_IS],
+    [
+      'an object without a prototype',
+      (): unknown => Object.create(null),
+      AS_IT_IS,
+    ],
+    [
+      'an object whose toString() throws',
+      (): unknown => ({
+        toString: (): never => {
+          throw new Error('no text for this');
+        },
+      }),
+      AS_IT_IS,
+    ],
+    [
+      'an Error whose stack cannot be read',
+      (): unknown =>
+        Object.defineProperty(new Error('cancelled'), 'stack', {
+          get: (): never => {
+            throw new Error('no stack for this');
+          },
+        }),
+      AS_IT_IS,
+    ],
+    [
+      'a frozen Error',
+      (): unknown => Object.freeze(new Error('cancelled')),
+      AS_CAUSE,
+    ],
+    [
+      'a frozen object without a prototype',
+      (): unknown => Object.freeze(Object.create(null)),
+      AS_CAUSE,
+    ],
+    [
+      'an object that cannot be inspected',
+      (): unknown => {
+        const { proxy, revoke } = Proxy.revocable({}, {});
+        revoke();
+        return proxy;
+      },
+      AS_CAUSE,
+    ],
+    ['a function', (): unknown => (): void => undefined, AS_CAUSE],
+    ['a string', (): unknown => 'cancelled', AS_CAUSE],
+    ['a symbol', (): unknown => Symbol('cancelled'), AS_CAUSE],
+    ['undefined', (): unknown => undefined, AS_CAUSE],
+  ];
+
+  it.each(
+    METHODS.flatMap(method => VALUES.map(value => [method, ...value] as const))
+  )(
+    '%s, %s: aborts in every event and hands the value to the caller',
+    async (method, _name, create, arrivesAs) => {
+      const { CryptoManager } = await import('../crypto-manager');
+      const cm = new CryptoManager({
+        memoryCost: 64,
+        timeCost: 1,
+        parallelism: 1,
+        pbkdf2Iterations: 1000,
+      });
+      const dir = mkdtempSync(path.join(TEST_DIR, 'thrown-value-'));
+      const plain = path.join(dir, 'plain');
+      const sealed = path.join(dir, 'sealed');
+      const output = path.join(dir, 'output');
+      writeFileSync(plain, nodeCrypto.randomBytes(200 * 1024));
+      if (method === 'decryptFile') {
+        await cm.encryptFile(plain, sealed, TEST_PASSWORD);
+      } else {
+        cm.encryptFileSync(plain, sealed, TEST_PASSWORD);
+      }
+      const input = method.startsWith('encrypt') ? plain : sealed;
+
+      /** Run the method and throw `value` in event number `throwAt`. */
+      const run = async (throwAt: number, value?: unknown): Promise<number> => {
+        let events = 0;
+        await cm[method](input, output, TEST_PASSWORD, () => {
+          events += 1;
+          if (events === throwAt) {
+            throw value;
+          }
+        });
+        return events;
+      };
+      /** Compares only: a failure message must not read a hostile value. */
+      const describeCaught = (caught: unknown, value: unknown): unknown => {
+        if (caught === value) {
+          return AS_IT_IS;
+        }
+        const isPlainCarrier =
+          caught instanceof Error &&
+          Object.getPrototypeOf(caught) === Error.prototype &&
+          Object.hasOwn(caught, 'cause') &&
+          caught.cause === value;
+        return isPlainCarrier ? AS_CAUSE : caught;
+      };
+      const eventCount = await run(0);
+      // The first, the last, and what lies between where a method has that.
+      expect(eventCount).toBeGreaterThanOrEqual(
+        method === 'encryptFileSync' ? 2 : 4
+      );
+
+      for (let throwAt = 1; throwAt <= eventCount; throwAt += 1) {
+        const value = create();
+        writeFileSync(output, 'written earlier');
+        let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+        const caught = await Promise.race([
+          run(throwAt, value).then(
+            () => 'returned',
+            (error: unknown) => error
+          ),
+          new Promise(resolve => {
+            timer = globalThis.setTimeout(resolve, 10_000, 'never settled');
+          }),
+        ]);
+        globalThis.clearTimeout(timer);
+
+        expect(describeCaught(caught, value)).toBe(arrivesAs);
+        expect(readdirSync(dir).sort()).toEqual(['output', 'plain', 'sealed']);
+        // Only the last event comes after the rename.
+        expect(readFileSync(output, 'latin1') === 'written earlier').toBe(
+          throwAt < eventCount
+        );
+      }
+    },
+    60_000
+  );
+});

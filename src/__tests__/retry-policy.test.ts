@@ -198,7 +198,7 @@ async function countCalls(
 }
 
 /** Fails with `error` on the first call and succeeds after that. */
-const failingOnce = (error: Error): (() => string) => {
+const failingOnce = (error: unknown): (() => string) => {
   let failed = false;
   return () => {
     if (!failed) {
@@ -322,6 +322,79 @@ describe('failures that are retried', () => {
       calls: 2,
       outcome: 'recovered',
     });
+  });
+
+  const UNREADABLE = 'A value that could not be read was thrown';
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+
+  it.each<[name: string, thrown: () => unknown, message: string]>([
+    ['a string', (): unknown => 'network down', 'network down'],
+    ['undefined', (): unknown => undefined, 'undefined'],
+    ['an ordinary object', (): unknown => ({ a: 1 }), '[object Object]'],
+    [
+      'an object without a prototype',
+      (): unknown => Object.create(null),
+      UNREADABLE,
+    ],
+    [
+      'an object whose toString() throws',
+      (): unknown => ({
+        toString: (): never => {
+          throw new Error('no text for this');
+        },
+      }),
+      UNREADABLE,
+    ],
+    [
+      'an object that cannot be inspected',
+      (): unknown => revoked.proxy,
+      UNREADABLE,
+    ],
+  ])(
+    '%s, which is not an Error: retried, then the cause of the final one',
+    async (_name, thrown, message) => {
+      const value = thrown();
+      expect(await countCalls(failingOnce(value))).toEqual({
+        calls: 2,
+        outcome: 'recovered',
+      });
+
+      const { calls, outcome } = await countCalls(() => {
+        throw value;
+      });
+      expect(calls).toBe(4);
+      expect(outcome).toBeInstanceOf(Error);
+      expect(outcome).not.toBeInstanceOf(CryptoError);
+      expect((outcome as Error).message).toBe(message);
+      // Compared here: a failure message must not read a hostile value.
+      expect(Object.hasOwn(outcome as Error, 'cause')).toBe(true);
+      expect((outcome as Error).cause === value).toBe(true);
+    }
+  );
+
+  it('an Error comes back as the same object, with no cause added', async () => {
+    const error = new Error('network down');
+    const { calls, outcome } = await countCalls(() => Promise.reject(error));
+    expect(calls).toBe(4);
+    expect(outcome).toBe(error);
+    expect(Object.hasOwn(error, 'cause')).toBe(false);
+  });
+
+  it('what a custom predicate allows after reading the thrown value in the cause', async () => {
+    const thrown = [{ status: 503 }, { status: 400 }, { status: 503 }];
+    let calls = 0;
+    const outcome: unknown = await retryWithBackoff(
+      () => Promise.reject(thrown[calls++]),
+      {
+        maxRetries: 5,
+        baseDelay: 0,
+        shouldRetry: error =>
+          (error.cause as { status: number }).status === 503,
+      }
+    ).catch((error: unknown) => error);
+    expect(calls).toBe(2);
+    expect((outcome as Error).cause).toBe(thrown[1]);
   });
 
   // End to end: the operating system refuses once, the file method wraps that,

@@ -380,8 +380,10 @@ async function closeTempOutput(temp: TempOutput): Promise<void> {
 /**
  * Tag a thrown value as originating from a user-supplied
  * {@link ProgressCallback}. The caller's identity is preserved when
- * possible (Error instances are mutated in place); non-Error throws are
- * wrapped into a fresh `Error` so we have a place to attach the marker.
+ * possible: an object, whether an Error or not, is marked in place. A value
+ * that cannot be marked (a primitive, a function, an object that cannot be
+ * extended, such as a frozen one) becomes the `cause` of a fresh `Error`, so we
+ * have a place to attach the marker.
  */
 function tagProgressThrow(thrown: unknown): unknown {
   if (thrown !== null && typeof thrown === 'object') {
@@ -1101,9 +1103,11 @@ export class CryptoManager extends CryptoCore {
    * operation and aborts it. The temp file is then cleaned up in the calling
    * method's `catch` block, leaving `outputPath` untouched, except when the
    * callback throws in the final event: that one comes after the rename, so the
-   * new output is already in place. The error is wrapped in `CryptoError` only if it is not
-   * already one — application errors thrown from a progress callback come
-   * through unchanged so callers can identify their own throw site.
+   * new output is already in place. The error is never wrapped in a
+   * `CryptoError`: it comes through unchanged so callers can identify their own
+   * throw site. Only a value that cannot be marked (see
+   * {@link tagProgressThrow}), such as a string or a frozen object, arrives as
+   * the `cause` of a plain `Error`.
    *
    * Rationale: a throwing callback is a caller-side bug. Swallowing it would
    * mask the bug and hand back a "successful" encryption to a caller who
@@ -1531,13 +1535,15 @@ export class CryptoManager extends CryptoCore {
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before any plaintext is read, then
-   * once per ciphertext stream chunk with `(bytesProcessed, totalBytes)`
+   * once per chunk read from the input with `(bytesProcessed, totalBytes)`
    * (where `bytesProcessed` is the cumulative count of plaintext bytes
    * consumed from the input file), and finally once with
-   * `(totalBytes, totalBytes)` after the body has been fully consumed.
+   * `(totalBytes, totalBytes)` after the rename to `outputPath`.
    * `totalBytes` equals the input file size in bytes. If the callback
    * throws, the throw aborts the encryption — the temp file is cleaned up
-   * and the error propagates to the caller. See {@link ProgressCallback}.
+   * and the error propagates to the caller. A throw in the last call,
+   * made after the rename, propagates too, but the new output is then already
+   * in place. See {@link ProgressCallback}.
    *
    * @example
    * ```typescript
@@ -1557,7 +1563,8 @@ export class CryptoManager extends CryptoCore {
    * @param password - Encryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
-   * @param progress - Optional progress callback. Throws propagate and abort.
+   * @param progress - Optional progress callback. A throw propagates; see
+   *   "Progress reporting" above.
    * @throws CryptoError if encryption fails
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
@@ -1785,10 +1792,8 @@ export class CryptoManager extends CryptoCore {
 
           // Attach the progress listener BEFORE pipeline() so we never miss a
           // chunk. We accumulate `chunk.length` from the readable side
-          // (plaintext bytes consumed); the cipher's output size differs from
-          // the input due to GCM block padding, but reporting plaintext
-          // progress is what callers expect ("how much of MY file have you
-          // processed").
+          // (plaintext bytes consumed), because that is what callers expect
+          // ("how much of MY file have you processed").
           let bytesProcessed = 0;
           let progressError: unknown = undefined;
           if (progress !== undefined) {
@@ -1821,9 +1826,10 @@ export class CryptoManager extends CryptoCore {
                 progress(bytesProcessed, totalBytes);
               } catch (err) {
                 progressError = tagProgressThrow(err);
-                inputStream.destroy(
-                  err instanceof Error ? err : new Error(String(err))
-                );
+                // Only stops the pipeline; the catch below throws
+                // `progressError` instead. `err` can be any value, also one
+                // that cannot be turned into a string, so leave it alone.
+                inputStream.destroy(new Error('Progress callback threw'));
               }
             });
           }
@@ -1837,9 +1843,8 @@ export class CryptoManager extends CryptoCore {
               { end: false, signal: undefined }
             );
           } catch (pipelineError) {
-            // If the pipeline rejection was triggered by our destroy() call
-            // above, surface the original callback throw rather than the
-            // (less informative) "stream destroyed" wrapper.
+            // If the callback threw, surface that: not the placeholder given
+            // to destroy() above, nor an error that came at the same moment.
             if (progressError !== undefined) {
               throw progressError;
             }
@@ -1911,10 +1916,10 @@ export class CryptoManager extends CryptoCore {
         this.secureClear(key);
       }
       // Clean up the temp file if we created one (a file that was already there
-      // under its name is not ours). Never touch the final
-      // outputPath: it either already existed before this call (and is
-      // therefore the caller's pre-existing data, which we must not delete)
-      // or it was never created (because rename failed before completion).
+      // under its name is not ours). Never touch the final outputPath: before
+      // the rename it is what the caller had there, or nothing; after it (the
+      // last progress call threw) it is the complete new output. Only a
+      // Windows copy fallback that failed halfway leaves something else.
       if (temp !== null && temp.created) {
         await this.safeUnlink(temp.path);
       }
@@ -1959,13 +1964,15 @@ export class CryptoManager extends CryptoCore {
    * invoked once with `(0, totalBytes)` before the body stream starts, then
    * once per body chunk with `(bytesProcessed, totalBytes)` (where
    * `bytesProcessed` is the cumulative count of CIPHERTEXT bytes consumed
-   * from the input file — i.e. the front-matter offset plus the body bytes
-   * fed through the decipher), and finally once with
+   * from the input file — i.e. the front matter and the trailing tag plus the
+   * body bytes fed through the decipher), and finally once with
    * `(totalBytes, totalBytes)` after authentication and rename succeed.
    * `totalBytes` equals the input ciphertext file size in bytes (including
    * the v1 header / salt / iv / auth tag overhead). If the callback throws,
    * the throw aborts decryption — the temp file is cleaned up and the
-   * error propagates to the caller. See {@link ProgressCallback}.
+   * error propagates to the caller. A throw in the last call, made after the
+   * rename, propagates too, but the new output is then already in place. See
+   * {@link ProgressCallback}.
    *
    * @example
    * ```typescript
@@ -1984,7 +1991,8 @@ export class CryptoManager extends CryptoCore {
    * @param password - Decryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
-   * @param progress - Optional progress callback. Throws propagate and abort.
+   * @param progress - Optional progress callback. A throw propagates; see
+   *   "Progress reporting" above.
    * @throws CryptoError if decryption fails
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
@@ -2307,9 +2315,8 @@ export class CryptoManager extends CryptoCore {
                   progress(consumedFrontAndTag + bodyConsumed, totalSize);
                 } catch (err) {
                   progressError = tagProgressThrow(err);
-                  inputStream.destroy(
-                    err instanceof Error ? err : new Error(String(err))
-                  );
+                  // As in `encryptFile`: do not inspect `err` here.
+                  inputStream.destroy(new Error('Progress callback threw'));
                 }
               });
             }
@@ -2407,10 +2414,10 @@ export class CryptoManager extends CryptoCore {
       if (key !== null) {
         this.secureClear(key);
       }
-      // Clean up the temp file if we created one. We never
-      // touch outputPath itself: if rename succeeded, outputPath is the
-      // valid plaintext; if rename failed, outputPath is whatever the
-      // caller had there before (or doesn't exist).
+      // Clean up the temp file if we created one. We never touch
+      // outputPath itself: after the rename it is the valid plaintext;
+      // before it, it is what the caller had there, or nothing. Only a
+      // Windows copy fallback that failed halfway leaves something else.
       if (temp !== null && temp.created) {
         await this.safeUnlink(temp.path);
       }
@@ -2453,7 +2460,9 @@ export class CryptoManager extends CryptoCore {
    * renamed to the canonical `outputPath`. No per-chunk events are emitted
    * — the two bracketing calls preserve the contract callers already depend
    * on. `totalBytes` equals the input file size in bytes. If the callback
-   * throws, the throw aborts the operation. See {@link ProgressCallback}.
+   * throws in the first call, the throw aborts the operation. A throw in the
+   * second one, made after the rename, propagates too, but the new output is
+   * then already in place. See {@link ProgressCallback}.
    *
    * @example
    * ```typescript
@@ -2470,7 +2479,8 @@ export class CryptoManager extends CryptoCore {
    * @param password - Encryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
-   * @param progress - Optional progress callback. Throws propagate and abort.
+   * @param progress - Optional progress callback. A throw propagates; see
+   *   "Progress reporting" above.
    * @throws CryptoError if encryption fails
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
@@ -2686,9 +2696,10 @@ export class CryptoManager extends CryptoCore {
           // ignore
         }
       }
-      // Clean up the temp file. Never touch outputPath: it either was the
-      // caller's pre-existing data (which we must not delete) or it never
-      // got created.
+      // Clean up the temp file. Never touch outputPath: before the rename it
+      // is what the caller had there, or nothing; after it (the last progress
+      // call threw) it is the complete new output. Only a Windows copy
+      // fallback that failed halfway leaves something else.
       if (tempPath !== null) {
         this.safeUnlinkSync(tempPath);
       }
@@ -2748,8 +2759,9 @@ export class CryptoManager extends CryptoCore {
    * authentication and rename succeed. `bytesProcessed` and `totalBytes`
    * are denominated in input ciphertext bytes (so consumers can compute a
    * single `processed/total` fraction without worrying about overhead). If
-   * the callback throws, the throw aborts the operation. See
-   * {@link ProgressCallback}.
+   * the callback throws, the throw aborts the operation. A throw in the last
+   * call, made after the rename, propagates too, but the new output is then
+   * already in place. See {@link ProgressCallback}.
    *
    * @example
    * ```typescript
@@ -2766,7 +2778,8 @@ export class CryptoManager extends CryptoCore {
    * @param password - Decryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
-   * @param progress - Optional progress callback. Throws propagate and abort.
+   * @param progress - Optional progress callback. A throw propagates; see
+   *   "Progress reporting" above.
    * @throws CryptoError if decryption fails
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a

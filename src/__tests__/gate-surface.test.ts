@@ -57,9 +57,9 @@ const VERIFY_GATES = [
 
 /**
  * The ratchet floor. These are the measured `All files` coverage values floored
- * to integers (2026-12-22: statements 97.61, branches 90.87, functions 98.41,
- * lines 97.63 over 35 suites / 1911 tests). The configured thresholds may be RAISED above these when a run measures higher;
- * they may never fall below them.
+ * to integers (2026-12-22: statements 97.99, branches 91.51, functions 98.42,
+ * lines 98.02 over 35 suites / 1970 tests). The configured thresholds may be
+ * RAISED above these when a run measures higher; they may never fall below them.
  *
  * The same measurement on Node v22.23.2 returned byte-identical figures, which
  * is the fact that makes this floor safe to hold: CI collects coverage on its
@@ -70,9 +70,9 @@ const VERIFY_GATES = [
  */
 const COVERAGE_FLOOR = {
   statements: 97,
-  branches: 90,
+  branches: 91,
   functions: 98,
-  lines: 97,
+  lines: 98,
 } as const;
 
 /**

@@ -67,7 +67,7 @@
   files on Windows, where it remains.
   **To migrate:** an output path that is itself a mount point, such as a single file mounted into a container, cannot
   be renamed over. Mount its directory instead.
-- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 97 / 90 / 98 / 97** for statements, branches,
+- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 97 / 91 / 98 / 98** for statements, branches,
   functions and lines (`jest.config.js`, `src/__tests__/gate-surface.test.ts`, `codecov.yml`,
   `.github/workflows/ci.yml`, `README.md`). Measured on Node 22 and Node 24 with the same result.
 
@@ -84,8 +84,17 @@
   opened it for writing, and the synchronous methods blocked the whole process meanwhile.
 - **`encryptFileSync` and `decryptFileSync` no longer close the same descriptor twice when closing the output fails**
   (`src/crypto-manager.ts`). The second close could hit a file that another part of the program had opened since.
-- **The README no longer says that a `progress` callback that throws always leaves the output path as it was**
-  (`README.md`). Its last call comes after the rename, when the new output is already in place.
+- **A `progress` callback that throws an object without a text form no longer hangs `encryptFile` or `decryptFile`**
+  (`src/crypto-manager.ts`, `src/__tests__/streaming-cleanup.test.ts`). If it threw, for example, `Object.create(null)`
+  while data was being read, the call never settled, the temp file stayed and Node reported an unhandled rejection, which
+  ends the process by default. It now aborts like any other throw. `README.md` now also says which thrown values arrive as
+  the `cause` of an `Error`.
+- **`retryWithBackoff` also retries when your function throws a value that has no text form** (`src/utils.ts`,
+  `src/types.ts`, `src/__tests__/retry-policy.test.ts`, `README.md`), such as `Object.create(null)`. It gave up after the
+  first call with an unrelated `TypeError`. The `Error` made from a thrown value that is not an `Error` now carries that
+  value as its `cause`, which some loggers print.
+- **The documentation no longer says that a `progress` callback that throws always leaves the output path as it was**
+  (`README.md`, `src/crypto-manager.ts`). Its last call comes after the rename, when the new output is already in place.
 
 ### Security
 
@@ -114,8 +123,8 @@
   `coverage-upload` job that installs no package; before, the token was handed to the job that had already
   run `npm ci`. That job starts only when every leg of the test matrix has passed, so a failed leg now
   means no report on Codecov. `actions/cache` moves from v4 to v5, which ends GitHub's Node.js 20
-  deprecation warning. Two comments that gave the branch-coverage threshold as 87 now say 88. Triggers,
-  the test matrix and the names of the existing checks do not change.
+  deprecation warning. Two comments that gave an old branch-coverage threshold now give the current one.
+  Triggers, the test matrix and the names of the existing checks do not change.
 - **`npm audit` no longer reports a critical or high advisory in this repository** (`package.json`,
   `package-lock.json`, `src/__tests__/gate-surface.test.ts`). It reported 3 critical and 3 high packages.
   `cross-spawn`, `handlebars`, `source-map-js`, `tinyexec`, `vite` and `ws` now have minimum versions in

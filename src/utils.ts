@@ -795,6 +795,20 @@ function resolveRetryConfig(config: RetryConfig): Required<RetryConfig> {
   return { maxRetries, baseDelay, shouldRetry };
 }
 
+/** What `fn` threw, as an `Error`: JavaScript allows any value. */
+function toError(thrown: unknown): Error {
+  let message = 'A value that could not be read was thrown';
+  try {
+    if (thrown instanceof Error) {
+      return thrown;
+    }
+    message = String(thrown);
+  } catch {
+    // Keep the general message; the value itself is in `cause`.
+  }
+  return new Error(message, { cause: thrown });
+}
+
 /**
  * Retry a function with exponential backoff.
  *
@@ -802,7 +816,8 @@ function resolveRetryConfig(config: RetryConfig): Required<RetryConfig> {
  * waits `config.baseDelay * 2 ** attemptIndex` milliseconds (so the
  * delay grows exponentially with each subsequent failure), but never more
  * than `2 ** 31 - 1`, the longest delay a timer can hold. If every
- * attempt fails, the last captured error is re-thrown.
+ * attempt fails, the last captured error is re-thrown. A thrown value that is
+ * not an `Error` counts as one: it becomes the `cause` of a new `Error`.
  *
  * Every setting is read and checked once, before the first call; changing
  * `config` while the retries run has no effect.
@@ -835,8 +850,7 @@ export async function retryWithBackoff<T>(
     try {
       return await fn();
     } catch (thrown) {
-      const error =
-        thrown instanceof Error ? thrown : new Error(String(thrown));
+      const error = toError(thrown);
       if (attempt === maxRetries || !shouldRetry(error, attempt)) {
         throw error;
       }

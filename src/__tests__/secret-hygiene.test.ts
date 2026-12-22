@@ -61,6 +61,10 @@ let cipherCalls: GcmCall[] = [];
 let decipherCalls: GcmCall[] = [];
 /** When > 0, `final()` hands out that many bytes `update()` held back. */
 let heldBackBytes = 0;
+/** When set, the `update()` call with this number throws this error. */
+let updateFailure: { call: number; error: Error } | null = null;
+/** When set, turning the output of `update()` into a string throws this. */
+let decodingFailure: Error | null = null;
 
 function see(list: Seen[], what: string, buffer: Uint8Array): void {
   list.push({
@@ -244,6 +248,9 @@ function record(transform: Transform): void {
   const patched = {
     update: (data: Uint8Array): Buffer => {
       see(inputs, 'input', data);
+      if (inputs.length === updateFailure?.call) {
+        throw updateFailure.error;
+      }
       let out = update(data);
       if (heldBackBytes > 0) {
         const whole = out;
@@ -251,6 +258,12 @@ function record(transform: Transform): void {
         heldBack = Buffer.from(whole.subarray(whole.length - heldBackBytes));
       }
       see(outputs, 'update() output', out);
+      const failure = decodingFailure;
+      if (failure !== null) {
+        out.toString = (): never => {
+          throw failure;
+        };
+      }
       return out;
     },
     final: (): Buffer => {
@@ -302,6 +315,8 @@ afterEach(() => {
   jest.restoreAllMocks();
   beforeWrite = null;
   heldBackBytes = 0;
+  updateFailure = null;
+  decodingFailure = null;
   kdfFails = false;
 });
 afterAll(() => {
@@ -662,6 +677,65 @@ describe('a decrypt that fails', () => {
   });
 });
 
+describe('a container whose payload does not match its digest', () => {
+  // Both are authenticated, so in practice the producer sealed a wrong digest;
+  // here the one computed from the payload is replaced. The mismatch is noticed
+  // when the whole payload has been decrypted.
+  it('decryptContainer leaves no key and no plaintext behind', async () => {
+    const method = DECRYPT_METHODS.find(
+      candidate => candidate.name === 'decryptContainer'
+    ) as DecryptMethod;
+    const cm = newManager();
+    const sealed = await method.seal(cm);
+    installSpies();
+    jest
+      .spyOn(nodeEngine, 'sha256')
+      .mockResolvedValueOnce(new Uint8Array(32).fill(1));
+
+    const failure = await failureOf(() => method.open(cm, sealed, PASSWORD));
+
+    expect(failure).toEqual({
+      type: 'DECRYPTION_FAILED',
+      code: 'CONTAINER_INTEGRITY_FAILED',
+    });
+    expect(outputs.at(-1)?.held.equals(PLAINTEXT_BYTES)).toBe(true);
+    expectNothingLeft(method, 3, null);
+  });
+});
+
+describe('a decrypted text that cannot be turned into a string', () => {
+  // The last step, after the tag has been accepted. No input is known that makes
+  // it fail (the text always fits: its ciphertext was a string too, and a longer
+  // one), so the failure is simulated. `decryptText` decodes with `TextDecoder`,
+  // `decryptTextSync` with the buffer's own `toString()`.
+  it.each([
+    ['decryptText', 'TEXT_DECRYPTION_FAILED'],
+    ['decryptTextSync', 'SYNC_TEXT_DECRYPTION_FAILED'],
+  ])('%s leaves no key and no plaintext behind', async (name, code) => {
+    const method = DECRYPT_METHODS.find(
+      candidate => candidate.name === name
+    ) as DecryptMethod;
+    const cm = newManager();
+    const sealed = await method.seal(cm);
+    const failure = new Error('simulated decoding failure');
+    installSpies();
+    decodingFailure = failure;
+    jest.spyOn(TextDecoder.prototype, 'decode').mockImplementation(() => {
+      throw failure;
+    });
+
+    const error: unknown = await method
+      .open(cm, sealed, PASSWORD)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(CryptoError);
+    expect(error).toMatchObject({ type: 'DECRYPTION_FAILED', code });
+    expect((error as Error).cause).toBe(failure);
+    expect(outputs[0]?.held.equals(PLAINTEXT_BYTES)).toBe(true);
+    expectNothingLeft(method, 1, null);
+  });
+});
+
 describe('a decipher that holds bytes back until final()', () => {
   // GCM never does, on any supported Node. The code still has to join the two
   // parts in the right order and wipe both, so the spy splits the output.
@@ -817,6 +891,55 @@ describe('an encrypt that returns', () => {
   );
 });
 
+describe('an encryptContainer that fails after the key derivation', () => {
+  // It encrypts three things, in this order: the data key under the derived
+  // key, then the metadata block and the payload under the data key.
+  it.each([
+    ['data key', 1],
+    ['metadata block', 2],
+    ['payload', 3],
+  ])(
+    'while encrypting the %s leaves no key and no metadata behind',
+    async (_part, call) => {
+      const cm = newManager();
+      const failure = new Error('simulated cipher failure');
+      installSpies();
+      updateFailure = { call, error: failure };
+
+      const error: unknown = await cm
+        .encryptContainer(PLAINTEXT_BYTES, PASSWORD, {
+          filename: FILENAME,
+          mime: MIME,
+        })
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(CryptoError);
+      expect(error).toMatchObject({
+        type: 'ENCRYPTION_FAILED',
+        code: 'CONTAINER_ENCRYPTION_FAILED',
+      });
+      expect((error as Error).cause).toBe(failure);
+
+      // What there was to clear: one key per cipher, and the inputs so far.
+      const [dataKey, metadata, payload] = inputs;
+      expect(kdfOutputs).toHaveLength(1);
+      expect(keys).toHaveLength(call);
+      expect(inputs).toHaveLength(call);
+      for (const seen of [...kdfOutputs, ...keys, dataKey as Seen]) {
+        expect(isZero(seen.held)).toBe(false);
+      }
+      expect(metadata?.held.includes(FILENAME)).toBe(
+        call > 1 ? true : undefined
+      );
+
+      expect(notZero(kdfOutputs, keys, inputs.slice(0, 2))).toEqual([]);
+      // The payload belongs to the caller.
+      expect(payload?.buffer).toBe(call > 2 ? PLAINTEXT_BYTES : undefined);
+      expect(PLAINTEXT_BYTES.equals(Buffer.from(PLAINTEXT, 'utf8'))).toBe(true);
+    }
+  );
+});
+
 describe('the async file methods', () => {
   it('leave no key behind when they return and when authentication fails', async () => {
     const cm = newManager();
@@ -951,6 +1074,37 @@ describe.each(BUILDS)('a container in the $build build', ({ make }) => {
     expect(made.length).toBeGreaterThan(0);
     expect(holding(made, digest)).toBe(0);
     expect(names.map(name => holding(made, name))).toEqual([0, 0]);
+  });
+});
+
+describe('the browser engine', () => {
+  // `importKey` gets a copy of the key, because clearing the original is up to
+  // its owner. The copy has to be cleared here.
+  it('clears its own copy of every key it imports', async () => {
+    const cm = new BrowserCryptoManager(LOW_COST);
+    resetRecords();
+    const { subtle } = globalThis.crypto;
+    const realImportKey = subtle.importKey.bind(subtle) as (
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    jest.spyOn(subtle, 'importKey').mockImplementation(((
+      ...args: unknown[]
+    ) => {
+      see(keys, 'imported key', args[1] as Uint8Array);
+      return realImportKey(...args);
+    }) as unknown as typeof subtle.importKey);
+
+    const sealed = await cm.encryptContainer(PLAINTEXT_BYTES, PASSWORD);
+    await cm.decryptContainer(sealed, PASSWORD);
+
+    // Each call imports the derived key once and the data key twice.
+    expect(kdfOutputs).toHaveLength(2);
+    const [encryptKdf, decryptKdf] = kdfOutputs as [Seen, Seen];
+    expect(keys).toHaveLength(6);
+    expect(keys[0]?.held.equals(encryptKdf.held)).toBe(true);
+    expect(keys[3]?.held.equals(decryptKdf.held)).toBe(true);
+    expect(keys.filter(seen => isZero(seen.held))).toEqual([]);
+    expect(notZero(kdfOutputs, keys)).toEqual([]);
   });
 });
 

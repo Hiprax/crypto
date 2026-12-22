@@ -7663,15 +7663,15 @@ describe('CryptoManager', () => {
   // it if a failure occurs after allocation. This mirrors the fix already in
   // place for encryptFileSync's plaintext chunk (v1.4.1).
   //
-  // For the encrypt paths: a failure inside `encryptData` is the realistic
-  // scenario — the plaintext buffer is fully allocated before the call. We
-  // spy on `encryptData` to inject that failure and verify `secureClear` was
-  // invoked with the plaintext buffer in the catch.
+  // For the encrypt paths: a failure of the encryption itself is the realistic
+  // scenario — the plaintext buffer is fully allocated before it. We inject
+  // that failure and verify `secureClear` was invoked with the plaintext
+  // buffer in the catch.
   //
-  // For the decrypt paths: the post-`decryptData` throw window is narrow
-  // (Buffer.toString cannot throw for a valid Buffer), so we cover symmetry
-  // only — asserting the round-trip and wrong-password paths are unaffected
-  // by the hoist.
+  // For the decrypt paths: no input is known that makes the step after the
+  // decryption fail, so here we only assert that the round-trip and
+  // wrong-password paths are unaffected by the hoist. A simulated failure of
+  // that step is covered in `secret-hygiene.test.ts`.
 
   describe('Phase 2 — text-method plaintext-buffer scrub on error path', () => {
     // Use a text whose UTF-8 byte length (17) is distinct from the fixed

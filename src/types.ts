@@ -379,6 +379,9 @@ export interface RetryConfig {
    * error that is not a `CryptoError` is retried. A predicate replaces that
    * policy completely: `() => true` retries everything, a wrong password
    * included.
+   *
+   * If the function threw something that is not an `Error`, `error` is a new
+   * `Error` with the thrown value as its `cause`.
    */
   shouldRetry?: (error: Error, attempt: number) => boolean;
 }

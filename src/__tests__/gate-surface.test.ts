@@ -22,11 +22,15 @@
  *      package its parents need at another major, silently installs a release
  *      those parents were never built for.
  *
+ *   4. The SECURITY tier (`check:security`). It needs tools and a network that
+ *      the CI legs and the release job do not have, so it stays outside
+ *      `verify`; and the two secret-scanner exceptions must not become three.
+ *
  * All read the real repo-root files (not a fixture), because the shipped
  * configuration is the thing under test.
  */
 import { describe, it, expect } from '@jest/globals';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -120,6 +124,18 @@ const parseNpmRunChain = (command: string): string[] =>
     .map(match => (match ? ((match[1] ?? match[2]) as string) : ''))
     .filter(name => name.length > 0);
 
+/** The ways a command discards its own non-zero exit code. */
+const SWALLOWED_FAILURE = [
+  /\|\|\s*true/, // `cmd || true`
+  /\|\|\s*:/, // `cmd || :` (the `:` builtin, a quieter `true`)
+  /\|\|\s*exit\s+0/, // `cmd || exit 0`
+  /;\s*exit\s+0/, // `cmd ; exit 0`
+  /set\s+\+e/, // disables abort-on-error for the rest of the script
+  /--exit-zero/, // ruff/clippy-style "report but never fail"
+  /--passWithNoTests/, // an empty suite is a green suite
+  /continue-on-error/,
+];
+
 describe('gate surface: npm scripts', () => {
   it('defines `verify` as exactly the eight gates, in the order that keeps them meaningful', () => {
     const scripts = readPackageJson().scripts ?? {};
@@ -163,17 +179,6 @@ describe('gate surface: npm scripts', () => {
     // — `"lint": "eslint src || true"` leaves every assertion above green
     // while removing lint from the gauntlet entirely. So each gate's own
     // command body is checked for the ways a non-zero exit gets discarded.
-    const SWALLOWED_FAILURE = [
-      /\|\|\s*true/, // `cmd || true`
-      /\|\|\s*:/, // `cmd || :` (the `:` builtin, a quieter `true`)
-      /\|\|\s*exit\s+0/, // `cmd || exit 0`
-      /;\s*exit\s+0/, // `cmd ; exit 0`
-      /set\s+\+e/, // disables abort-on-error for the rest of the script
-      /--exit-zero/, // ruff/clippy-style "report but never fail"
-      /--passWithNoTests/, // an empty suite is a green suite
-      /continue-on-error/,
-    ];
-
     for (const gate of VERIFY_GATES) {
       const body = scripts[gate];
       expect(typeof body).toBe('string');
@@ -212,6 +217,58 @@ describe('gate surface: npm scripts', () => {
     expect(chain).toContain('check:types:browser');
     expect(chain).toContain('check:exports');
     expect(chain).toContain('check:tarball');
+  });
+});
+
+describe('gate surface: SECURITY tier', () => {
+  const scripts = readPackageJson().scripts ?? {};
+
+  it('runs the scanners through one command that can fail', () => {
+    const body = scripts['check:security'];
+    expect(body).toBe('node scripts/check-security.mjs');
+    for (const pattern of SWALLOWED_FAILURE) {
+      expect(body).not.toMatch(pattern);
+    }
+  });
+
+  it('stays out of the gates that run without the scanners, and leaves those as they were', () => {
+    // Literals on purpose, like the four names above: VERIFY_GATES can be
+    // edited together with `package.json`, this text only knowingly.
+    expect(scripts['verify']).toBe(
+      'npm run lint && npm run type-check && npm run build && npm test && ' +
+        'npm run check:browser && npm run check:types:browser && ' +
+        'npm run check:exports && npm run check:tarball'
+    );
+    expect(scripts['prepublishOnly']).toBe('npm run verify');
+
+    const others = Object.entries(scripts).filter(
+      ([name]) => name !== 'check:security'
+    );
+    for (const [, body] of others) {
+      expect(body).not.toMatch(/check[:-]security/);
+    }
+    const workflows = path.join(REPO_ROOT, '.github', 'workflows');
+    const files = readdirSync(workflows);
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      expect(readFileSync(path.join(workflows, file), 'utf8')).not.toMatch(
+        /check[:-]security/
+      );
+    }
+  });
+
+  it('lets the secret scanner ignore two findings, each by its full fingerprint', () => {
+    // A commit, a file, a rule and a line: it can match nothing else. Neither is
+    // a secret. A third line here is a new exception and needs the owner's
+    // decision.
+    const lines = readFileSync(path.join(REPO_ROOT, '.gitleaksignore'), 'utf8')
+      .split('\n')
+      .map(line => line.trim())
+      .filter(line => line !== '' && !line.startsWith('#'));
+    expect(lines).toEqual([
+      'd009b7d53e1a17c41cc084804874c99500363198:README.md:generic-api-key:831',
+      '28aa9fa4f6ce023879880bdf3acb4e5bc6004168:src/__tests__/browser/interop.browser.test.ts:generic-api-key:570',
+    ]);
   });
 });
 

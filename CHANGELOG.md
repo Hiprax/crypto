@@ -54,6 +54,15 @@
   `src/__tests__/engine-hmac.test.ts`, `src/__tests__/option-pollution.test.ts`,
   `src/__tests__/browser/interop.browser.test.ts`). The key-committing format is built on it. Checked against the values
   of RFC 4231 and RFC 5869 in Node and in Chromium.
+- **`npm run check:security` runs all security scanners of the project in one command** (`scripts/check-security.mjs`,
+  `scripts/security-gates.mjs`, `scripts/security-baseline.json`, `.gitleaksignore`, `package.json`, `README.md`,
+  `src/__tests__/security-gates.test.ts`, `src/__tests__/gate-surface.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). For contributors: it checks the dependencies, the git history, the
+  workflows, the sources and the files that would be published. It fails on a high or critical advisory (on any advisory
+  in what a consumer installs), on a secret, on a finding in a workflow or in the code, and when a scanner is missing, has
+  another version than the recorded one, or skipped a file. It is not part of `npm run verify`, because it needs a network
+  connection and tools that `npm ci` does not install. The published code does not change. `README.md` describes the
+  command, and one of its sentences is reworded because a secret scanner took it for a key.
 
 ### Changed
 

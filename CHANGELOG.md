@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **An explicit empty, `null` or other falsy password no longer selects `defaultPassphrase`** (`src/core.ts`,
+  `src/crypto-manager.ts`, `src/types.ts`, `README.md`, `src/__tests__/password-resolution.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). On a manager that holds a default passphrase, passing
+  `''`, `null`, `0` or `false` as the password of any encrypt or decrypt method now throws
+  `CryptoError(INVALID_INPUT, 'INVALID_PASSWORD')`, as it already did on a manager without one. Omitting
+  the argument, or passing `undefined`, still selects the default.
+  **To migrate:** if you passed such a value to mean "use the default", omit the argument. Where another
+  argument follows the password (`progress` in the four file methods, `meta` in `encryptContainer`), pass
+  `undefined` in its place. Data encrypted with such a value was sealed under the default passphrase and
+  still decrypts when the argument is omitted. The order in which errors are reported does not change.
+  The error message for an explicit unusable password now says how to select the default; its `type` and
+  `code` are the same as before.
+
 ### Security
 
 - **The npm publish identity is isolated from all dependency code** (`.github/workflows/release.yml`,
@@ -78,6 +93,17 @@
   (`src/format-core.ts`, `src/core.ts`). The browser entry exported the very array that the parser and the
   encoder use, so one write made every v1 ciphertext unrecognisable. It is now a copy, as it already was
   on the Node entry. No export, default or wire byte changes.
+
+- **An empty password can no longer unlock data sealed under a held passphrase** (`src/core.ts`,
+  `src/crypto-manager.ts`). All ten places that choose between the `password` argument and
+  `defaultPassphrase` treated any falsy argument as absent. A service that held a default passphrase and
+  forwarded a password from its callers would therefore answer an empty or `null` one by decrypting with
+  its own passphrase and returning the plaintext. One helper now makes that choice for every method, in
+  the Node and the browser build, and refuses such a value before it derives a key or creates a file.
+  **Not covered:** a missing password, such as an absent JSON property, arrives as `undefined`, cannot be
+  told apart from an omitted argument and still selects the default. Do not pass caller-supplied passwords
+  to a manager that holds a `defaultPassphrase`; use a second manager without one (README, "Using Default
+  Passphrase").
 
 ## [1.9.1] - 2026-09-28
 

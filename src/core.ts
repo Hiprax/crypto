@@ -1611,8 +1611,9 @@ export abstract class CryptoCore {
    * @param data - plaintext bytes (the empty `Uint8Array` is accepted and
    *   produces a valid authenticated ciphertext; only non-`Uint8Array`
    *   inputs are rejected). The caller's buffer is NOT mutated or scrubbed.
-   * @param password - encryption password (optional if a default passphrase
-   *   is configured)
+   * @param password - encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns the v1 ciphertext bytes
    * @throws CryptoError on invalid input, weak password, or an engine failure
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if
@@ -1636,15 +1637,7 @@ export abstract class CryptoCore {
     // neither confidentiality nor authenticity. There is no opt-out.
     assertGcmPlaintextLimit(data.length, 'DATA_TOO_LARGE_FOR_GCM');
 
-    // Use provided password or default passphrase.
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Validate password strength.
     if (!this.validatePassword(finalPassword)) {
@@ -1712,8 +1705,9 @@ export abstract class CryptoCore {
    * magic-collision recovery and the `KDF_PARAMS_OUT_OF_BOUNDS` re-throw).
    *
    * @param data - the ciphertext bytes. NOT mutated or scrubbed.
-   * @param password - decryption password (optional if a default passphrase
-   *   is configured)
+   * @param password - decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns the recovered plaintext bytes (caller owns the buffer)
    * @throws CryptoError on invalid input, wrong password, tampering, or an
    *   unsupported/mismatched format (all confidentiality-relevant failures
@@ -1735,15 +1729,7 @@ export abstract class CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase.
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     let key: Uint8Array | null = null;
     try {
@@ -1925,8 +1911,9 @@ export abstract class CryptoCore {
    * already maps engine failures to `CryptoError`).
    *
    * @param text - text to encrypt
-   * @param password - encryption password (optional if a default passphrase
-   *   is configured)
+   * @param password - encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns base64url-encoded v1 ciphertext string
    * @throws CryptoError on invalid input, weak/missing password, or failure
    */
@@ -1997,8 +1984,9 @@ export abstract class CryptoCore {
    * by {@link decryptBytes} (no padding/auth oracle).
    *
    * @param encryptedText - base64url-encoded ciphertext (v0 or v1)
-   * @param password - decryption password (optional if a default passphrase
-   *   is configured)
+   * @param password - decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns the decrypted text
    * @throws CryptoError on invalid input, wrong password, tampering, or an
    *   unsupported/mismatched format
@@ -2223,6 +2211,42 @@ export abstract class CryptoCore {
   }
 
   /**
+   * Decide which password a call uses. The only place where
+   * `defaultPassphrase` may stand in for the `password` argument: every method
+   * that takes an optional password calls this, and none reads
+   * `this.defaultPassphrase` itself.
+   *
+   * Only an absent argument (`undefined`) selects the default. Any other value
+   * is the caller's answer: `''`, `null`, `0`, `false` or another non-string is
+   * refused, never replaced by the held passphrase. Otherwise a service that
+   * forwards an empty form field would unlock data sealed under its own secret.
+   *
+   * The selected value is checked, not only the argument, because
+   * `skipPasswordValidation` lets a `defaultPassphrase` that is not a string
+   * past the constructor. Strength is not checked here; encrypt methods do that
+   * next, through {@link validatePassword}.
+   *
+   * @param password - the caller's `password` argument, exactly as received
+   * @returns the password to derive the key from (a non-empty string)
+   * @throws CryptoError `INVALID_INPUT` / `INVALID_PASSWORD` if the argument is
+   *   not a non-empty string, or is absent and no usable default is held. The
+   *   message never contains the value.
+   */
+  protected resolvePassword(password: unknown): string {
+    const resolved = password === undefined ? this.defaultPassphrase : password;
+    if (typeof resolved === 'string' && resolved !== '') {
+      return resolved;
+    }
+    throw new CryptoError(
+      password === undefined
+        ? 'Password is required. Either provide a password parameter or set a default passphrase in the constructor.'
+        : 'Password must be a non-empty string. If the constructor was given a default passphrase, omit the argument or pass undefined to use it.',
+      CryptoErrorType.INVALID_INPUT,
+      'INVALID_PASSWORD'
+    );
+  }
+
+  /**
    * Validate password strength.
    *
    * A password is accepted if EITHER:
@@ -2372,7 +2396,9 @@ export abstract class CryptoCore {
    *
    * @param data - plaintext bytes to seal (the empty array is accepted; the
    *   caller's buffer is not mutated or scrubbed)
-   * @param password - password (optional if a default passphrase is configured)
+   * @param password - password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @param meta - optional `{ filename?, mime? }`; stored confidentially
    * @returns the v2 container bytes
    * @throws CryptoError on invalid input (`INVALID_DATA`), a missing/weak
@@ -2394,14 +2420,7 @@ export abstract class CryptoCore {
       );
     }
 
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
     if (!this.validatePassword(finalPassword)) {
       throw new CryptoError(
         'Password does not meet security requirements',
@@ -2551,7 +2570,9 @@ export abstract class CryptoCore {
    * runs, so `decryptContainer` never accepts a non-container.
    *
    * @param container - the v2 container bytes
-   * @param password - password (optional if a default passphrase is configured)
+   * @param password - password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns `{ data, meta }` — the plaintext bytes and their
    *   `{ filename?, mime?, size }` metadata
    * @throws CryptoError on a non-container / foreign-version input (see
@@ -2572,14 +2593,7 @@ export abstract class CryptoCore {
       );
     }
 
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Pure, DoS-bounded structural parse. Throws a typed CryptoError (and
     // rejects any v0/v1 blob) BEFORE any Argon2id work — so a malformed or

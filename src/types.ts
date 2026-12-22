@@ -190,8 +190,16 @@ export interface CryptoManagerOptions {
   /** Custom AAD (Additional Authenticated Data) */
   aad?: string;
   /**
-   * Default passphrase to use when no password is provided to
-   * encryption/decryption methods.
+   * Default passphrase to use when the `password` argument of an
+   * encryption/decryption method is omitted or `undefined`.
+   *
+   * Any other argument is taken as the caller's password: `''`, `null` and
+   * non-strings are refused with `INVALID_PASSWORD` and never select this value.
+   *
+   * **Do not pass caller-supplied passwords to a manager that holds a
+   * default.** A missing JSON property arrives as `undefined`, which cannot be
+   * told apart from an omitted argument and selects the default. Use a second
+   * manager without a `defaultPassphrase` for those calls.
    *
    * **Memory-retention caveat (defence-in-depth gap).** The library stores
    * this value on the instance as `this.defaultPassphrase: string`. V8

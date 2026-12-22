@@ -946,7 +946,9 @@ export class CryptoManager extends CryptoCore {
    * @param text - Text to encrypt (the empty string `''` is accepted and
    *   produces a valid authenticated ciphertext; only `null` and `undefined`
    *   are rejected)
-   * @param password - Encryption password (optional if default passphrase is set)
+   * @param password - Encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns Base64url encoded encrypted data (v1 format)
    * @throws CryptoError if encryption fails
    */
@@ -959,15 +961,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Validate password strength
     if (!this.validatePassword(finalPassword)) {
@@ -1042,7 +1036,9 @@ export class CryptoManager extends CryptoCore {
   /**
    * Decrypt text with password (synchronous version)
    * @param encryptedText - Base64url encoded encrypted text (v0 or v1 format)
-   * @param password - Decryption password (optional if default passphrase is set)
+   * @param password - Decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @returns Decrypted text
    * @throws CryptoError if decryption fails
    */
@@ -1055,15 +1051,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     let key: Buffer | null = null;
     // Hoisted so the catch block can scrub the decrypted buffer if the
@@ -1248,7 +1236,9 @@ export class CryptoManager extends CryptoCore {
    *
    * @param inputPath - Input file path
    * @param outputPath - Output file path
-   * @param password - Encryption password (optional if default passphrase is set)
+   * @param password - Encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. Throws propagate and abort.
    * @throws CryptoError if encryption fails
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
@@ -1275,15 +1265,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Validate password strength
     if (!this.validatePassword(finalPassword)) {
@@ -1662,7 +1644,9 @@ export class CryptoManager extends CryptoCore {
    *
    * @param inputPath - Input file path
    * @param outputPath - Output file path
-   * @param password - Decryption password (optional if default passphrase is set)
+   * @param password - Decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. Throws propagate and abort.
    * @throws CryptoError if decryption fails
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
@@ -1689,15 +1673,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     let tempPath: string | null = null;
     let key: Buffer | null = null;
@@ -2163,7 +2139,9 @@ export class CryptoManager extends CryptoCore {
    *
    * @param inputPath - Input file path
    * @param outputPath - Output file path
-   * @param password - Encryption password (optional if default passphrase is set)
+   * @param password - Encryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. Throws propagate and abort.
    * @throws CryptoError if encryption fails
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
@@ -2190,15 +2168,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     // Validate password strength
     if (!this.validatePassword(finalPassword)) {
@@ -2461,7 +2431,9 @@ export class CryptoManager extends CryptoCore {
    *
    * @param inputPath - Input file path
    * @param outputPath - Output file path
-   * @param password - Decryption password (optional if default passphrase is set)
+   * @param password - Decryption password; omit it or pass `undefined` to use
+   *   the configured default passphrase (`''`, `null` and non-strings are
+   *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. Throws propagate and abort.
    * @throws CryptoError if decryption fails
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
@@ -2488,15 +2460,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Use provided password or default passphrase
-    const finalPassword = password || this.defaultPassphrase;
-    if (!finalPassword || typeof finalPassword !== 'string') {
-      throw new CryptoError(
-        'Password is required. Either provide a password parameter or set a default passphrase in the constructor.',
-        CryptoErrorType.INVALID_INPUT,
-        'INVALID_PASSWORD'
-      );
-    }
+    const finalPassword = this.resolvePassword(password);
 
     let tempPath: string | null = null;
     let inputFd: number | null = null;

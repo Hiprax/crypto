@@ -228,6 +228,21 @@ const encryptedWithCustom = await crypto.encryptText(
 );
 ```
 
+**Only an absent password selects the default.** Omit the argument, or pass `undefined`. Any other value is taken as the password you meant, and an unusable one (`''`, `null`, `0`, `false` or any other non-string) is refused with `CryptoError(INVALID_INPUT, 'INVALID_PASSWORD')`, before any key is derived or any file is written. This holds for every encrypt and decrypt method that takes a password.
+
+```typescript
+await crypto.decryptText(encrypted); // uses the default passphrase
+await crypto.decryptText(encrypted, undefined); // the same
+await crypto.decryptText(encrypted, ''); // throws INVALID_PASSWORD
+```
+
+> **Do not pass caller-supplied passwords to a manager that holds a default.** A missing value still arrives as `undefined`: for a request body without a `password` property, `crypto.decryptText(blob, body.password)` is the same call as `crypto.decryptText(blob)`, so it uses your passphrase and returns the plaintext. The library cannot tell the two apart. Use two managers: one with the `defaultPassphrase` for your own data, and one without it for passwords that come from outside, which refuses a missing password as well as an empty one.
+
+**Upgrading from v1.9.1 or earlier.** Those versions silently used the default passphrase for an explicit `''`, `null` or other falsy value.
+
+- If you passed one to mean "use the default", omit the argument. Where another argument follows the password (`progress` in the four file methods, `meta` in `encryptContainer`), pass `undefined` in its place: `crypto.encryptFile(input, output, undefined, onProgress)`.
+- Data encrypted that way was sealed under the default passphrase, not under an empty password. It still decrypts when you omit the argument.
+
 > **Memory-retention caveat.** Configuring `defaultPassphrase` keeps the password resident as a regular V8 string for the full lifetime of the `CryptoManager` instance — and beyond, until V8's garbage collector reclaims any internal copies the engine made along the way (interning, deopt paths, etc.). The library cannot scrub V8 strings; `secureClear` only zero-fills `Buffer`-backed allocations. For long-lived processes that handle sensitive data, **prefer passing the password explicitly to each encrypt/decrypt call**: that bounds the password's V8-string lifetime to the call frame instead of the manager. The convenience of `defaultPassphrase` is appropriate for short-lived scripts, CLI tools, or scopes where the password's residency in process memory is not part of your threat model. See the [Threat Model](#-threat-model) section below for the broader memory-hygiene picture.
 
 ### File Encryption
@@ -339,7 +354,7 @@ const crypto = new CryptoManager(options?: CryptoManagerOptions);
 - `timeCost` (number): Argon2 time cost (default: 3)
 - `parallelism` (number): Argon2 parallelism (default: 1)
 - `aad` (string): Custom Additional Authenticated Data (default: 'secure-crypto-tool-v2')
-- `defaultPassphrase` (string): Default passphrase to use when no password is provided to encryption/decryption methods
+- `defaultPassphrase` (string): Default passphrase to use when the `password` argument of an encryption/decryption method is omitted or `undefined`. Any other unusable value (`''`, `null`, a non-string) is refused with `INVALID_PASSWORD` and never selects it. A manager that holds one must not receive caller-supplied passwords; see [Using Default Passphrase](#using-default-passphrase).
 - `legacyMode` (`'auto' | 'strict' | 'reject'`): How to handle legacy (pre-v1) ciphertexts during decryption — `'auto'` (default) accepts them, `'strict'` rejects with `LEGACY_FORMAT_REJECTED`, `'reject'` rejects with `UNSUPPORTED_FORMAT`. New ciphertexts are always produced in v1 format. See [Ciphertext Format](#ciphertext-format-v1).
 - `pbkdf2Iterations` (number): PBKDF2 iteration count for sync key derivation (default: **600000** — matches OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256). The chosen value is embedded in every v1 ciphertext header produced by sync paths so it travels with the ciphertext and decryption remains correct even if you change the default later. Must be a positive integer.
 - `legacyPbkdf2Iterations` (number): PBKDF2 iteration count assumed when decrypting **legacy v0** sync ciphertexts (those produced before the versioned ciphertext format and which carry no embedded iteration count). Default: 100000 — the value baked into every v0 sync ciphertext produced by versions of this library prior to 0.11.0. Override only if you have legacy data that was produced with a non-default iteration count. Has no effect on v1 ciphertexts.
@@ -366,9 +381,11 @@ The `memoryCost >= 8 * parallelism` floor is RFC 9106 §3.1 and is checked on th
 
 #### Methods
 
+In every encrypt/decrypt method below that takes a `password`, omitting it (or passing `undefined`) selects the `defaultPassphrase`, if the manager holds one. Without one, or with an explicit `''`, `null` or non-string, the call fails with `INVALID_PASSWORD`. See [Using Default Passphrase](#using-default-passphrase).
+
 ##### `encryptText(text: string, password?: string): Promise<string>`
 
-Encrypts text with a password using Argon2id key derivation. If no password is provided and a default passphrase is set, the default passphrase will be used.
+Encrypts text with a password using Argon2id key derivation. If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used.
 
 ```typescript
 const encrypted = await crypto.encryptText(
@@ -384,7 +401,7 @@ const encrypted = await crypto.encryptText('Hello World');
 
 ##### `decryptText(encryptedText: string, password?: string): Promise<string>`
 
-Decrypts text with a password. If no password is provided and a default passphrase is set, the default passphrase will be used.
+Decrypts text with a password. If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used.
 
 ```typescript
 const decrypted = await crypto.decryptText(encrypted, 'MySecureP@ssw0rd123!');
@@ -442,7 +459,7 @@ const decrypted = crypto.decryptTextSync(encrypted);
 
 ##### `encryptFile(inputPath: string, outputPath: string, password?: string, progress?: ProgressCallback): Promise<void>`
 
-Encrypts a file with a password. Uses streaming, so peak memory is bounded by the stream's high-water mark regardless of input size. Output is written to a sibling temp file (`${outputPath}.<random>.tmp`) and atomically renamed to `outputPath` only on full success — readers of `outputPath` therefore never observe a half-written ciphertext, and any pre-existing file at `outputPath` is preserved if encryption errors out. If no password is provided and a default passphrase is set, the default passphrase will be used. Automatically creates the output directory if it doesn't exist. The optional `progress` callback receives `(bytesProcessed, totalBytes)` events — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops) for the contract.
+Encrypts a file with a password. Uses streaming, so peak memory is bounded by the stream's high-water mark regardless of input size. Output is written to a sibling temp file (`${outputPath}.<random>.tmp`) and atomically renamed to `outputPath` only on full success — readers of `outputPath` therefore never observe a half-written ciphertext, and any pre-existing file at `outputPath` is preserved if encryption errors out. If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used. Automatically creates the output directory if it doesn't exist. The optional `progress` callback receives `(bytesProcessed, totalBytes)` events — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops) for the contract.
 
 ```typescript
 await crypto.encryptFile('input.txt', 'output.enc', 'MySecureP@ssw0rd123!');
@@ -465,7 +482,7 @@ await crypto.encryptFile(
 
 ##### `decryptFile(inputPath: string, outputPath: string, password?: string, progress?: ProgressCallback): Promise<void>`
 
-Decrypts a file with a password. **Streams** the ciphertext through `crypto.createDecipheriv()` so the full ciphertext never sits in memory at once — multi-GiB ciphertexts decrypt with bounded memory. Output is written to a sibling temp file and atomically renamed to `outputPath` only after `decipher.final()` validates the GCM auth tag. Both v0 (legacy, no header) and v1 (preferred, 22-byte header) ciphertext layouts are supported (subject to the constructor's `legacyMode` for v0). If no password is provided and a default passphrase is set, the default passphrase will be used. Automatically creates the output directory if it doesn't exist. The optional `progress` callback receives `(bytesProcessed, totalBytes)` events where both values are denominated in input ciphertext bytes — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops).
+Decrypts a file with a password. **Streams** the ciphertext through `crypto.createDecipheriv()` so the full ciphertext never sits in memory at once — multi-GiB ciphertexts decrypt with bounded memory. Output is written to a sibling temp file and atomically renamed to `outputPath` only after `decipher.final()` validates the GCM auth tag. Both v0 (legacy, no header) and v1 (preferred, 22-byte header) ciphertext layouts are supported (subject to the constructor's `legacyMode` for v0). If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used. Automatically creates the output directory if it doesn't exist. The optional `progress` callback receives `(bytesProcessed, totalBytes)` events where both values are denominated in input ciphertext bytes — see [Progress callbacks for file ops](#progress-callbacks-for-file-ops).
 
 ```typescript
 await crypto.decryptFile('output.enc', 'decrypted.txt', 'MySecureP@ssw0rd123!');
@@ -1882,6 +1899,12 @@ together do they stop one query from testing k candidates.
    because changing it makes every existing ciphertext fail with
    `DECRYPTION_FAILED`; for data already sealed under the default, keep a
    manager with the old value for reading and re-encrypt.
+
+Use the manager that holds the passphrase only for input that is meant to be
+opened with it. If the same service also accepts passwords from its callers,
+give those calls a second manager without a `defaultPassphrase`: a missing
+password arrives as `undefined` and would select the held one (see
+[Using Default Passphrase](#using-default-passphrase)).
 
 On Node, items 1, 2, 3 and 6 together look like this; items 4 and 5 live in your
 application, not in the manager:

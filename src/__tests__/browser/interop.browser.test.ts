@@ -31,6 +31,8 @@
  *      password, a bit flipped in any of the three GCM ciphertext segments, a
  *      structurally invalid header, and a foreign `aad`. This is the only place
  *      the container's portability is proven outside a Node process.
+ *   7. A manager holding a `defaultPassphrase` refuses an explicit `''` or `null`
+ *      password instead of silently using the held one, on all six methods.
  *
  * Unlike the Node suite, this one does NOT gate on Argon2id availability: the
  * browser IS the target runtime, so if hash-wasm cannot derive here that is a
@@ -494,6 +496,47 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
 
       // A buffer with no HPCR magic is treated as a legacy (v0) ciphertext.
       expect(cm.inspectHeader(new Uint8Array(64))).toBeNull();
+    });
+  });
+
+  describe('password argument on a manager that holds a defaultPassphrase', () => {
+    const holding = new CryptoManager({
+      ...LOW_COST,
+      defaultPassphrase: PASSWORD,
+    });
+    const bytes = utf8Encode('sealed under the held passphrase');
+
+    it('refuses an explicit empty or null password on all six methods, and opens the same data when it is omitted', async () => {
+      const text = await holding.encryptText('sealed text');
+      const sealed = await holding.encryptBytes(bytes);
+      const container = await holding.encryptContainer(bytes);
+
+      for (const unusable of ['', null as unknown as string]) {
+        const attempts: Record<string, () => Promise<unknown>> = {
+          encryptText: () => holding.encryptText('x', unusable),
+          decryptText: () => holding.decryptText(text, unusable),
+          encryptBytes: () => holding.encryptBytes(bytes, unusable),
+          decryptBytes: () => holding.decryptBytes(sealed, unusable),
+          encryptContainer: () => holding.encryptContainer(bytes, unusable),
+          decryptContainer: () => holding.decryptContainer(container, unusable),
+        };
+        for (const [method, attempt] of Object.entries(attempts)) {
+          const outcome = await attempt().then(
+            () => 'resolved',
+            (error: unknown) => error
+          );
+          expect(outcome, method).toBeInstanceOf(CryptoError);
+          expect(outcome, method).toMatchObject({
+            type: CryptoErrorType.INVALID_INPUT,
+            code: 'INVALID_PASSWORD',
+          });
+        }
+      }
+
+      expect(await holding.decryptText(text)).toBe('sealed text');
+      expect(bytesEqual(await holding.decryptBytes(sealed), bytes)).toBe(true);
+      const opened = await holding.decryptContainer(container);
+      expect(bytesEqual(opened.data, bytes)).toBe(true);
     });
   });
 

@@ -14,6 +14,15 @@
   manual run no longer takes a tag; it is started on the tag itself and rehearses by default. The new
   "Release integrity" section of `SECURITY.md` describes the model and the settings the maintainer must
   apply. The compiled code and the library's behaviour do not change.
+- **The CI and CodeQL workflows no longer trust movable action tags, and the Codecov token is kept away
+  from dependency code** (`.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, `SECURITY.md`,
+  `codecov.yml`, `src/__tests__/workflow-hardening.test.ts`). Every action is pinned to a commit SHA, and
+  no checkout leaves its credential on disk. The coverage report is now sent by a separate
+  `coverage-upload` job that installs no package; before, the token was handed to the job that had already
+  run `npm ci`. That job starts only when every leg of the test matrix has passed, so a failed leg now
+  means no report on Codecov. `actions/cache` moves from v4 to v5, which ends GitHub's Node.js 20
+  deprecation warning. Two comments that gave the branch-coverage threshold as 87 now say 88. Triggers,
+  the test matrix and the names of the existing checks do not change.
 
 ## [1.9.1] - 2026-09-28
 

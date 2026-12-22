@@ -7,6 +7,12 @@
  * publish identity, or from swapping a commit SHA back to a movable tag. This
  * suite pins the design described in SECURITY.md "Release integrity".
  *
+ * `ci.yml` and `codeql.yml` cannot publish, but they run third-party code on
+ * every push. For them the suite pins what limits a compromised dependency or
+ * action: no movable action tag, no credential left on disk, and no stored
+ * secret in a job that installs packages. It also pins the job names, because
+ * the branch rules of the repository require checks by exactly those names.
+ *
  * Two kinds of check, because each misses what the other sees:
  *
  *   1. STRUCTURE. The parsed YAML is inspected for who holds which permission,
@@ -30,6 +36,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -38,6 +45,7 @@ import path from 'node:path';
 import { parse } from 'yaml';
 
 const REPO_ROOT = process.cwd();
+const WORKFLOW_DIR = path.join(REPO_ROOT, '.github', 'workflows');
 const TEST_DIR = mkdtempSync(path.join(os.tmpdir(), 'hiprax-crypto-workflow-'));
 const ON_LINUX = process.platform === 'linux';
 
@@ -47,6 +55,7 @@ afterAll(() => {
 
 type Step = {
   name: string;
+  if: string;
   uses: string;
   run: string;
   with: Record<string, unknown>;
@@ -57,17 +66,26 @@ type Step = {
 
 type Job = {
   id: string;
+  name: string;
   if: string;
   needs: string[];
   permissions: unknown;
   environment: unknown;
   defaults: unknown;
+  matrix: Record<string, unknown>;
   steps: Step[];
+  /** Every key the job declares, whatever its value. */
+  keys: string[];
+  /** The whole job as text, for checks on what no part of it may mention. */
+  source: string;
 };
 
 type Workflow = {
   /** The file without its comments, for checks on what must not appear. */
   effective: string;
+  /** Everything that applies to all jobs, as text. */
+  outsideJobs: string;
+  triggers: string[];
   permissions: unknown;
   dispatchInputs: Record<string, Record<string, unknown>>;
   concurrency: Record<string, unknown>;
@@ -102,16 +120,15 @@ const commandsOf = (text: string): string =>
  * instead of as the assertion that names what the workflow lacks.
  */
 const loadWorkflow = (file: string): Workflow => {
-  const raw = readFileSync(
-    path.join(REPO_ROOT, '.github', 'workflows', file),
-    'utf8'
-  );
+  const raw = readFileSync(path.join(WORKFLOW_DIR, file), 'utf8');
   const doc = asRecord(parse(raw));
   const inputs = asRecord(
     asRecord(asRecord(doc['on'])['workflow_dispatch'])['inputs']
   );
   return {
     effective: commandsOf(raw),
+    outsideJobs: JSON.stringify({ ...doc, jobs: undefined }),
+    triggers: Object.keys(asRecord(doc['on'])),
     permissions: doc['permissions'],
     dispatchInputs: Object.fromEntries(
       Object.entries(inputs).map(([name, value]) => [name, asRecord(value)])
@@ -122,15 +139,20 @@ const loadWorkflow = (file: string): Workflow => {
       const job = asRecord(value);
       return {
         id,
+        name: asText(job['name']),
         if: asText(job['if']),
         needs: asList(job['needs']).map(String),
         permissions: job['permissions'],
         environment: job['environment'],
         defaults: job['defaults'],
+        matrix: asRecord(asRecord(job['strategy'])['matrix']),
+        keys: Object.keys(job),
+        source: JSON.stringify(job),
         steps: asList(job['steps'])
           .map(asRecord)
           .map(step => ({
             name: asText(step['name']),
+            if: asText(step['if']),
             uses: asText(step['uses']),
             run: asText(step['run']),
             with: asRecord(step['with']),
@@ -143,24 +165,342 @@ const loadWorkflow = (file: string): Workflow => {
 };
 
 const EMPTY_JOB: Omit<Job, 'id'> = {
+  name: '',
   if: '',
   needs: [],
   permissions: undefined,
   environment: undefined,
   defaults: undefined,
+  matrix: {},
   steps: [],
+  keys: [],
+  source: '',
 };
+
+const findJob = (workflow: Workflow, id: string): Job =>
+  workflow.jobs.find(job => job.id === id) ?? { id, ...EMPTY_JOB };
+
+const stepsOf = (workflow: Workflow): Step[] =>
+  workflow.jobs.flatMap(job => job.steps);
 
 const shellOf = (job: Job): string =>
   job.steps.map(step => commandsOf(step.run)).join('\n');
 
 const INSTALLS_PACKAGES = /\bnpm\s+(?:ci|i|install|add|exec|x)\b|\bnpx\b/;
 
+/** Folds a multi-line expression, so its layout is not part of the contract. */
+const oneLine = (expression: string): string =>
+  expression.replace(/\s+/g, ' ').trim();
+
+/** The names GitHub reports for a job: one check per matrix combination. */
+const checkNames = (job: Job): string[] => {
+  const { include, ...axes } = job.matrix;
+  const combinations = Object.entries(axes).reduce<Record<string, unknown>[]>(
+    (all, [axis, values]) =>
+      all.flatMap(one =>
+        asList(values).map(value => ({ ...one, [axis]: value }))
+      ),
+    [{}]
+  );
+  const legs = include === undefined ? combinations : asList(include);
+  return legs.map(leg =>
+    job.name.replace(/\$\{\{ matrix\.(\w+) \}\}/g, (_match, key: string) =>
+      String(asRecord(leg)[key])
+    )
+  );
+};
+
+const expectEveryActionPinned = (workflow: Workflow): void => {
+  const uses = stepsOf(workflow)
+    .map(step => step.uses)
+    .filter(Boolean);
+  expect(uses.length).toBeGreaterThan(0);
+  for (const value of uses) {
+    expect(value).toMatch(/^[^@]+@[0-9a-f]{40}$/);
+  }
+  // Counting the lines too catches a `uses:` this suite does not model, such
+  // as a reusable workflow called by a whole job.
+  const usesLines = workflow.effective
+    .split('\n')
+    .filter(line => /^\s*(?:- )?uses:/.test(line));
+  expect(usesLines).toHaveLength(uses.length);
+  for (const line of usesLines) {
+    expect(line).toMatch(/@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);
+  }
+};
+
+const expectNoCheckoutCredentialOnDisk = (workflow: Workflow): void => {
+  const checkouts = stepsOf(workflow).filter(step =>
+    step.uses.startsWith('actions/checkout')
+  );
+  expect(checkouts.length).toBeGreaterThan(0);
+  for (const step of checkouts) {
+    expect(step.with['persist-credentials']).toBe(false);
+  }
+};
+
+describe('every workflow', () => {
+  const FILES = ['ci.yml', 'codeql.yml', 'release.yml'];
+  const all = FILES.map(file => ({ file, workflow: loadWorkflow(file) }));
+
+  it('is covered by this suite, so a new workflow file cannot arrive unreviewed', () => {
+    const files = readdirSync(WORKFLOW_DIR).filter(name =>
+      /\.ya?ml$/.test(name)
+    );
+    expect(files.sort()).toEqual(FILES);
+    for (const { workflow } of all) {
+      expect(stepsOf(workflow).length).toBeGreaterThan(0);
+    }
+  });
+
+  it('never runs code from a pull request with the rights of the base repository', () => {
+    for (const { workflow } of all) {
+      expect(workflow.triggers.length).toBeGreaterThan(0);
+      expect(workflow.triggers).not.toContain('pull_request_target');
+      expect(workflow.triggers).not.toContain('workflow_run');
+    }
+  });
+
+  it('expands no expression inside a shell script', () => {
+    const scripts = all
+      .flatMap(({ workflow }) => stepsOf(workflow))
+      .map(step => step.run)
+      .filter(Boolean);
+    expect(scripts.length).toBeGreaterThan(0);
+    expect(scripts.filter(script => script.includes('${{'))).toEqual([]);
+  });
+
+  it('hands a stored secret to the coverage-upload job of ci.yml and to nothing else', () => {
+    // Any mention of the secrets context counts, however it is spelled: naming
+    // one secret and passing on the whole object both hand over the value.
+    const holders = all.flatMap(({ file, workflow }) =>
+      workflow.jobs
+        .filter(job => /\bsecrets\b/.test(job.source))
+        .map(job => `${file}: ${job.id}`)
+    );
+    expect(holders).toEqual(['ci.yml: coverage-upload']);
+    for (const { workflow } of all) {
+      expect(workflow.outsideJobs).not.toMatch(/\bsecrets\b/);
+    }
+  });
+
+  it('tolerates no failing step or job', () => {
+    for (const { workflow } of all) {
+      expect(workflow.effective).not.toMatch(/continue-on-error/);
+    }
+  });
+});
+
+describe('ci.yml', () => {
+  const workflow = loadWorkflow('ci.yml');
+  const jobNamed = (id: string): Job => findJob(workflow, id);
+  const isAction = (step: Step, action: string): boolean =>
+    step.uses.startsWith(`${action}@`);
+
+  it('pins every action to a full commit SHA and names its version beside it', () => {
+    expectEveryActionPinned(workflow);
+  });
+
+  it('leaves no checkout credential on disk', () => {
+    expectNoCheckoutCredentialOnDisk(workflow);
+  });
+
+  it('can only read the repository, in every job', () => {
+    expect(workflow.permissions).toEqual({ contents: 'read' });
+    expect(workflow.jobs.filter(job => job.permissions !== undefined)).toEqual(
+      []
+    );
+  });
+
+  it('keeps the Codecov token out of every job that installs packages', () => {
+    const installers = workflow.jobs.filter(job =>
+      INSTALLS_PACKAGES.test(shellOf(job))
+    );
+    expect(installers.map(job => job.id).sort()).toEqual([
+      'browser-tests',
+      'test',
+    ]);
+    expect(
+      installers
+        .filter(job => /\bsecrets\b/.test(job.source))
+        .map(job => job.id)
+    ).toEqual([]);
+    expect(
+      workflow.jobs
+        .filter(job => job.source.includes('secrets.CODECOV_TOKEN'))
+        .map(job => job.id)
+    ).toEqual(['coverage-upload']);
+  });
+
+  it('runs a third-party action in the coverage-upload job only', () => {
+    expect(
+      workflow.jobs
+        .filter(job =>
+          job.steps.some(
+            step => step.uses !== '' && !step.uses.startsWith('actions/')
+          )
+        )
+        .map(job => job.id)
+    ).toEqual(['coverage-upload']);
+  });
+
+  it('uploads coverage in a job of its own that runs no script and follows a green test job', () => {
+    const upload = jobNamed('coverage-upload');
+    expect(upload.needs).toEqual(['test']);
+    // In this order: a checkout empties the workspace, so it would delete a
+    // report that was downloaded before it.
+    expect(upload.steps.map(step => step.uses.split('@')[0])).toEqual([
+      'actions/checkout',
+      'actions/download-artifact',
+      'codecov/codecov-action',
+    ]);
+    expect(shellOf(upload).trim()).toBe('');
+    expect(upload.steps.filter(step => step.keys.includes('if'))).toEqual([]);
+  });
+
+  it('skips the upload on a pull request from a fork, and on nothing else', () => {
+    // The whole condition, so that no status function can replace the implicit
+    // success() that makes `needs: test` mean "after the tests passed".
+    expect(oneLine(jobNamed('coverage-upload').if)).toBe(
+      "github.event_name != 'pull_request' || " +
+        'github.event.pull_request.head.repo.full_name == github.repository'
+    );
+  });
+
+  it('hands the report of the one leg that measures coverage to the upload job', () => {
+    const test = jobNamed('test');
+    const measuredAt = test.steps.findIndex(step =>
+      /npm test -- --coverage/.test(step.run)
+    );
+    const savedAt = test.steps.findIndex(step =>
+      isAction(step, 'actions/upload-artifact')
+    );
+    const auditedAt = test.steps.findIndex(step => /npm audit/.test(step.run));
+    expect(measuredAt).toBeGreaterThanOrEqual(0);
+    expect(savedAt).toBeGreaterThan(measuredAt);
+    // The audit stays last, so an advisory cannot hide a failing test.
+    expect(auditedAt).toBeGreaterThan(savedAt);
+    expect(auditedAt).toBe(test.steps.length - 1);
+
+    const onCoverageLeg = "matrix.os == 'ubuntu-latest' && matrix.node == 22";
+    expect(oneLine(test.steps[measuredAt]?.if ?? '')).toBe(onCoverageLeg);
+    expect(oneLine(test.steps[savedAt]?.if ?? '')).toBe(onCoverageLeg);
+    expect(asList(test.matrix['os'])).toContain('ubuntu-latest');
+    expect(asList(test.matrix['node'])).toContain(22);
+
+    const saved = test.steps[savedAt]?.with ?? {};
+    expect(saved['name']).toBe('coverage-lcov');
+    expect(saved['path']).toBe('coverage/lcov.info');
+    expect(saved['if-no-files-found']).toBe('error');
+    // Without this, running the leg again could fail on the existing artifact.
+    expect(saved['overwrite']).toBe(true);
+
+    // A single uploaded file sits at the root of its artifact, so the
+    // directory has to be named again on the way back.
+    const [, download, codecov] = jobNamed('coverage-upload').steps;
+    expect(download?.with).toEqual({ name: 'coverage-lcov', path: 'coverage' });
+    expect(codecov?.with['files']).toBe('./coverage/lcov.info');
+    expect(codecov?.with['disable_search']).toBe(true);
+    expect(codecov?.with['fail_ci_if_error']).toBe(false);
+  });
+
+  it('runs on pull requests, and lets no condition skip a required check', () => {
+    // GitHub counts a skipped required check as passed.
+    expect(workflow.triggers.sort()).toEqual(['pull_request', 'push']);
+    for (const id of ['test', 'browser-tests']) {
+      expect(jobNamed(id).steps.length).toBeGreaterThan(0);
+      expect(jobNamed(id).keys).not.toContain('if');
+      expect(jobNamed(id).keys).not.toContain('needs');
+    }
+    // Only the two forms of the test run, and saving the report of one of
+    // them, are conditional.
+    const conditional = [
+      ...jobNamed('test').steps,
+      ...jobNamed('browser-tests').steps,
+    ]
+      .filter(step => step.keys.includes('if'))
+      .map(step => `${step.name}: ${oneLine(step.if)}`);
+    expect(conditional).toEqual([
+      "Test (with coverage): matrix.os == 'ubuntu-latest' && matrix.node == 22",
+      "Test: matrix.os != 'ubuntu-latest' || matrix.node != 22",
+      "Save the coverage report: matrix.os == 'ubuntu-latest' && matrix.node == 22",
+    ]);
+  });
+
+  it('reports the exact check names the branch rules require', () => {
+    expect(jobNamed('test').name).toBe(
+      'Test (${{ matrix.os }}, Node ${{ matrix.node }})'
+    );
+    expect(jobNamed('browser-tests').name).toBe(
+      'Browser tests (real Chromium)'
+    );
+    // The names as the branch rules know them. A leg that left the matrix
+    // would leave its required check pending on every pull request.
+    expect(jobNamed('test').matrix).not.toHaveProperty('exclude');
+    expect(checkNames(jobNamed('test'))).toEqual(
+      expect.arrayContaining([
+        'Test (ubuntu-latest, Node 22)',
+        'Test (ubuntu-latest, Node 24)',
+        'Test (windows-latest, Node 22)',
+        'Test (windows-latest, Node 24)',
+      ])
+    );
+  });
+});
+
+describe('codeql.yml', () => {
+  const workflow = loadWorkflow('codeql.yml');
+  const analyze = findJob(workflow, 'analyze');
+
+  it('pins every action to a full commit SHA and names its version beside it', () => {
+    expectEveryActionPinned(workflow);
+  });
+
+  it('runs both halves of the analysis from the same CodeQL release', () => {
+    const release = (action: string): string[] =>
+      analyze.steps
+        .filter(step => step.uses.startsWith(`github/codeql-action/${action}@`))
+        .map(step => step.uses.split('@')[1] ?? '');
+    expect(release('init')).toHaveLength(1);
+    expect(release('analyze')).toEqual(release('init'));
+  });
+
+  it('leaves no checkout credential on disk', () => {
+    expectNoCheckoutCredentialOnDisk(workflow);
+  });
+
+  it('writes nothing but its own scan results, and holds no stored secret', () => {
+    expect(workflow.permissions).toEqual({ contents: 'read' });
+    expect(workflow.jobs.map(job => job.id)).toEqual(['analyze']);
+    const writes = Object.entries(asRecord(analyze.permissions))
+      .filter(([, access]) => access !== 'read')
+      .map(([scope, access]) => `${scope}: ${String(access)}`);
+    expect(writes).toEqual(['security-events: write']);
+    expect(workflow.effective).not.toMatch(/\bsecrets\b/);
+  });
+
+  it('runs on pull requests, and lets no condition skip the required check', () => {
+    expect(workflow.triggers.sort()).toEqual([
+      'pull_request',
+      'push',
+      'schedule',
+    ]);
+    expect(analyze.steps.length).toBeGreaterThan(0);
+    expect(analyze.keys).not.toContain('if');
+    expect(analyze.keys).not.toContain('needs');
+    expect(analyze.steps.filter(step => step.keys.includes('if'))).toEqual([]);
+  });
+
+  it('reports the exact check name the branch rules require', () => {
+    expect(analyze.name).toBe('Analyze (${{ matrix.language }})');
+    expect(checkNames(analyze)).toEqual(['Analyze (javascript-typescript)']);
+  });
+});
+
 describe('release.yml', () => {
   const workflow = loadWorkflow('release.yml');
-  const steps = workflow.jobs.flatMap(job => job.steps);
-  const jobNamed = (id: string): Job =>
-    workflow.jobs.find(job => job.id === id) ?? { id, ...EMPTY_JOB };
+  const steps = stepsOf(workflow);
+  const jobNamed = (id: string): Job => findJob(workflow, id);
 
   describe('who may do what', () => {
     it('grants nothing at the workflow level, so a new job starts with no rights', () => {
@@ -367,18 +707,7 @@ describe('release.yml', () => {
 
   describe('supply-chain hygiene', () => {
     it('pins every action to a full commit SHA and names its version beside it', () => {
-      const uses = steps.map(step => step.uses).filter(Boolean);
-      expect(uses.length).toBeGreaterThan(0);
-      for (const value of uses) {
-        expect(value).toMatch(/^[^@]+@[0-9a-f]{40}$/);
-      }
-      const usesLines = workflow.effective
-        .split('\n')
-        .filter(line => /^\s*(?:- )?uses:/.test(line));
-      expect(usesLines).toHaveLength(uses.length);
-      for (const line of usesLines) {
-        expect(line).toMatch(/@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);
-      }
+      expectEveryActionPinned(workflow);
     });
 
     it('uses first-party actions only, and no release action at all', () => {
@@ -397,13 +726,7 @@ describe('release.yml', () => {
     });
 
     it('leaves no checkout credential on disk', () => {
-      const checkouts = steps.filter(step =>
-        step.uses.startsWith('actions/checkout')
-      );
-      expect(checkouts.length).toBeGreaterThan(0);
-      for (const step of checkouts) {
-        expect(step.with['persist-credentials']).toBe(false);
-      }
+      expectNoCheckoutCredentialOnDisk(workflow);
     });
 
     it('restores no dependency cache, which another workflow could have poisoned', () => {

@@ -397,11 +397,15 @@ never runs beside the identity that can publish.
   if the attestation cannot be produced. You can check the registry signatures
   and attestations of what you installed with `npm audit signatures`.
 - **Every action in this workflow is pinned to a commit SHA**, and only first-party `actions/*`
-  are used.
+  are used. The CI and CodeQL workflows are pinned in the same way. The one stored
+  secret they use, the Codecov upload token, is held by a job that installs no
+  package.
 - `src/__tests__/workflow-hardening.test.ts` pins these properties, so a change
   that weakens one of them fails the test suite.
 
-**What this does not cover.** The TypeScript compiler runs in both builds, so a
+**What this does not cover.** The Codecov action in CI downloads its
+command-line tool on every run and checks its signature; the pin does not cover
+that tool. The TypeScript compiler runs in both builds, so a
 compromised `typescript` would alter both in the same way and the comparison
 would not notice. GitHub's runners, GitHub's own actions and the npm registry
 are trusted. The approval and the trusted publisher are settings outside this

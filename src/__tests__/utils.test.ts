@@ -1451,19 +1451,19 @@ describe('Utils', () => {
 
   describe('validatePath - null bytes and control chars (Task 11/32)', () => {
     it('should reject path containing a literal null byte', () => {
-      const result = validatePath('foo bar.txt');
+      const result = validatePath('foo\u0000bar.txt');
       expect(result.isValid).toBe(false);
       expect(result.error).toBe('File path contains a null byte');
     });
 
     it('should reject path with null byte at the end', () => {
-      const result = validatePath('file.txt ');
+      const result = validatePath('file.txt\u0000');
       expect(result.isValid).toBe(false);
       expect(result.error).toBe('File path contains a null byte');
     });
 
     it('should reject path with null byte at the start', () => {
-      const result = validatePath(' file.txt');
+      const result = validatePath('\u0000file.txt');
       expect(result.isValid).toBe(false);
       expect(result.error).toBe('File path contains a null byte');
     });
@@ -1664,7 +1664,7 @@ describe('Utils', () => {
 
     it('should reject when allowedRoot itself contains a null byte', () => {
       const result = validatePath('file.txt', {
-        allowedRoot: 'good root',
+        allowedRoot: 'good\u0000root',
       });
       expect(result.isValid).toBe(false);
       expect(result.error).toBe('allowedRoot contains invalid characters');
@@ -1702,7 +1702,7 @@ describe('Utils', () => {
 
     it('should reject control-character paths even when allowedRoot is provided', () => {
       const root = path.resolve(tempDir, 'project');
-      const result = validatePath('foo bar.txt', { allowedRoot: root });
+      const result = validatePath('foo\u0000bar.txt', { allowedRoot: root });
       expect(result.isValid).toBe(false);
       // The null-byte / control-char check fires before allowedRoot.
       expect(result.error).toBe('File path contains a null byte');
@@ -1932,6 +1932,24 @@ describe('Utils', () => {
 
       const withExtension = sanitizeFilename(`${ASTRAL.repeat(300)}.txt`);
       expect(withExtension).toBe(`${ASTRAL.repeat(125)}.txt`);
+    });
+
+    it('cuts between characters at both ends of the surrogate range, and keeps all 255 of the one-unit characters beside it', () => {
+      for (const firstOrLast of ['\u{10000}', '\u{10ffff}']) {
+        expect(sanitizeFilename(firstOrLast.repeat(300))).toBe(
+          firstOrLast.repeat(127)
+        );
+      }
+      // Here the limit falls behind a whole character, which stays.
+      expect(sanitizeFilename(`a${'\u{10000}'.repeat(300)}`)).toBe(
+        `a${'\u{10000}'.repeat(127)}`
+      );
+      // Next to the surrogates, and one unit each.
+      for (const neighbour of ['\ud7ff', '\ue000']) {
+        expect(sanitizeFilename(neighbour.repeat(300))).toBe(
+          neighbour.repeat(255)
+        );
+      }
     });
 
     it('uses the full length when the cut falls between two characters', () => {

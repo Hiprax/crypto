@@ -24,6 +24,12 @@
  */
 import { jest } from '@jest/globals';
 
+// The first import of the library compiles it. It happens here and not inside a
+// test, so that the compile time does not count against the time limit of that
+// test. The registry is reset before every test that relies on a module mock, so
+// each of those still loads a fresh copy.
+await import('../engine.web');
+
 const SALT = new Uint8Array(32);
 const PARAMS = {
   memoryCost: 4096,

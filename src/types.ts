@@ -1,5 +1,5 @@
 /**
- * Behaviour when a ciphertext is missing the v1 magic header
+ * Behaviour when a ciphertext is missing the magic header
  * (i.e. it is in the legacy v0 format produced by versions prior
  * to the introduction of the versioned ciphertext format).
  *

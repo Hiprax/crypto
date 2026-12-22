@@ -44,6 +44,13 @@ import {
 } from '@jest/globals';
 import { bytesToHex } from '../codec';
 
+// The first import of the library compiles it. It happens here and not inside a
+// test, so that the compile time does not count against the time limit of that
+// test. The registry is reset before every test that relies on a module mock, so
+// each of those still loads a fresh copy.
+await import('../engine.node');
+await import('../crypto-manager.browser');
+
 // ----------------------------------------------------------------------------
 // Argon2id known-answer vector — byte-identical to the tuple pinned in
 // engine-web.test.ts / engine-node.test.ts / argon2-provider-parity.test.ts.

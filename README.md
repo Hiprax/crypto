@@ -1433,7 +1433,7 @@ This is the format every text, bytes and file method writes, async or sync, unle
 
 | Offset | Length | Field        | Meaning                                                        |
 | ------ | ------ | ------------ | -------------------------------------------------------------- |
-| 0      | 4      | `magic`      | ASCII `"HPCR"` — identifies a v1 ciphertext                    |
+| 0      | 4      | `magic`      | ASCII `"HPCR"`, also in v2 and v3; `version` tells them apart  |
 | 4      | 1      | `version`    | `0x01`                                                         |
 | 5      | 1      | `kdf-id`     | `0x00` = Argon2id (async paths), `0x01` = PBKDF2-SHA256 (sync) |
 | 6      | 16     | `kdf-params` | KDF-specific parameter block (see below)                       |
@@ -1534,7 +1534,7 @@ await cm.decryptText(v1Ciphertext, 'MyP@ssw0rd123!'); // throws KEY_COMMITMENT_R
 - **Both options cover every method for text, bytes and files, async and synchronous.** They do not cover [containers](#-container-mode-v2-envelope), which have a format of their own, or the low-level `encryptData` / `decryptData`. Do not pass untrusted input to `decryptContainer` or `decryptData` in the belief that `requireKeyCommitment` covers it.
 - **Every manager of this version opens v3**, with or without the options. Version 1.9.1 and older ones cannot. In the default `'auto'` mode they report `DECRYPTION_FAILED`, and their file methods `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED`; in `'strict'` and `'reject'` modes all of them report `UNSUPPORTED_VERSION`. Upgrade every reader before you turn `keyCommitment` on.
 - **Before you turn `requireKeyCommitment` on**, open the v0 and v1 data you still hold with a manager without it, and encrypt it again.
-- **A wrong password and data changed behind the header give the same error**, with the code `DECRYPTION_FAILED` and no `cause`. This holds for files too, where v1 gives `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED`; an error in reading or writing a v3 file keeps its own code and `cause`. A changed header or a shortened ciphertext can give another code, whatever the password. The time can differ, more so for a large ciphertext, because after a wrong password nothing is decrypted.
+- **A wrong password and data changed behind the header give the same error**, with the code `DECRYPTION_FAILED` and no `cause`. This holds for files too, where v1 gives `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED`; an error in reading or writing a v3 file keeps its own code and `cause`. A changed header or a shortened ciphertext can give another code, whatever the password. The time can differ, more so for a large ciphertext, because after a wrong password nothing is decrypted. A `progress` callback can also tell the two apart: `decryptFile` and `decryptFileSync` never call it for a v3 file after a wrong password, but do call it when only the ciphertext or the tag was changed.
 - **In the synchronous methods some passwords are the same key**, in every format. PBKDF2 uses HMAC, which pads a short password with zero bytes and hashes one longer than 64 bytes. So a password with a NUL character added at the end opens what the password itself opens, up to 64 bytes in all. This gives an attacker no further guesses worth having.
 
 Text (base64url-encoded) and bytes:

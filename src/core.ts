@@ -1520,7 +1520,7 @@ export abstract class CryptoCore {
    * `derivedKey` is not the key it was made with, nothing is decrypted, so a
    * ciphertext can be opened by one key only.
    *
-   * Every failure is {@link authenticationFailed}.
+   * Every failure to authenticate is {@link authenticationFailed}.
    */
   private async openCommitted(
     derivedKey: Uint8Array,

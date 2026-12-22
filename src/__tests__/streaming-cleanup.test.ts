@@ -62,6 +62,12 @@ import {
 } from 'node:fs';
 import { writeFile, unlink, readFile } from 'node:fs/promises';
 
+// The first import of the library compiles it. It happens here and not inside a
+// test, so that the compile time does not count against the time limit of that
+// test. The registry is reset before every test that relies on a module mock, so
+// each of those still loads a fresh copy.
+await import('../crypto-manager');
+
 // mkdtempSync creates the directory atomically with a random suffix —
 // the CodeQL-approved secure pattern for temp-directory creation.
 const TEST_DIR = mkdtempSync(path.join(os.tmpdir(), 'hiprax-crypto-cleanup-'));

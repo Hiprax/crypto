@@ -17,10 +17,8 @@
  * while its Node-only methods throw `UNSUPPORTED_IN_BROWSER`.
  *
  * What this test does NOT cover:
- *   - The dynamic-`import()` workaround for CommonJS callers (because
- *     spinning up a `--input-type=commonjs` worker would execute on the
- *     same Node and the same package, which gives no signal that
- *     subscribers in foreign projects can do the same).
+ *   - An installed copy in a foreign project: the CommonJS checks below run
+ *     against this repository's own `dist/` and exports map.
  *   - The pre-publish behaviour of `npm pack` — that's enforced
  *     elsewhere (CI / `prepublishOnly`).
  */
@@ -935,67 +933,47 @@ process.stdout.write(problems.length === 0 ? 'OK' : 'BAD: ' + JSON.stringify(pro
     }
   });
 
-  it('Node refuses to load dist/index.js via require() (ESM-only contract)', () => {
-    // We don't have a CJS build, so a `require()` call from a CJS
-    // worker MUST fail. This locks in the ESM-only contract: if a
-    // future change accidentally restores a `require` exports key
-    // pointing at ESM output, the ERR_REQUIRE_ESM error type changes
-    // (synthetic namespace on Node 22+, etc.) and this test starts
-    // returning a different error.
-    //
-    // This test is skipped on Node 22+ where `require(esm)` is allowed
-    // by default — there, `require()` succeeds via the synthetic
-    // namespace path and the negative assertion no longer holds. We
-    // still want the rest of the suite to validate the package shape.
-    const major = Number(process.versions.node.split('.')[0]);
-    if (major >= 22) {
-      // Node 22+ permits require(esm) under default flags.
-      return;
-    }
-
-    const tmpDir = path.join(
-      TEST_DIR,
-      `cjs-${crypto.randomBytes(8).toString('hex')}`
-    );
-    mkdirSync(tmpDir, { recursive: true });
-    const probeFile = path.join(tmpDir, 'probe.cjs');
-
-    writeFileSync(
-      probeFile,
-      `
-try {
-  const mod = require(${JSON.stringify(DIST_INDEX)});
-  // If require() returns an object with CryptoManager, the ESM-only
-  // contract has been silently broken — surface that loudly.
-  if (mod && typeof mod.CryptoManager === 'function') {
-    process.stdout.write('UNEXPECTED_SUCCESS');
-    process.exit(0);
-  }
-  process.stdout.write('UNEXPECTED_RETURN_SHAPE');
-  process.exit(0);
-} catch (err) {
-  // ERR_REQUIRE_ESM is the canonical CJS-loads-ESM failure on Node
-  // 18-21. Newer/older Nodes may use a slightly different code; we
-  // accept any error whose code starts with ERR_REQUIRE.
-  process.stdout.write(err.code || err.message);
-  process.exit(0);
-}
-`,
-      'utf8'
-    );
-
+  it('Node refuses require() of the two code subpaths, and import() of the same names works (ESM-only contract)', () => {
+    // The package has no CommonJS build. These two subpaths offer only `types`
+    // and `import`, so `require()` must be refused on every supported Node version.
+    // The root is left out on purpose: its `node` and `default` conditions also
+    // match `require()`, which Node 22+ may then load as ESM. The README tells
+    // users not to rely on that, so no test may either.
+    const probe = `
+(async () => {
+  const outcome = {};
+  for (const name of ['@hiprax/crypto/crypto-manager', '@hiprax/crypto/utils']) {
+    let required;
     try {
-      const result = spawnSync(process.execPath, [probeFile], {
+      require(name);
+      required = 'loaded';
+    } catch (err) {
+      required = err.code;
+    }
+    const imported = await import(name);
+    outcome[name] = [required, Object.keys(imported).length > 0];
+  }
+  process.stdout.write(JSON.stringify(outcome));
+})();
+`;
+    // `-e` resolves names from the working directory, so the package finds
+    // itself through its own exports map.
+    const result = spawnSync(
+      process.execPath,
+      ['--input-type=commonjs', '-e', probe],
+      {
         cwd: REPO_ROOT,
         encoding: 'utf8',
         timeout: 30_000,
         windowsHide: true,
-      });
-      expect(result.status).toBe(0);
-      expect(result.stdout).toContain('ERR_REQUIRE_ESM');
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
+      }
+    );
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      '@hiprax/crypto/crypto-manager': ['ERR_PACKAGE_PATH_NOT_EXPORTED', true],
+      '@hiprax/crypto/utils': ['ERR_PACKAGE_PATH_NOT_EXPORTED', true],
+    });
   });
 
   it('Node loads ./crypto-manager and ./utils subpath exports', () => {

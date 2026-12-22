@@ -42,6 +42,44 @@ import fc from 'fast-check';
 // for temp-directory creation.
 const TEST_DIR = mkdtempSync(path.join(os.tmpdir(), 'hiprax-crypto-utils-'));
 
+const PATH_RULES = {
+  win32: { ...path.win32 },
+  linux: { ...path.posix },
+};
+
+/**
+ * Runs `check` with the platform name and the `node:path` functions of
+ * `validatePath` taken from `platform`, so that both sets of rules are tested
+ * on every machine.
+ */
+function underPathRulesOf(
+  platform: keyof typeof PATH_RULES,
+  check: () => void
+): void {
+  const rules = PATH_RULES[platform];
+  const realPlatform = Object.getOwnPropertyDescriptor(
+    process,
+    'platform'
+  ) as PropertyDescriptor;
+  const separator = jest.replaceProperty(path, 'sep', rules.sep);
+  const normalize = jest
+    .spyOn(path, 'normalize')
+    .mockImplementation(rules.normalize);
+  const resolve = jest.spyOn(path, 'resolve').mockImplementation(rules.resolve);
+  Object.defineProperty(process, 'platform', {
+    ...realPlatform,
+    value: platform,
+  });
+  try {
+    check();
+  } finally {
+    Object.defineProperty(process, 'platform', realPlatform);
+    resolve.mockRestore();
+    normalize.mockRestore();
+    separator.restore();
+  }
+}
+
 describe('Utils', () => {
   const tempDir = TEST_DIR;
 
@@ -97,24 +135,28 @@ describe('Utils', () => {
   describe('validatePath', () => {
     it('should validate valid paths', () => {
       expect(validatePath('valid/path.txt').isValid).toBe(true);
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         expect(validatePath('C:\\valid\\path.txt').isValid).toBe(true);
         expect(validatePath('D:\\another\\path.txt').isValid).toBe(true);
-      }
+      });
     });
 
     it('should reject paths with invalid characters', () => {
       expect(validatePath('invalid<path.txt').isValid).toBe(false);
       expect(validatePath('invalid"path.txt').isValid).toBe(false);
-      if (process.platform !== 'win32') {
+      underPathRulesOf('linux', () => {
         expect(validatePath('invalid:path.txt').isValid).toBe(false);
-      }
+        expect(validatePath('C:\\valid\\path.txt').isValid).toBe(false);
+      });
     });
 
     it('should reject colon in non-drive-letter position on Windows', () => {
-      if (process.platform === 'win32') {
-        expect(validatePath('C:\\path:invalid.txt').isValid).toBe(false);
-      }
+      underPathRulesOf('win32', () => {
+        expect(validatePath('C:\\path:invalid.txt')).toEqual({
+          isValid: false,
+          error: 'File path contains invalid characters',
+        });
+      });
     });
 
     it('should reject path traversal attempts', () => {
@@ -129,26 +171,24 @@ describe('Utils', () => {
       // segment. Previously the strict /^[a-zA-Z]:$/ drive-strip missed 'C:..'
       // and the exact includes('..') check failed, so all three wrongly returned
       // isValid:true. The fix strips the 'C:' prefix before the '..' scan.
-      if (process.platform !== 'win32') return;
-      const bs = String.fromCharCode(92); // backslash (avoids shell-escaping ambiguity)
-      const r1 = validatePath('C:..' + bs + 'Windows' + bs + 'foo');
-      expect(r1.isValid).toBe(false);
-      expect(r1.error).toBe('Path traversal is not allowed');
-
-      const r2 = validatePath('C:foo' + bs + '..' + bs + '..' + bs + 'bar');
-      expect(r2.isValid).toBe(false);
-      expect(r2.error).toBe('Path traversal is not allowed');
-
-      const r3 = validatePath('C:..');
-      expect(r3.isValid).toBe(false);
-      expect(r3.error).toBe('Path traversal is not allowed');
+      underPathRulesOf('win32', () => {
+        for (const candidate of [
+          'C:..\\Windows\\foo',
+          'C:foo\\..\\..\\bar',
+          'C:..',
+        ]) {
+          expect(validatePath(candidate)).toEqual({
+            isValid: false,
+            error: 'Path traversal is not allowed',
+          });
+        }
+      });
     });
 
     it('should still accept a legitimate absolute Windows path after the drive-strip fix', () => {
-      if (process.platform !== 'win32') return;
-      const bs = String.fromCharCode(92);
-      const r = validatePath('C:' + bs + 'Users' + bs + 'foo');
-      expect(r.isValid).toBe(true);
+      underPathRulesOf('win32', () => {
+        expect(validatePath('C:\\Users\\foo')).toEqual({ isValid: true });
+      });
     });
 
     it('should reject invalid input', () => {
@@ -1565,38 +1605,40 @@ describe('Utils', () => {
       // check passes because `path.normalize` collapses the cancel-out
       // to a clean path, but the resolved path escapes the configured
       // allowed root.
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('C:\\Users\\..\\Windows', {
           allowedRoot: 'C:\\Users',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      } else {
+      });
+      underPathRulesOf('linux', () => {
         const result = validatePath('/home/user/../etc', {
           allowedRoot: '/home/user',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      }
+      });
     });
 
     it('should NOT match when the input string-prefixes the root without a path separator (no /etc/sec ↔ /etc/secret)', () => {
       // The trailing-separator edge case: a naive `startsWith` would
       // accept `/etc/secret` for an `allowedRoot` of `/etc/sec`. The
       // segment-aware prefix match rejects this.
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('C:\\etc\\secret\\file.txt', {
           allowedRoot: 'C:\\etc\\sec',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      } else {
+      });
+      underPathRulesOf('linux', () => {
         const result = validatePath('/etc/secret/file.txt', {
           allowedRoot: '/etc/sec',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      }
+      });
     });
 
     it('should accept the allowed root with a trailing path separator', () => {
@@ -1612,40 +1654,40 @@ describe('Utils', () => {
     it('should accept Windows path with forward slashes when allowedRoot uses backslashes', () => {
       // Node.js normalizes `C:/Users/foo` and `C:\\Users\\foo` to the
       // same path on Windows; the validator should agree.
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('C:/Users/project/file.txt', {
           allowedRoot: 'C:\\Users\\project',
         });
         expect(result.isValid).toBe(true);
-      }
+      });
     });
 
     it('should accept Windows path with backslashes when allowedRoot uses forward slashes', () => {
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('C:\\Users\\project\\file.txt', {
           allowedRoot: 'C:/Users/project',
         });
         expect(result.isValid).toBe(true);
-      }
+      });
     });
 
     it('should perform case-insensitive comparison on Windows', () => {
-      if (process.platform === 'win32') {
+      underPathRulesOf('win32', () => {
         const result = validatePath('c:\\users\\PROJECT\\file.txt', {
           allowedRoot: 'C:\\Users\\project',
         });
         expect(result.isValid).toBe(true);
-      }
+      });
     });
 
     it('should perform case-sensitive comparison on POSIX', () => {
-      if (process.platform !== 'win32') {
+      underPathRulesOf('linux', () => {
         const result = validatePath('/Home/User/file.txt', {
           allowedRoot: '/home/user',
         });
         expect(result.isValid).toBe(false);
         expect(result.error).toBe('Path is outside the allowed root');
-      }
+      });
     });
 
     it('should reject when allowedRoot is an empty string', () => {

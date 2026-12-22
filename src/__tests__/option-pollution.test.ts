@@ -21,7 +21,10 @@
  *    The settings Node reads have no such option here; for those, the test was
  *    seen to fail with the guard of each stream and directory call removed.
  *    Some of the names change nothing that can be observed; they are planted
- *    because Node reads them.
+ *    because Node reads them. `transform` and the two duplex high-water marks,
+ *    which only a Transform such as a cipher reads, are planted ahead of need:
+ *    nothing hands a cipher an options object today, and the test was seen to
+ *    fail when one that inherits was handed to it.
  *  - No assertion runs while the prototype is polluted: results are collected
  *    inside the window and compared after it has been cleaned up.
  */
@@ -924,6 +927,16 @@ describe('Node stream options inherited from Object.prototype', () => {
   // `fd` made `decryptFile` write the plaintext into whatever file that
   // descriptor belonged to.
   //
+  // A cipher or decipher is a stream too (a Transform), and the async file
+  // methods pipe through one. It is created without an options object, so it
+  // reads none of these. Handed one that inherits, it would: measured with
+  // `{ authTagLength: 16 }`, an inherited `flush` made `decryptFile` accept a
+  // tampered file and an inherited `transform` made `encryptFile` write the
+  // plaintext, and spreading `NO_INHERITED_STREAM_OPTIONS` into it still left
+  // `transform` open. Such an object needs a null prototype. The file streams
+  // are different: Node copies their options into a plain object of its own, so
+  // they keep the spread.
+  //
   // This runs in a real Node process, not in Jest: Jest gives a test its own
   // `Object.prototype`, so the objects Node creates internally would not see the
   // pollution and the test would pass against broken code.
@@ -942,7 +955,7 @@ describe('Node stream options inherited from Object.prototype', () => {
     end: 10,
     fd: 'DECOY', // replaced by the descriptor of a second open file
     flags: 'r',
-    flush: 'yes',
+    flush: 'FUNCTION', // a write stream rejects any non-boolean; a Transform calls it
     fs: {},
     highWaterMark: 'large',
     mode: 0o640, // neither the default nor the 0600 of a private file
@@ -962,6 +975,13 @@ describe('Node stream options inherited from Object.prototype', () => {
     windowsHandle: 'handle',
     write: 'FUNCTION',
     writev: 'FUNCTION',
+  };
+  // Read from the options of a Transform such as a cipher, and declared there.
+  // `NO_INHERITED_STREAM_OPTIONS` lists none of them.
+  const TRANSFORM_POISON: Record<string, unknown> = {
+    readableHighWaterMark: 'large',
+    transform: 'FUNCTION',
+    writableHighWaterMark: 'large',
   };
   // Node reads these two again from objects it creates itself, which no caller
   // can prevent. Failing cleanly is the most the async methods can do.
@@ -1047,7 +1067,11 @@ describe('Node stream options inherited from Object.prototype', () => {
   });
 
   it('leave every file method writing the same bytes, to the same file, with the same permissions', () => {
-    const poison = { ...STREAM_POISON, ...UNDECLARED_POISON };
+    const poison = {
+      ...STREAM_POISON,
+      ...UNDECLARED_POISON,
+      ...TRANSFORM_POISON,
+    };
     const probe = join(directory, 'probe.mjs');
     writeFileSync(probe, PROBE);
     const { status, stdout, stderr } = spawnSync(
@@ -1094,6 +1118,104 @@ describe('Node stream options inherited from Object.prototype', () => {
       );
       expect({ method, polluted }).toEqual({ method, polluted: expected });
     }
+  }, 60_000);
+
+  // Were a cipher ever handed an options object that inherits, the throwing
+  // callbacks above would make it fail loudly. These are the ones an attacker
+  // would plant instead, because they fail silently: a `flush` that never checks
+  // the authentication tag, and a `transform` that passes the data through
+  // unencrypted.
+  const CALLBACK_PROBE = `
+    import fs from 'node:fs';
+    import path from 'node:path';
+    const [dist, dir] = process.argv.slice(2);
+    const { CryptoManager } = await import(dist);
+    const PASSWORD = 'correct horse battery staple';
+    const manager = new CryptoManager({ memoryCost: 64, timeCost: 1, parallelism: 1 });
+    const plain = Buffer.from(Array.from({ length: 1000 }, (_, i) => (i * 7) & 255));
+    const input = path.join(dir, 'plain');
+    fs.writeFileSync(input, plain);
+    const sealed = path.join(dir, 'sealed');
+    await manager.encryptFile(input, sealed, PASSWORD);
+    // One flipped byte in the encrypted body, which starts at byte 66.
+    const tampered = path.join(dir, 'tampered');
+    const bytes = fs.readFileSync(sealed);
+    bytes[200] ^= 1;
+    fs.writeFileSync(tampered, bytes);
+
+    const CALLBACKS = {
+      none: undefined,
+      flush: callback => callback(),
+      transform: (chunk, encoding, callback) => callback(null, chunk),
+    };
+    const report = {};
+    for (const [key, value] of Object.entries(CALLBACKS)) {
+      const folder = path.join(dir, key);
+      fs.mkdirSync(folder);
+      const run = async (method, source, output) => {
+        try {
+          await manager[method](source, path.join(folder, output), PASSWORD);
+          return 'ok';
+        } catch (caught) {
+          return caught.code;
+        }
+      };
+      const read = name => {
+        const file = path.join(folder, name);
+        return fs.existsSync(file) ? fs.readFileSync(file) : null;
+      };
+      const result = {};
+      if (value) Object.prototype[key] = value;
+      try {
+        result.encrypted = await run('encryptFile', input, 'encrypted');
+        result.decrypted = await run('decryptFile', sealed, 'decrypted');
+        result.tampered = await run('decryptFile', tampered, 'forged');
+      } finally {
+        if (value) delete Object.prototype[key];
+      }
+      // Everything below is judged after the pollution has been removed.
+      result.sealedHoldsPlaintext =
+        read('encrypted')?.includes(plain.subarray(0, 64)) ?? null;
+      result.roundTrip = await run('decryptFile', path.join(folder, 'encrypted'), 'back');
+      result.backIntact = read('back')?.equals(plain) ?? false;
+      result.decryptedIntact = read('decrypted')?.equals(plain) ?? false;
+      result.folder = fs.readdirSync(folder).sort();
+      report[key] = result;
+    }
+    console.log(JSON.stringify(report));
+  `;
+
+  it('leave decryptFile refusing a tampered file and encryptFile writing no plaintext when a no-op flush or a pass-through transform is inherited', () => {
+    const work = mkdtempSync(join(directory, 'callbacks-'));
+    const probe = join(work, 'probe.mjs');
+    writeFileSync(probe, CALLBACK_PROBE);
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [
+        probe,
+        pathToFileURL(join(process.cwd(), 'dist', 'crypto-manager.js')).href,
+        work,
+      ],
+      { encoding: 'utf8', timeout: 30_000 }
+    );
+    expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+
+    const unaffected = {
+      encrypted: 'ok',
+      decrypted: 'ok',
+      tampered: 'FILE_DECRYPTION_FAILED',
+      sealedHoldsPlaintext: false,
+      roundTrip: 'ok',
+      backIntact: true,
+      decryptedIntact: true,
+      // No forged output and no temp file left behind.
+      folder: ['back', 'decrypted', 'encrypted'],
+    };
+    expect(JSON.parse(stdout)).toEqual({
+      none: unaffected,
+      flush: unaffected,
+      transform: unaffected,
+    });
   }, 60_000);
 
   // An inherited `readable: false` makes Node's own `pipeline()` report success

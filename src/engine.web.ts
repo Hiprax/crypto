@@ -137,7 +137,8 @@ async function loadArgon2id(): Promise<HashWasmArgon2id> {
         'in browsers and Node. ' +
         `Import error: ${error instanceof Error ? error.message : String(error)}.`,
       CryptoErrorType.MEMORY_ERROR,
-      'ARGON2_NOT_AVAILABLE'
+      'ARGON2_NOT_AVAILABLE',
+      { cause: error }
     );
   }
 }
@@ -307,7 +308,8 @@ async function webAeadDecrypt(
     throw new CryptoError(
       `Decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
       CryptoErrorType.DECRYPTION_FAILED,
-      'DECRYPTION_FAILED'
+      'DECRYPTION_FAILED',
+      { cause: error }
     );
   }
 }

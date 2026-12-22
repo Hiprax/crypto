@@ -352,12 +352,16 @@ export interface ProgressCallback {
  * controlling whether a particular error should be retried at all.
  */
 export interface RetryConfig {
-  /** Number of retries after the initial attempt (so total attempts = `maxRetries + 1`). */
+  /**
+   * Number of retries after the initial attempt (so total attempts =
+   * `maxRetries + 1`): an integer from 0 to 30.
+   */
   maxRetries: number;
   /**
-   * Base delay in milliseconds for the exponential backoff schedule.
-   * The actual delay before retry attempt `n` (zero-indexed) is
-   * `baseDelay * 2 ** n`.
+   * Base delay in milliseconds for the exponential backoff schedule: a
+   * finite number, 0 or more. The actual delay before retry attempt `n`
+   * (zero-indexed) is `baseDelay * 2 ** n`, and at most `2 ** 31 - 1` (about 25
+   * days), the longest delay a timer can hold.
    */
   baseDelay: number;
   /**
@@ -369,12 +373,12 @@ export interface RetryConfig {
    * Return `true` to allow the next retry, `false` to abort
    * immediately and re-throw the captured error to the caller. If the
    * predicate is omitted, `retryWithBackoff` falls back to a built-in
-   * default policy that retries every error EXCEPT `CryptoError`s
-   * with code `WEAK_PASSWORD` or `INVALID_PASSWORD` (these are
-   * surfaced from password-strength / wrong-password failures and
-   * retrying them only burns CPU on doomed work). Pass an explicit
-   * predicate (`() => true`) to opt back in to the pre-v1.0.0
-   * "retry everything" behaviour.
+   * default policy: a `CryptoError` is retried only when its `cause` has
+   * the `code` `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or
+   * `ETIMEDOUT`, or when its own `code` is `ARGON2_NOT_AVAILABLE`; every
+   * error that is not a `CryptoError` is retried. A predicate replaces that
+   * policy completely: `() => true` retries everything, a wrong password
+   * included.
    */
   shouldRetry?: (error: Error, attempt: number) => boolean;
 }
@@ -491,7 +495,14 @@ export enum CryptoErrorType {
 }
 
 /**
- * Custom error class for crypto operations
+ * Custom error class for crypto operations.
+ *
+ * When the library turns another error into a `CryptoError` (a system error, an
+ * OpenSSL or Web Crypto error, a failure of an Argon2 package), `cause` holds
+ * the original, so `(error.cause as { code?: string } | undefined)?.code` tells
+ * `ENOSPC` from `EACCES`. It is absent when the library itself found the problem. It is not
+ * enumerable, so `JSON.stringify` leaves it out, but `console.log` and many
+ * loggers print it, with its stack.
  */
 export class CryptoError extends Error {
   public readonly type: CryptoErrorType;
@@ -500,9 +511,12 @@ export class CryptoError extends Error {
   constructor(
     message: string,
     type: CryptoErrorType = CryptoErrorType.VALIDATION_ERROR,
-    code: string = 'CRYPTO_ERROR'
+    code: string = 'CRYPTO_ERROR',
+    options?: { cause?: unknown }
   ) {
-    super(message);
+    // `cause` is deliberately not declared as a field: a field without an
+    // initialiser would set it back to `undefined` after this call.
+    super(message, options);
     this.name = 'CryptoError';
     this.type = type;
     this.code = code;

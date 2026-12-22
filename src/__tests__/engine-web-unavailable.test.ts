@@ -43,8 +43,9 @@ describe('webEngine.deriveArgon2id when hash-wasm is unavailable', () => {
   });
 
   it('rejects with CryptoError(MEMORY_ERROR, ARGON2_NOT_AVAILABLE) on import failure', async () => {
+    const importError = new Error("Cannot find module 'hash-wasm'");
     jest.unstable_mockModule('hash-wasm', () => {
-      throw new Error("Cannot find module 'hash-wasm'");
+      throw importError;
     });
 
     const { webEngine } = await import('../engine.web');
@@ -64,6 +65,7 @@ describe('webEngine.deriveArgon2id when hash-wasm is unavailable', () => {
       expect(e.code).toBe('ARGON2_NOT_AVAILABLE');
       // Actionable message points users at the fix (install/bundle hash-wasm).
       expect(e.message).toContain('hash-wasm');
+      expect(e.cause).toBe(importError);
     }
   });
 });

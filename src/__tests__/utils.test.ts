@@ -672,9 +672,7 @@ describe('Utils', () => {
       await expect(retryWithBackoff(fn)).rejects.toThrow('String error');
     }, 10000);
 
-    it('should handle fallback error case', async () => {
-      // This test triggers the fallback error case when lastError is undefined
-      // This is a very edge case that's hard to trigger in practice
+    it('should turn a rejection with undefined into an Error', async () => {
       const fn = jest.fn().mockRejectedValue(undefined);
 
       await expect(
@@ -789,10 +787,8 @@ describe('Utils', () => {
     });
 
     it('should NOT retry any CryptoError of type INVALID_PASSWORD even with a non-password code', async () => {
-      // Defence-in-depth: the type check should also apply, not just
-      // the code allow-list. A CryptoError of type INVALID_PASSWORD
-      // with an arbitrary code is still a deterministic-failure
-      // surface and must not be retried.
+      // The code of a CryptoError does not matter here: without a transient
+      // cause it is not retried.
       const err = new CryptoError(
         'Password problem',
         CryptoErrorType.INVALID_PASSWORD,
@@ -807,8 +803,7 @@ describe('Utils', () => {
     });
 
     it('should retry generic errors (e.g. network timeout) under default policy', async () => {
-      // Generic, non-CryptoError errors continue to be retried — the
-      // new default policy only excludes password-class CryptoErrors.
+      // An error that is not a CryptoError is always retried by default.
       const fn = jest
         .fn()
         .mockRejectedValueOnce(new Error('ETIMEDOUT'))
@@ -823,13 +818,21 @@ describe('Utils', () => {
       expect(fn).toHaveBeenCalledTimes(3);
     });
 
-    it('should retry non-password CryptoError types under default policy', async () => {
-      // CryptoErrors that are NOT password-related (e.g. file errors,
-      // encryption failures) should still be retried by default.
+    it('should retry a CryptoError with a transient cause under default policy', async () => {
+      // The default policy retries a CryptoError only on evidence that the
+      // failure can go away. Until v1.9.1 this fixture had no cause and was
+      // retried all the same; `retry-policy.test.ts` pins that it no longer is.
       const fn = jest
         .fn()
         .mockRejectedValueOnce(
-          new CryptoError('Disk full', CryptoErrorType.FILE_ERROR, 'DISK_FULL')
+          new CryptoError(
+            'File busy',
+            CryptoErrorType.FILE_ERROR,
+            'FILE_BUSY',
+            {
+              cause: { code: 'EBUSY' },
+            }
+          )
         )
         .mockResolvedValue('recovered');
 

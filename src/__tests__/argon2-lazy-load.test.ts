@@ -762,8 +762,9 @@ describe('argon2 fallback: hash-wasm (Task 17)', () => {
       jest.unstable_mockModule('argon2', () => {
         throw new Error("Cannot find module 'argon2'");
       });
+      const wasmError = new Error("Cannot find module 'hash-wasm'");
       jest.unstable_mockModule('hash-wasm', () => {
-        throw new Error("Cannot find module 'hash-wasm'");
+        throw wasmError;
       });
 
       const { CryptoManager, __resetArgon2ModuleCacheForTesting } =
@@ -786,6 +787,8 @@ describe('argon2 fallback: hash-wasm (Task 17)', () => {
         expect(e.message).toContain('argon2 native module unavailable');
         expect(e.message).toContain('hash-wasm');
         expect(e.message).toContain('PBKDF2');
+        // The last provider's failure is the cause; the message names all three.
+        expect(e.cause).toBe(wasmError);
       }
     });
   });

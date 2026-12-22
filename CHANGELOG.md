@@ -2,8 +2,32 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`CryptoError` keeps the error it was made from as `cause`** (`src/types.ts`, `src/core.ts`,
+  `src/crypto-manager.ts`, `src/engine.node.ts`, `src/engine.web.ts`, `src/utils.ts`, `README.md`). When a system
+  error, an OpenSSL or Web Crypto error or a failure inside an Argon2 package becomes a `CryptoError`, the original is
+  now available, so `error.cause.code` tells a full disk (`ENOSPC`) from a missing permission (`EACCES`). The
+  constructor takes it as an optional fourth argument, `{ cause }`. Types, codes and messages do not change.
+  `JSON.stringify` leaves `cause` out, but `console.log` and many loggers print it, with file paths and a stack trace.
+- **New error code `INVALID_RETRY_CONFIG`** (`src/utils.ts`), type `INVALID_INPUT`: see `retryWithBackoff` below.
+
 ### Changed
 
+- **`retryWithBackoff` no longer repeats a call that failed because of a wrong password, or most other failures of this
+  library** (`src/utils.ts`, `src/types.ts`, `README.md`, `src/__tests__/retry-policy.test.ts`,
+  `src/__tests__/utils.test.ts`, `src/__tests__/option-pollution.test.ts`). It used to repeat every `CryptoError` except those about a weak or missing
+  password. A wrong password when decrypting was therefore tried four times by default, with a full key derivation each
+  time. By default a `CryptoError` is now retried only if its `cause` has the code `EAGAIN`, `EBUSY`, `EMFILE`,
+  `ENFILE`, `EINTR` or `ETIMEDOUT`, or if its own code is `ARGON2_NOT_AVAILABLE`. Errors that are not `CryptoError`s are
+  retried as before.
+  **To migrate:** if you relied on retrying other failures, pass your own `shouldRetry`; `() => true` retries
+  everything. A `CryptoError` that your own code throws is retried only if you give it such a `cause`.
+- **`retryWithBackoff` checks its settings before it calls your function** (`src/utils.ts`, `src/types.ts`, `README.md`).
+  `maxRetries` must be an integer from 0 to 30, `baseDelay` a finite number, 0 or more, and `shouldRetry` a function or
+  left out (`null` used to select the default); otherwise it throws
+  `CryptoError(INVALID_INPUT, 'INVALID_RETRY_CONFIG')`. This includes a config object that lacks `maxRetries` or
+  `baseDelay`, which the types never allowed but JavaScript callers could pass.
 - **An explicit empty, `null` or other falsy password no longer selects `defaultPassphrase`** (`src/core.ts`,
   `src/crypto-manager.ts`, `src/types.ts`, `README.md`, `src/__tests__/password-resolution.test.ts`,
   `src/__tests__/browser/interop.browser.test.ts`). On a manager that holds a default passphrase, passing
@@ -43,12 +67,14 @@
   files on Windows, where it remains.
   **To migrate:** an output path that is itself a mount point, such as a single file mounted into a container, cannot
   be renamed over. Mount its directory instead.
-- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 97 / 89 / 98 / 97** for statements, branches,
+- **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 97 / 90 / 98 / 97** for statements, branches,
   functions and lines (`jest.config.js`, `src/__tests__/gate-surface.test.ts`, `codecov.yml`,
   `.github/workflows/ci.yml`, `README.md`). Measured on Node 22 and Node 24 with the same result.
 
 ### Fixed
 
+- **A very long delay in `retryWithBackoff` no longer becomes 1 millisecond** (`src/utils.ts`). A timer cannot hold more
+  than `2 ** 31 - 1` ms (about 25 days), and Node runs a longer one almost at once. The delay now stops growing there.
 - **`encryptFile` no longer encrypts past the size it checked, and `encryptFileSync` no longer drops data silently**
   (`src/crypto-manager.ts`). `encryptFile` read a device such as `/dev/zero` without end, and encrypted whatever a
   growing file gained although the AES-GCM size limit had been checked against the smaller size.

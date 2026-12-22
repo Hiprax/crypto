@@ -429,7 +429,7 @@ describe('a temp name that is already taken', () => {
   // In a real Node process, on the built package: Jest runs a test in a realm of
   // its own, where the library does not recognise Node's errors as errors and
   // reports them without their text.
-  it('is what the error message says', () => {
+  it('is what the error message and its cause say', () => {
     const dir = newDir();
     const input = path.join(dir, 'input');
     realFs.writeFileSync(input, 'some text');
@@ -464,7 +464,8 @@ describe('a temp name that is already taken', () => {
              try {
                await manager[method](input[method], output, password);
              } catch (error) {
-               messages[name] = error.code + ' ' + /EEXIST/.exec(error.message);
+               messages[name] = error.code + ' ' + /EEXIST/.exec(error.message) +
+                 ', cause ' + error.cause?.code;
              }
            }
          }
@@ -483,7 +484,7 @@ describe('a temp name that is already taken', () => {
         KINDS.flatMap(kind =>
           METHODS.map(method => [
             `${kind} ${method}`,
-            `${FAILURE_CODE[method]} EEXIST`,
+            `${FAILURE_CODE[method]} EEXIST, cause EEXIST`,
           ])
         )
       )

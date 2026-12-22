@@ -694,33 +694,105 @@ export function sleep(ms: number): Promise<void> {
   return new Promise(resolve => globalThis.setTimeout(resolve, ms));
 }
 
+/** The most retries {@link retryWithBackoff} accepts. */
+const MAX_RETRIES = 30;
+
+/**
+ * The longest delay a timer can hold, about 25 days. Node and browsers run a
+ * longer one almost at once instead.
+ */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/**
+ * System errors that can go away without anyone changing the call: a file or
+ * device in use, no free file descriptor, an interrupted call, a timeout.
+ */
+const TRANSIENT_ERROR_CODES: ReadonlySet<unknown> = new Set([
+  'EAGAIN',
+  'EBUSY',
+  'EMFILE',
+  'ENFILE',
+  'EINTR',
+  'ETIMEDOUT',
+]);
+
 /**
  * Default retry policy used by {@link retryWithBackoff} when the
  * caller does not supply an explicit `shouldRetry` predicate.
  *
- * Retries every error EXCEPT `CryptoError`s whose `code` is
- * `WEAK_PASSWORD` or `INVALID_PASSWORD` (or whose `type` is
- * `INVALID_PASSWORD`). These categories are deterministic — repeating
- * the same call with the same arguments cannot make a wrong password
- * become right or a weak password become strong, so retrying only
- * burns CPU (especially expensive when the wrapped function performs
- * Argon2id key derivation) and gives a clock to any attacker that
- * controls the input.
+ * A `CryptoError` is retried only on evidence that the same call can succeed
+ * later: its `cause` is one of the {@link TRANSIENT_ERROR_CODES}, or no Argon2id
+ * provider could be loaded (the loader tries again on the next call, and
+ * trying is cheap). Every other `CryptoError`, whatever its type, is taken to
+ * have a fixed reason. Repeating it repeats the cost, and a wrong password costs
+ * a full key derivation each time, which an attacker who controls the input
+ * could use.
+ *
+ * An error that is not a `CryptoError` says nothing about its reason, usually
+ * comes from the caller's own code, and is retried.
+ *
+ * Only the direct cause counts. `cause` and `code` are read like options, so a
+ * polluted `Object.prototype` cannot make every failure look transient.
  *
  * @param error - The error captured from the most recent attempt
  * @returns `true` if the error should trigger another retry attempt,
  *          `false` if `retryWithBackoff` should give up immediately.
  */
 function defaultShouldRetry(error: Error): boolean {
-  if (error instanceof CryptoError) {
-    if (error.code === 'WEAK_PASSWORD' || error.code === 'INVALID_PASSWORD') {
-      return false;
-    }
-    if (error.type === CryptoErrorType.INVALID_PASSWORD) {
-      return false;
-    }
+  if (!(error instanceof CryptoError)) {
+    return true;
   }
-  return true;
+  if (error.code === 'ARGON2_NOT_AVAILABLE') {
+    return true;
+  }
+  const cause = readOption(error, 'cause');
+  return (
+    typeof cause === 'object' &&
+    cause !== null &&
+    TRANSIENT_ERROR_CODES.has(readOption(cause as { code?: unknown }, 'code'))
+  );
+}
+
+/** The error for a setting {@link retryWithBackoff} cannot work with. */
+function invalidRetryConfig(message: string): CryptoError {
+  return new CryptoError(
+    message,
+    CryptoErrorType.INVALID_INPUT,
+    'INVALID_RETRY_CONFIG'
+  );
+}
+
+/**
+ * Read every retry setting once and check it. The parameter types describe a
+ * correct caller; untyped code can pass anything.
+ */
+function resolveRetryConfig(config: RetryConfig): Required<RetryConfig> {
+  if (typeof config !== 'object' || config === null) {
+    throw invalidRetryConfig('Retry config must be an object');
+  }
+  const maxRetries = readOption(config, 'maxRetries');
+  if (
+    maxRetries === undefined ||
+    !Number.isInteger(maxRetries) ||
+    maxRetries < 0 ||
+    maxRetries > MAX_RETRIES
+  ) {
+    throw invalidRetryConfig(
+      `maxRetries must be an integer from 0 to ${MAX_RETRIES}`
+    );
+  }
+  const baseDelay = readOption(config, 'baseDelay');
+  if (baseDelay === undefined || !Number.isFinite(baseDelay) || baseDelay < 0) {
+    throw invalidRetryConfig(
+      'baseDelay must be a finite number of milliseconds, 0 or more'
+    );
+  }
+  const custom = readOption(config, 'shouldRetry');
+  const shouldRetry = custom === undefined ? defaultShouldRetry : custom;
+  if (typeof shouldRetry !== 'function') {
+    throw invalidRetryConfig('shouldRetry must be a function');
+  }
+  return { maxRetries, baseDelay, shouldRetry };
 }
 
 /**
@@ -728,70 +800,49 @@ function defaultShouldRetry(error: Error): boolean {
  *
  * Calls `fn()` up to `config.maxRetries + 1` times. Between attempts,
  * waits `config.baseDelay * 2 ** attemptIndex` milliseconds (so the
- * delay grows exponentially with each subsequent failure). If every
+ * delay grows exponentially with each subsequent failure), but never more
+ * than `2 ** 31 - 1`, the longest delay a timer can hold. If every
  * attempt fails, the last captured error is re-thrown.
  *
- * Every setting is read once, before the first call; changing `config` while
- * the retries run has no effect.
+ * Every setting is read and checked once, before the first call; changing
+ * `config` while the retries run has no effect.
  *
- * Per-error retry control is available via `config.shouldRetry`. When
- * omitted, a built-in default policy is applied that does NOT retry
- * `CryptoError`s of type `INVALID_PASSWORD` or with code
- * `WEAK_PASSWORD` / `INVALID_PASSWORD` — see
- * {@link defaultShouldRetry} for rationale. Pre-v1.0.0 callers that
- * relied on the previous "retry everything" behaviour can opt back in
- * by passing `shouldRetry: () => true` explicitly.
- *
- * **Behaviour change in v1.0.0**: prior versions retried every error
- * type, including wrong-password and weak-password errors. The new
- * default skips those, which is a subtle behavioural change for
- * callers that relied on the old behaviour for retry-counting tests
- * or for absorbing transient password-validation failures (which
- * should not happen in practice — password validation is
- * deterministic given identical input).
+ * **What is retried by default.** Every error that is not a `CryptoError`; of
+ * the `CryptoError`s, only those with a `cause` whose `code` is `EAGAIN`,
+ * `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT`, and
+ * `ARGON2_NOT_AVAILABLE`. Every other one, such as a wrong password, damaged
+ * data, a refused setting or a full disk, is re-thrown at once. To decide
+ * yourself, pass `config.shouldRetry`; `() => true` retries everything, and then
+ * a wrong password costs one key derivation per attempt.
  *
  * @param fn - Function to retry. Must return a promise.
  * @param config - Retry configuration. Defaults to
- *                 `{ maxRetries: 3, baseDelay: 1000 }`.
+ *                 `{ maxRetries: 3, baseDelay: 1000 }`. `maxRetries` is an
+ *                 integer from 0 to 30, `baseDelay` a finite number, 0 or more.
  * @returns Promise that resolves to the function's resolved value
- * @throws The last captured error if all retries fail or if
- *         `config.shouldRetry` returns `false`.
+ * @throws `CryptoError(INVALID_INPUT, 'INVALID_RETRY_CONFIG')`, without calling
+ *         `fn`, if a setting is missing or invalid.
+ * @throws The last captured error if all retries fail or if the error is not
+ *         one to retry.
  */
 export async function retryWithBackoff<T>(
   fn: () => Promise<T>,
   config: RetryConfig = { maxRetries: 3, baseDelay: 1000 }
 ): Promise<T> {
-  // Both settings are required by the type; the casts keep an untyped caller's
-  // omission behaving as it always has.
-  const maxRetries = readOption(config, 'maxRetries') as number;
-  const baseDelay = readOption(config, 'baseDelay') as number;
-  const shouldRetry = readOption(config, 'shouldRetry') ?? defaultShouldRetry;
-  let lastError: Error | undefined;
+  const { maxRetries, baseDelay, shouldRetry } = resolveRetryConfig(config);
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     try {
       return await fn();
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-
-      if (attempt === maxRetries) {
-        throw lastError;
+    } catch (thrown) {
+      const error =
+        thrown instanceof Error ? thrown : new Error(String(thrown));
+      if (attempt === maxRetries || !shouldRetry(error, attempt)) {
+        throw error;
       }
-
-      // Decide whether to retry. The custom predicate (if provided)
-      // takes precedence; otherwise fall back to the built-in default
-      // policy that excludes password-related crypto errors.
-      const allow = shouldRetry(lastError, attempt);
-      if (!allow) {
-        throw lastError;
-      }
-
-      const delay = baseDelay * Math.pow(2, attempt);
-      await sleep(delay);
+      await sleep(Math.min(baseDelay * 2 ** attempt, MAX_TIMER_DELAY_MS));
     }
   }
-
-  throw lastError || new Error('Retry failed with unknown error');
 }
 
 /**
@@ -815,7 +866,8 @@ export async function getFileInfo(filePath: string): Promise<FileInfo> {
     throw new CryptoError(
       `Failed to get file info: ${error instanceof Error ? error.message : 'Unknown error'}`,
       CryptoErrorType.FILE_ERROR,
-      'FILE_INFO_FAILED'
+      'FILE_INFO_FAILED',
+      { cause: error }
     );
   }
 }

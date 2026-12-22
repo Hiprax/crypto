@@ -24,7 +24,7 @@
 | **Formats**         | [Ciphertext format (v1)](#ciphertext-format-v1) · [Container mode (v2)](#-container-mode-v2-envelope) · [Container format (v2)](#container-format-v2) · [Telling the formats apart](#telling-the-formats-apart)                                                                                                                                                                 |
 | **Configuration**   | [Sync vs async](#asynchronous-vs-synchronous-operations) · [Progress callbacks](#progress-callbacks-for-file-ops) · [Security levels](#security-levels) · [Password requirements](#password-requirements)                                                                                                                                                                       |
 | **Security**        | [Security features](#-security-features) · [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext) · [Key commitment](#aes-gcm-is-not-key-committing) · [(key, IV) reuse boundary](#aes-gcm-key-iv-reuse--security-boundary-for-the-low-level-api) · [Post-quantum security](#-post-quantum-security) · [Threat model](#-threat-model) · [SECURITY.md](SECURITY.md) |
-| **Errors**          | [Error handling](#-error-handling) · [Error types](#error-types) · [AES-GCM size limit](#the-aes-gcm-per-invocation-size-limit) · [Container error codes](#container-error-codes)                                                                                                                                                                                               |
+| **Errors**          | [Error handling](#-error-handling) · [Error types](#error-types) · [The original error](#the-original-error-cause) · [AES-GCM size limit](#the-aes-gcm-per-invocation-size-limit) · [Container error codes](#container-error-codes)                                                                                                                                                                                               |
 | **Project**         | [Testing](#-testing) · [Benchmarks](#-benchmarks) · [Development](#-development) · [Contributing](#-contributing) · [Changelog](CHANGELOG.md) · [License](#-license)                                                                                                                                                                                                            |
 
 ---
@@ -41,7 +41,7 @@
 - ✅ **Strong password** validation with detailed feedback
 - 🔄 **Cross-platform** compatibility
 - 📝 **Full TypeScript** support with strict typing
-- 🧪 **Comprehensive testing** — 1,261 tests: 1,224 in the Node suite (28 files, Jest) plus 37 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (97% statements / 89% branches / 98% functions / 97% lines)
+- 🧪 **Comprehensive testing** — 1,261 tests: 1,224 in the Node suite (28 files, Jest) plus 37 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (97% statements / 90% branches / 98% functions / 97% lines)
 - 🚀 **Modern ES modules** with tree-shaking support
 - 🔒 **Security-focused** with constant-time comparisons
 - 🔑 **Default passphrase** support for simplified usage
@@ -885,7 +885,8 @@ const progress = createProgressBar(50, 100); // "[██████████
 // Sleep for specified time
 await sleep(1000); // Sleep for 1 second
 
-// Retry with exponential backoff
+// Retry with exponential backoff. Does not repeat a call that failed because of a
+// wrong password; the note below this block says what is retried.
 const result = await retryWithBackoff(
   async () => {
     // Some async operation that might fail
@@ -900,6 +901,10 @@ console.log('Size:', fileInfo.size);
 console.log('Extension:', fileInfo.extension);
 console.log('Is Text:', fileInfo.isTextFile);
 ```
+
+> **What `retryWithBackoff` retries.** Every error that is not a `CryptoError`, and these `CryptoError`s: `ARGON2_NOT_AVAILABLE`, and any whose [`cause`](#the-original-error-cause) has the code `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT` (a file in use, no free file descriptor, an interrupted call, a timeout). Every other `CryptoError` is re-thrown after the first call, whatever its type, for example after a wrong password (which costs a full key derivation each time), damaged data or a full disk. The system error code alone cannot show that a failure is permanent: an output path that is itself a [mount point](#output-files) also gives `EBUSY`, so that call is repeated until the retries are used up. A lock that Windows reports as `EPERM` is not retried. To decide yourself, pass `shouldRetry: (error, attempt) => boolean`; it replaces this policy completely, so `() => true` also repeats a wrong password.
+>
+> `maxRetries` is an integer from 0 to 30 and `baseDelay` a finite number of milliseconds, 0 or more. If you pass a config object, both are required; `shouldRetry` is a function or left out (`null` is refused). Anything else throws `CryptoError(INVALID_INPUT, 'INVALID_RETRY_CONFIG')` before your function is called. The delay doubles after each failed attempt, up to `2 ** 31 - 1` ms (about 25 days), the longest a timer can hold.
 
 > **Sizing random secrets for a post-quantum margin.** `generateRandomString` and `generateRandomHex` draw from the OS CSPRNG, so their strength is purely a function of length. Grover's algorithm halves the effective entropy of a random secret against a quantum adversary, so to preserve a 128-bit post-quantum margin, size bearer secrets (API keys, session tokens, capability URLs) at **256 bits**: `generateRandomHex(64)` (64 hex chars) or `generateRandomString(44)` (≈262 bits). The defaults (32 chars) are ample for identifiers and classical threat models. `generateUUID` output carries 122 random bits and is designed as a collision-resistant _identifier_ — do not use it as an unguessable bearer token where post-quantum unpredictability matters. See [Post-Quantum Security](#-post-quantum-security).
 
@@ -1631,8 +1636,9 @@ product budget — yet asks for roughly 25,600 OS thread create/joins.
   [128 MiB-decrypt caveat](#browser-argon2id-profile-32-mib-default-and-the-128-mib-decrypt-caveat)
   above: rather than trusting whoever produced the ciphertext, cap what you will
   honour.
-- **Do not echo `CryptoError.message` to untrusted callers.** It names the
-  configured budget and the offending value, which is for your logs.
+- **Do not echo `CryptoError.message` or `CryptoError.cause` to untrusted callers.**
+  The message names the configured budget and the offending value, which is for
+  your logs.
 - **The budget is probeable, but only if you configured it above the defaults.**
   Because an omitted ceiling widens to this instance's own cost, an attacker who
   can submit ciphertexts and observe accept-versus-reject can binary-search each
@@ -1910,7 +1916,8 @@ together do they stop one query from testing k candidates.
 5. **No externally visible difference between success and failure.** The
    response, its status and shape, its timing, and anything the service does
    next should not reveal whether a submitted blob authenticated, failed, or was
-   refused by policy; never return `CryptoError.code` or `CryptoError.message`.
+   refused by policy; never return `CryptoError.code`, `CryptoError.message` or
+   `CryptoError.cause`.
    Because a decrypt under a colliding candidate returns bytes nobody sealed,
    validate the plaintext as strictly as your format allows and answer a
    malformed one exactly as you answer a failed decrypt. This narrows the signal
@@ -2098,7 +2105,7 @@ Everything above is chained into a single command, which stops at the first fail
 npm run verify
 ```
 
-It runs `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball`, and takes roughly two minutes. `prepublishOnly` is defined as exactly `npm run verify`, and the release workflow runs the same command before it packs, so the gate that guards a release and the gate a contributor runs cannot drift apart. `npm run test:coverage` enforces the coverage floor separately (a one-way ratchet: currently 97% statements, 89% branches, 98% functions, 97% lines), and `npm run test:browser` covers the real-Chromium tier.
+It runs `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball`, and takes roughly two minutes. `prepublishOnly` is defined as exactly `npm run verify`, and the release workflow runs the same command before it packs, so the gate that guards a release and the gate a contributor runs cannot drift apart. `npm run test:coverage` enforces the coverage floor separately (a one-way ratchet: currently 97% statements, 90% branches, 98% functions, 97% lines), and `npm run test:browser` covers the real-Chromium tier.
 
 Those commands form three tiers, measured on **2026-09-22** on Node v24.19.0 at the current 28 suites / 1,224 tests. Read FAST and the 1 m 56 s FULL figure as one paired measurement from a single session — that pairing is what makes FULL equal FAST plus the four `check:*` gates. The Jest step dominates every tier and its run-to-run spread is wide (observed 92 s to 140 s across sessions and machine loads), so treat these as an order of magnitude rather than a budget, and re-measure when a tier's contents change:
 
@@ -2160,7 +2167,7 @@ try {
 - `MEMORY_ERROR`: Memory-related errors
 - `VALIDATION_ERROR`: Validation failures
 
-**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **86** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
+**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **87** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
 
 Two consequences worth knowing when writing handlers:
 
@@ -2168,6 +2175,23 @@ Two consequences worth knowing when writing handlers:
 - **A key-derivation failure is re-typed on decrypt paths.** `KEY_DERIVATION_FAILED` / `SYNC_KEY_DERIVATION_FAILED` carry `ENCRYPTION_FAILED` when raised by a direct `deriveKey` / `deriveKeySync` call (a derivation is neither direction), and are re-typed to `DECRYPTION_FAILED` when they surface inside a decrypt. The `code` is preserved either way.
 
 Notable codes beyond the format/parser codes above: `UNSUPPORTED_IN_BROWSER` (type `INVALID_INPUT`) — a Node-only method was called on the [browser build](#-isomorphic-api--browser-support); `ARGON2_NOT_AVAILABLE` (type `MEMORY_ERROR`) — no Argon2id provider is available (in Node, run on 24.7.0+ for the built-in, or install native build tools or `hash-wasm` — see [Argon2 providers](#argon2-providers-native-node-built-in-wasm); in the browser, install `hash-wasm`); `DATA_TOO_LARGE_FOR_GCM` (type `INVALID_INPUT`) — see below; `INPUT_FILE_NOT_FOUND`, `INPUT_FILE_NOT_REGULAR` and `INPUT_FILE_CHANGED` (type `FILE_ERROR`) — a file method cannot use its input, see [Input files](#input-files); and the [container-mode codes](#container-error-codes) such as `CONTAINER_INTEGRITY_FAILED`.
+
+### The original error (`cause`)
+
+When the library turns another error into a `CryptoError`, such as a system error, an OpenSSL or Web Crypto error or a failure inside an Argon2 package, `error.cause` holds the original. Use it to tell apart reasons that share one `code`:
+
+```typescript
+try {
+  await crypto.encryptFile('input.txt', 'output.enc', password);
+} catch (error) {
+  if (error instanceof CryptoError && error.code === 'FILE_ENCRYPTION_FAILED') {
+    const reason = (error.cause as { code?: string } | undefined)?.code;
+    if (reason === 'ENOSPC') console.error('The disk is full');
+  }
+}
+```
+
+There is no `cause` when the library found the problem itself, for example a weak password. When no Argon2id provider could be loaded (`ARGON2_NOT_AVAILABLE`), it is the error of the last one tried, and the message names all of them. `cause` belongs in your own logs, not in a response: it can contain file paths and a stack trace. `JSON.stringify(error)` leaves it out, but `console.log` and many loggers print it.
 
 ### The AES-GCM per-invocation size limit
 

@@ -408,9 +408,14 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
   describe('negatives reject inside the browser', () => {
     it('a wrong password fails to decrypt', async () => {
       const ct = await cm.encryptBytes(fillerBytes(64), PASSWORD);
-      await expect(cm.decryptBytes(ct, WRONG_PASSWORD)).rejects.toThrow(
-        CryptoError
-      );
+      const error: unknown = await cm
+        .decryptBytes(ct, WRONG_PASSWORD)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(CryptoError);
+      // SubtleCrypto's own error is kept as the cause.
+      expect((error as CryptoError).cause).toMatchObject({
+        name: 'OperationError',
+      });
     });
 
     it('a single-bit tamper of the auth tag or an AAD-bound header byte fails', async () => {

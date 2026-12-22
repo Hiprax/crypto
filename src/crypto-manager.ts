@@ -176,7 +176,8 @@ function inputOpenError(error: unknown, inputPath: string): unknown {
     ? new CryptoError(
         `Input file does not exist: ${inputPath}`,
         CryptoErrorType.FILE_ERROR,
-        'INPUT_FILE_NOT_FOUND'
+        'INPUT_FILE_NOT_FOUND',
+        { cause: error }
       )
     : error;
 }
@@ -675,7 +676,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Key derivation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'KEY_DERIVATION_FAILED'
+        'KEY_DERIVATION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -750,7 +752,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous key derivation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'SYNC_KEY_DERIVATION_FAILED'
+        'SYNC_KEY_DERIVATION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -876,7 +879,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'ENCRYPTION_FAILED'
+        'ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -983,7 +987,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'DECRYPTION_FAILED'
+        'DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -1331,7 +1336,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous text encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'SYNC_TEXT_ENCRYPTION_FAILED'
+        'SYNC_TEXT_ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -1506,7 +1512,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous text decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'SYNC_TEXT_DECRYPTION_FAILED'
+        'SYNC_TEXT_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -1631,7 +1638,8 @@ export class CryptoManager extends CryptoCore {
             throw new CryptoError(
               `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
               CryptoErrorType.FILE_ERROR,
-              'OUTPUT_DIR_CREATION_FAILED'
+              'OUTPUT_DIR_CREATION_FAILED',
+              { cause: dirError }
             );
           }
         }
@@ -1924,7 +1932,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `File encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'FILE_ENCRYPTION_FAILED'
+        'FILE_ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -2051,7 +2060,8 @@ export class CryptoManager extends CryptoCore {
             throw new CryptoError(
               `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
               CryptoErrorType.FILE_ERROR,
-              'OUTPUT_DIR_CREATION_FAILED'
+              'OUTPUT_DIR_CREATION_FAILED',
+              { cause: dirError }
             );
           }
         }
@@ -2416,7 +2426,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `File decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'FILE_DECRYPTION_FAILED'
+        'FILE_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -2536,7 +2547,8 @@ export class CryptoManager extends CryptoCore {
           throw new CryptoError(
             `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
             CryptoErrorType.FILE_ERROR,
-            'OUTPUT_DIR_CREATION_FAILED'
+            'OUTPUT_DIR_CREATION_FAILED',
+            { cause: dirError }
           );
         }
       }
@@ -2692,7 +2704,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous file encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'SYNC_FILE_ENCRYPTION_FAILED'
+        'SYNC_FILE_ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -2810,7 +2823,8 @@ export class CryptoManager extends CryptoCore {
           throw new CryptoError(
             `Cannot create output directory: ${dirError instanceof Error ? dirError.message : 'Unknown error'}`,
             CryptoErrorType.FILE_ERROR,
-            'OUTPUT_DIR_CREATION_FAILED'
+            'OUTPUT_DIR_CREATION_FAILED',
+            { cause: dirError }
           );
         }
       }
@@ -3121,7 +3135,8 @@ export class CryptoManager extends CryptoCore {
       throw new CryptoError(
         `Synchronous file decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'SYNC_FILE_DECRYPTION_FAILED'
+        'SYNC_FILE_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }

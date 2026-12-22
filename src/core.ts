@@ -1439,7 +1439,9 @@ export abstract class CryptoCore {
       return new CryptoError(
         error.message,
         CryptoErrorType.DECRYPTION_FAILED,
-        error.code
+        error.code,
+        // The original cause, not `error`: the retry policy looks one level deep.
+        { cause: readOption(error, 'cause') }
       );
     }
     return error;
@@ -1598,7 +1600,8 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Key derivation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'KEY_DERIVATION_FAILED'
+        'KEY_DERIVATION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -1695,7 +1698,8 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'ENCRYPTION_FAILED'
+        'ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -1891,7 +1895,8 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'DECRYPTION_FAILED'
+        'DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -1965,7 +1970,8 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Text encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'TEXT_ENCRYPTION_FAILED'
+        'TEXT_ENCRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -2041,7 +2047,8 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Text decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'TEXT_DECRYPTION_FAILED'
+        'TEXT_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }
@@ -2549,7 +2556,8 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Container encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
-        'CONTAINER_ENCRYPTION_FAILED'
+        'CONTAINER_ENCRYPTION_FAILED',
+        { cause: error }
       );
     } finally {
       // The encoded copies of the caller's metadata strings.
@@ -2743,7 +2751,8 @@ export abstract class CryptoCore {
       throw new CryptoError(
         `Container decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.DECRYPTION_FAILED,
-        'CONTAINER_DECRYPTION_FAILED'
+        'CONTAINER_DECRYPTION_FAILED',
+        { cause: error }
       );
     }
   }

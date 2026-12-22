@@ -762,6 +762,58 @@ describe('RetryConfig inherited from Object.prototype', () => {
     expect(injected).not.toHaveBeenCalled();
   });
 
+  // The default policy retries a CryptoError only for a transient `cause.code`.
+  // Inherited values must not turn every failure into a transient one.
+  it.each<[string, Record<string, unknown>, ErrorOptions | undefined]>([
+    ['cause', { cause: { code: 'EBUSY' } }, undefined],
+    ['code', { code: 'EBUSY' }, { cause: new Error('bad tag') }],
+  ])(
+    'does not take a polluted %s for a transient failure',
+    async (_key, poison, options) => {
+      const failed = Object.assign(
+        new CryptoError(
+          'wrong password',
+          nodeEntry.CryptoErrorType.DECRYPTION_FAILED,
+          'DECRYPTION_FAILED'
+        ),
+        options
+      );
+      const config = { maxRetries: 2, baseDelay: 5 };
+      expect(
+        await whilePolluted(poison, () => observe(config, failed))
+      ).toEqual({ calls: 1, delays: [], message: 'wrong password' });
+    }
+  );
+
+  // A decrypt method gives a failed key derivation another type. Doing so must
+  // not make an inherited cause the error's own.
+  it('does not copy a polluted cause into a re-typed key-derivation error', async () => {
+    const manager = new nodeEntry.CryptoManager(CHEAP);
+    const sealed = await manager.encryptBytes(new Uint8Array(1), PASSWORD);
+    jest
+      .spyOn(
+        manager as unknown as { deriveKeyBytes: () => Promise<Uint8Array> },
+        'deriveKeyBytes'
+      )
+      .mockRejectedValue(
+        new CryptoError(
+          'Key derivation failed',
+          nodeEntry.CryptoErrorType.ENCRYPTION_FAILED,
+          'KEY_DERIVATION_FAILED'
+        )
+      );
+    const error = await whilePolluted({ cause: { code: 'EBUSY' } }, () =>
+      manager.decryptBytes(sealed, PASSWORD).catch((e: unknown) => e)
+    );
+    expect(error).toMatchObject({
+      type: nodeEntry.CryptoErrorType.DECRYPTION_FAILED,
+      code: 'KEY_DERIVATION_FAILED',
+    });
+    expect(
+      Object.getOwnPropertyDescriptor(error as object, 'cause')?.value
+    ).toBeUndefined();
+  });
+
   it('reads every setting once, so changing the config during the retries has no effect', async () => {
     const config: RetryConfig = {
       maxRetries: 2,

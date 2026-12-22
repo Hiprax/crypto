@@ -618,7 +618,8 @@ async function importArgon2Hasher(): Promise<Argon2Hasher> {
         `Native error: ${nativeMsg}. Node built-in error: ${builtinMsg}. ` +
         `WASM error: ${wasmMsg}.`,
       CryptoErrorType.MEMORY_ERROR,
-      'ARGON2_NOT_AVAILABLE'
+      'ARGON2_NOT_AVAILABLE',
+      { cause: wasmError }
     );
   }
 }
@@ -829,7 +830,8 @@ async function nodeAeadDecrypt(
     throw new CryptoError(
       `Decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
       CryptoErrorType.DECRYPTION_FAILED,
-      'DECRYPTION_FAILED'
+      'DECRYPTION_FAILED',
+      { cause: error }
     );
   }
 }

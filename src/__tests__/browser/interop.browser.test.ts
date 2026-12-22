@@ -33,6 +33,8 @@
  *      the container's portability is proven outside a Node process.
  *   7. A manager holding a `defaultPassphrase` refuses an explicit `''` or `null`
  *      password instead of silently using the held one, on all six methods.
+ *   8. With `strictEncoding`, `decryptText` opens the exact string that encrypting
+ *      produced and refuses the same ciphertext written in another way.
  *
  * Unlike the Node suite, this one does NOT gate on Argon2id availability: the
  * browser IS the target runtime, so if hash-wasm cannot derive here that is a
@@ -542,6 +544,37 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
       expect(bytesEqual(await holding.decryptBytes(sealed), bytes)).toBe(true);
       const opened = await holding.decryptContainer(container);
       expect(bytesEqual(opened.data, bytes)).toBe(true);
+    });
+  });
+
+  describe('strictEncoding', () => {
+    it('refuses a rewritten ciphertext string that the default manager opens, and opens the original', async () => {
+      const text = 'one token, one string';
+      const lenient = new CryptoManager(LOW_COST);
+      const strict = new CryptoManager({ ...LOW_COST, strictEncoding: true });
+      const sealed = await lenient.encryptText(text, PASSWORD);
+      const rewritten = {
+        'an inserted line break': `${sealed.slice(0, 40)}\n${sealed.slice(40)}`,
+        'text after an =': `${sealed}=NOT-PART-OF-IT`,
+        // The header holds zero bytes, so there is always an A.
+        'U+0141 for A': sealed.replace('A', '\u0141'),
+      };
+
+      for (const [name, other] of Object.entries(rewritten)) {
+        expect(other, name).not.toBe(sealed);
+        expect(await lenient.decryptText(other, PASSWORD), name).toBe(text);
+        const outcome = await strict.decryptText(other, PASSWORD).then(
+          () => 'resolved',
+          (error: unknown) => error
+        );
+        expect(outcome, name).toBeInstanceOf(CryptoError);
+        expect(outcome, name).toMatchObject({
+          type: CryptoErrorType.INVALID_INPUT,
+          code: 'INVALID_BASE64URL',
+        });
+      }
+
+      expect(await strict.decryptText(sealed, PASSWORD)).toBe(text);
     });
   });
 

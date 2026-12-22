@@ -86,7 +86,10 @@ treated as security incidents:
 - **Cryptographic correctness.** Wrong algorithm parameters, incorrect padding,
   authentication-tag verification bypasses, malleable ciphertexts, KDF usage
   bugs, or any deviation from the documented constructions (AES-256-GCM,
-  Argon2id, PBKDF2-HMAC-SHA256).
+  Argon2id, PBKDF2-HMAC-SHA256). That `decryptText` and `decryptTextSync`
+  accept the same ciphertext bytes written as different strings is documented
+  behaviour; the `strictEncoding` option turns it off (see `README.md`, "One
+  ciphertext, many strings").
 - **Key handling.** Keys derived from the wrong inputs, key material reused
   unsafely (e.g. AES-GCM `(key, iv)` reuse from the high-level API), keys
   leaking through error messages or unexpected return values, or key material

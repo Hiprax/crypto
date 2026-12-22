@@ -282,6 +282,7 @@ function snapshotOptions(
     legacyPbkdf2Iterations: readOption(supplied, 'legacyPbkdf2Iterations'),
     skipPasswordValidation: readOption(supplied, 'skipPasswordValidation'),
     legacyHeaderAad: readOption(supplied, 'legacyHeaderAad'),
+    strictEncoding: readOption(supplied, 'strictEncoding'),
     decryptKdfLimits: readOption(supplied, 'decryptKdfLimits'),
   };
 }
@@ -862,6 +863,11 @@ export abstract class CryptoCore {
    */
   protected readonly legacyHeaderAad: boolean;
   /**
+   * When true, a ciphertext string must be in the exact form encrypting
+   * produces; see {@link decodeEncryptedText}. Default false.
+   */
+  protected readonly strictEncoding: boolean;
+  /**
    * The runtime-specific cryptographic engine (Node `node:crypto` or the
    * browser SubtleCrypto + hash-wasm). Injected by the concrete subclass so
    * the shared core can perform its crypto without importing any runtime
@@ -1146,6 +1152,20 @@ export abstract class CryptoCore {
     // affects v1 ciphertexts only — v0 ciphertexts always use `this.aad`
     // alone (they have no header to bind).
     this.legacyHeaderAad = options.legacyHeaderAad === true;
+
+    // Refused rather than read as "off": a caller who passes `'true'` asked for
+    // the protection and must not be left without it.
+    if (
+      options.strictEncoding !== undefined &&
+      typeof options.strictEncoding !== 'boolean'
+    ) {
+      throw new CryptoError(
+        'strictEncoding must be a boolean',
+        CryptoErrorType.INVALID_INPUT,
+        'INVALID_STRICT_ENCODING'
+      );
+    }
+    this.strictEncoding = options.strictEncoding ?? false;
 
     // Resolve the decrypt-side KDF budget LAST, because an omitted ceiling
     // widens to this instance's own cost and that is only known once
@@ -1520,8 +1540,8 @@ export abstract class CryptoCore {
    * Node/browser split. With a host decoder in the wire path it could. The
    * exposure is narrow — canonical strings (everything this library emits)
    * have exactly one decoding, so a divergence could only appear on malformed
-   * or lenient input, which fails GCM authentication anyway — and it is
-   * guarded: the codec suite runs its leniency properties against the host
+   * or lenient input, and bytes that differ from the sealed ones fail GCM
+   * authentication — and it is guarded: the codec suite runs its leniency properties against the host
    * decoder as an oracle on whatever runtime the test tier uses, so a host
    * behaviour change surfaces there rather than in production.
    *
@@ -1530,6 +1550,33 @@ export abstract class CryptoCore {
    */
   protected decodeBase64url(s: string): Uint8Array {
     return base64urlToBytes(s);
+  }
+
+  /**
+   * Decode a ciphertext string that is about to be decrypted. The only way from
+   * a string to {@link decodeBase64url} for a decrypt method, so that
+   * `strictEncoding` holds for all of them.
+   *
+   * With `strictEncoding` the WHOLE string must be canonical (checked by
+   * {@link isValidBase64url}); otherwise the decoder's leniency applies. Call it
+   * before any key derivation. The error does not repeat the input.
+   *
+   * @param encryptedText - a non-empty ciphertext string
+   * @returns the decoded bytes, owned by the caller
+   * @throws CryptoError (`INVALID_INPUT` / `INVALID_BASE64URL`) if
+   *   `strictEncoding` is on and the string is not canonical
+   */
+  protected decodeEncryptedText(encryptedText: string): Uint8Array {
+    if (this.strictEncoding && !isValidBase64url(encryptedText)) {
+      throw new CryptoError(
+        'Encrypted text is not in the exact base64url form that encrypting ' +
+          'produces (no padding, whitespace or other characters), which ' +
+          'strictEncoding requires',
+        CryptoErrorType.INVALID_INPUT,
+        'INVALID_BASE64URL'
+      );
+    }
+    return this.decodeBase64url(encryptedText);
   }
 
   /**
@@ -1987,8 +2034,9 @@ export abstract class CryptoCore {
    * magic-collision recovery and `KDF_PARAMS_OUT_OF_BOUNDS` re-throw) lives in
    * {@link decryptBytes}, so the text path and the byte path cannot drift.
    *
-   * Empty or non-string input is rejected with `INVALID_ENCRYPTED_TEXT`. A
-   * non-CryptoError that escapes {@link decryptBytes} is wrapped as
+   * Empty or non-string input is rejected with `INVALID_ENCRYPTED_TEXT`, and,
+   * with `strictEncoding`, a string that is not canonical base64url with
+   * `INVALID_BASE64URL`. A non-CryptoError that escapes {@link decryptBytes} is wrapped as
    * `TEXT_DECRYPTION_FAILED`; every confidentiality-relevant failure (wrong
    * password, tampering) surfaces as the generic `DECRYPTION_FAILED` produced
    * by {@link decryptBytes} (no padding/auth oracle).
@@ -2022,13 +2070,14 @@ export abstract class CryptoCore {
     let combinedBytes: Uint8Array | null = null;
     let plaintext: Uint8Array | null = null;
     try {
-      // Decoded through the {@link decodeBase64url} seam. The Node override
+      // Decoded through {@link decodeEncryptedText}, which applies
+      // `strictEncoding` and calls the decode seam. The Node override
       // returns a POOLED `Buffer` (a view at a non-zero `byteOffset`) for any
       // result up to half of `Buffer.poolSize`; every consumer below is
       // offset-safe, and
       // `secureClear` zeroes only this view's own range, never the rest of
       // the pool.
-      combinedBytes = this.decodeBase64url(encryptedText);
+      combinedBytes = this.decodeEncryptedText(encryptedText);
       plaintext = await this.decryptBytes(combinedBytes, password);
       const result = utf8Decode(plaintext);
       this.secureClear(plaintext);

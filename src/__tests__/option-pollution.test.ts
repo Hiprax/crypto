@@ -84,6 +84,7 @@ const MANAGER_KEYS = {
   legacyPbkdf2Iterations: true,
   skipPasswordValidation: true,
   legacyHeaderAad: true,
+  strictEncoding: true,
   decryptKdfLimits: true,
 } as const satisfies Record<keyof CryptoManagerOptions, true>;
 
@@ -324,6 +325,15 @@ const MANAGER_CASES: ManagerCases = {
       );
     },
   },
+  strictEncoding: {
+    poison: true,
+    // A padded string opens only while the option is off.
+    observe: options => {
+      const manager = new CryptoManager(options);
+      const sealed = manager.encryptTextSync('x', PASSWORD);
+      return outcome(() => manager.decryptTextSync(`${sealed}=`, PASSWORD));
+    },
+  },
 };
 
 describe('CryptoManagerOptions inherited from Object.prototype', () => {
@@ -551,6 +561,7 @@ describe('Option objects that are not plain literals', () => {
       legacyMode: 'strict',
       skipPasswordValidation: false,
       legacyHeaderAad: false,
+      strictEncoding: false,
       decryptKdfLimits: limits as DecryptKdfLimits,
     } satisfies Required<CryptoManagerOptions>);
 

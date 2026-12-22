@@ -288,6 +288,33 @@ export interface CryptoManagerOptions {
    */
   legacyHeaderAad?: boolean;
   /**
+   * If `true`, `decryptText` and `decryptTextSync` accept only the exact form
+   * of a ciphertext string that encrypting produces: base64url without padding,
+   * line breaks or other additions. Anything else is refused with
+   * `INVALID_BASE64URL` before a key is derived. Defaults to `false`.
+   *
+   * By default the two methods ignore characters that do not belong to the
+   * encoding, stop at `=`, read `+` and `/` as `-` and `_`, and read some
+   * non-ASCII characters as a letter (`U+0141` as `A`). A ciphertext that
+   * was line-wrapped or converted on its way still opens, but anyone can also
+   * rewrite it into any number of other strings that open, without knowing the
+   * password. Set this option if your application recognises a ciphertext by
+   * its string, for example in a list of used tokens or as a cache key.
+   *
+   * Limits:
+   *
+   * - Text encrypted by version 0.9.0 or older is standard base64, and most of
+   *   it is refused. Convert the stored strings once with
+   *   `bytesToBase64url(base64urlToBytes(text))`. Do not convert each string
+   *   as it arrives and then look up the original: that brings the other forms
+   *   back. Convert the entries of an existing list of used tokens too.
+   * - With `legacyHeaderAad: true` the header is not authenticated: it can be
+   *   changed, and sometimes removed, and the ciphertext still opens.
+   * - Methods that take bytes or files, and `inspectHeader`, are not affected;
+   *   `inspectHeader` always requires the exact form.
+   */
+  strictEncoding?: boolean;
+  /**
    * Ceilings (and optional floors) on the KDF cost this manager will honour
    * from a ciphertext's own header when decrypting. See
    * {@link DecryptKdfLimits} for the threat this closes, the per-field

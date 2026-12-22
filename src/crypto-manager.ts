@@ -539,8 +539,8 @@ export class CryptoManager extends CryptoCore {
    * consumer: `format-core.ts`'s `viewOf` and `core.ts`'s `viewOf` bind
    * `byteOffset`/`byteLength` explicitly, `CryptoCore.decryptBytes` extracts
    * its components with `subarray`, and `secureClear`'s `fill(0)` zeroes only
-   * this view's own range rather than the shared pool. `decryptTextSync` has
-   * always fed the same pooled buffer to the same parsing code.
+   * this view's own range rather than the shared pool. `decryptTextSync` feeds
+   * the same pooled memory to the same parsing code.
    *
    * @param s - the encoded string
    * @returns the decoded bytes (a pooled `Buffer` view for small results)
@@ -1353,7 +1353,8 @@ export class CryptoManager extends CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @returns Decrypted text
-   * @throws CryptoError if decryption fails
+   * @throws CryptoError if decryption fails, or, with `strictEncoding`, if the
+   *   string is not canonical base64url (`INVALID_BASE64URL`)
    */
   public decryptTextSync(encryptedText: string, password?: string): string {
     if (!encryptedText || typeof encryptedText !== 'string') {
@@ -1373,8 +1374,15 @@ export class CryptoManager extends CryptoCore {
     // Hoisted for the same reason, as in `decryptText`.
     let combined: Buffer | null = null;
     try {
-      // Decode base64url
-      combined = Buffer.from(encryptedText, 'base64url');
+      // Decoded as in `decryptText`, `strictEncoding` included. The result is
+      // wrapped as a view of the same memory, because the Node header helpers
+      // below take only a `Buffer`; clearing `combined` clears both.
+      const decoded = this.decodeEncryptedText(encryptedText);
+      combined = Buffer.from(
+        decoded.buffer,
+        decoded.byteOffset,
+        decoded.byteLength
+      );
 
       // Detect format version (v1 magic vs legacy v0).
       // For v1 ciphertexts, the iteration count is read from the header.

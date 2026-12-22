@@ -21,7 +21,7 @@
 | **Getting started** | [Features](#-features) · [Installation](#-installation) · [Module system](#module-system) · [Argon2 providers](#argon2-providers-native-node-built-in-wasm) · [Browser build](#browser-build) · [CommonJS interop](#commonjs-interop) · [Quick Start](#-quick-start)                                                                                                            |
 | **Reference**       | [API Reference](#-api-reference) · [Constructor options](#constructor) · [Methods](#methods) · [Types and enums](#types-and-enums) · [Utility functions](#utility-functions) · [Wire-format and codec exports](#wire-format-and-codec-exports) · [Full export surface](#full-export-surface-at-a-glance)                                                                        |
 | **Runtimes**        | [Isomorphic API & browser support](#-isomorphic-api--browser-support) · [Cross-runtime interop](#cross-runtime-interop) · [Browser Argon2id profile](#browser-argon2id-profile-32-mib-default-and-the-128-mib-decrypt-caveat) · [CSP for WASM](#content-security-policy-wasm) · [Node-only methods in the browser](#node-only-methods-throw-in-the-browser)                     |
-| **Formats**         | [Ciphertext format (v1)](#ciphertext-format-v1) · [Container mode (v2)](#-container-mode-v2-envelope) · [Container format (v2)](#container-format-v2) · [Telling the formats apart](#telling-the-formats-apart)                                                                                                                                                                 |
+| **Formats**         | [Ciphertext format (v1)](#ciphertext-format-v1) · [Container mode (v2)](#-container-mode-v2-envelope) · [Container format (v2)](#container-format-v2) · [Telling the formats apart](#telling-the-formats-apart) · [One ciphertext, many strings](#one-ciphertext-many-strings)                                                                                                                                                                 |
 | **Configuration**   | [Sync vs async](#asynchronous-vs-synchronous-operations) · [Progress callbacks](#progress-callbacks-for-file-ops) · [Security levels](#security-levels) · [Password requirements](#password-requirements)                                                                                                                                                                       |
 | **Security**        | [Security features](#-security-features) · [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext) · [Key commitment](#aes-gcm-is-not-key-committing) · [(key, IV) reuse boundary](#aes-gcm-key-iv-reuse--security-boundary-for-the-low-level-api) · [Post-quantum security](#-post-quantum-security) · [Threat model](#-threat-model) · [SECURITY.md](SECURITY.md) |
 | **Errors**          | [Error handling](#-error-handling) · [Error types](#error-types) · [The original error](#the-original-error-cause) · [AES-GCM size limit](#the-aes-gcm-per-invocation-size-limit) · [Container error codes](#container-error-codes)                                                                                                                                                                                               |
@@ -361,6 +361,7 @@ const crypto = new CryptoManager(options?: CryptoManagerOptions);
 - `skipPasswordValidation` (boolean): When `true`, the constructor skips strength validation of `defaultPassphrase` only (default: `false`). This does **not** disable encryption-time password validation, and does **not** disable Unicode NFC normalisation — use it solely to construct a manager for decrypting legacy data whose password predates the current strength rules. See [Password Requirements](#password-requirements).
 - `decryptKdfLimits` (object): Ceilings — and optional floors — on the KDF cost this manager will honour from a **ciphertext's own header** when decrypting. A ciphertext carries the Argon2id/PBKDF2 parameters that produced it, and those bytes are not authenticated until after a key has been derived, so they control how much work an attacker can make you do before you can reject their input. Defaults to a generous but bounded budget (Node: `maxMemoryCost: 2 ** 19` = 512 MiB, `maxTimeCost: 10`, `maxParallelism: 16`, `maxWork: 2 ** 22` KiB-passes, `maxPbkdf2Iterations: 2_000_000`; the browser build is tighter still at `2 ** 18` / `2 ** 20`). Each omitted ceiling widens to _this instance's own_ cost, so a manager can always decrypt its own output. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext).
 - `legacyHeaderAad` (boolean): Backward-compat shim for v1 ciphertexts produced by **v1.0.0** (default: `false`). When `true`, v1 ciphertext AAD reverts to the v1.0.0 format (just `aad`, header bytes not bound) so v1.0.0-produced ciphertexts still decrypt; the default `false` binds the header bytes into the AAD. Affects v1 ciphertexts only (v0 always uses `aad` alone). Leave `false` for new code; use only as a temporary migration aid. See [Migration: v1.0.0 → v1.1.0](#migration-v100--v110).
+- `strictEncoding` (boolean): When `true`, `decryptText` and `decryptTextSync` accept only the exact string that encrypting produced, and refuse any other form of it with `INVALID_BASE64URL` before deriving a key (default: `false`). Set it if your application recognises a ciphertext by its string, for example in a list of used tokens. See [One ciphertext, many strings](#one-ciphertext-many-strings).
 
 **Every option is validated in the constructor, so a misconfiguration fails at construction rather than at first use.** Each rejection is a `CryptoError` with a specific `code`:
 
@@ -373,6 +374,7 @@ const crypto = new CryptoManager(options?: CryptoManagerOptions);
 | `legacyPbkdf2Iterations` not a positive integer / above `10_000_000`                                                                                                                                                                                                                                           | `INVALID_LEGACY_PBKDF2_ITERATIONS` / `LEGACY_PBKDF2_ITERATIONS_TOO_LARGE` | `INVALID_INPUT`    |
 | `legacyMode` not one of `'auto'`/`'strict'`/`'reject'`                                                                                                                                                                                                                                                         | `INVALID_LEGACY_MODE`                                                     | `INVALID_INPUT`    |
 | `aad` not a string                                                                                                                                                                                                                                                                                             | `INVALID_AAD`                                                             | `INVALID_INPUT`    |
+| `strictEncoding` not a boolean                                                                                                                                                                                                                                                                                 | `INVALID_STRICT_ENCODING`                                                 | `INVALID_INPUT`    |
 | `defaultPassphrase` too weak (unless `skipPasswordValidation: true`)                                                                                                                                                                                                                                           | `WEAK_PASSWORD`                                                           | `INVALID_PASSWORD` |
 | `decryptKdfLimits` not a plain object / a ceiling that is not a positive integer / a floor that is negative / a floor above the largest value its ceilings can actually reach (`min(maxWork, maxMemoryCost × maxTimeCost)`, so an unsatisfiable policy is caught at construction rather than on first decrypt) | `INVALID_DECRYPT_KDF_LIMITS`                                              | `INVALID_INPUT`    |
 | any `decryptKdfLimits` field — ceiling **or** floor — above the corresponding wire-format cap (no header could carry such a value, so the limit could never bind)                                                                                                                                              | `DECRYPT_KDF_LIMIT_TOO_LARGE`                                             | `INVALID_INPUT`    |
@@ -401,7 +403,7 @@ const encrypted = await crypto.encryptText('Hello World');
 
 ##### `decryptText(encryptedText: string, password?: string): Promise<string>`
 
-Decrypts text with a password. If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used.
+Decrypts text with a password. If you omit `password` (or pass `undefined`) and a default passphrase is set, the default passphrase is used. By default a string that was line-wrapped or converted to standard base64 opens too; `strictEncoding: true` refuses it, see [One ciphertext, many strings](#one-ciphertext-many-strings).
 
 ```typescript
 const decrypted = await crypto.decryptText(encrypted, 'MySecureP@ssw0rd123!');
@@ -446,7 +448,7 @@ const encrypted = crypto.encryptTextSync('Hello World');
 
 ##### `decryptTextSync(encryptedText: string, password?: string): string`
 
-Synchronous version of text decryption. Uses PBKDF2 for key derivation instead of Argon2id for synchronous operation.
+Synchronous version of text decryption. Uses PBKDF2 for key derivation instead of Argon2id for synchronous operation. `strictEncoding` applies as in `decryptText`.
 
 ```typescript
 const decrypted = crypto.decryptTextSync(encrypted, 'MySecureP@ssw0rd123!');
@@ -987,6 +989,8 @@ Three notes that decide whether code written against these behaves the same in b
   line-wrapped input decodes), accepts the standard `+`/`/` alphabet as aliases, and
   discards an incomplete trailing sextet. `isValidBase64url`, by contrast, is a strict
   **canonical** check: it returns `true` for exactly the strings `bytesToBase64url` emits.
+  `decryptText` and `decryptTextSync` are as lenient as `base64urlToBytes` unless
+  `strictEncoding` is on; see [One ciphertext, many strings](#one-ciphertext-many-strings).
 - **`packHeader` / `parseHeader` run the same logic the library runs on itself**, DoS caps
   and RFC 9106 floor included, so a header `parseHeader` rejects is one no decrypt path
   would have honoured.
@@ -1512,6 +1516,28 @@ Two details make this correct rather than merely plausible:
 - **Use `MAGIC_BYTES`, not the exported `hasMagic()`, on a `Uint8Array`.** The Node entry's `hasMagic` keeps its original contract of accepting only a real `Buffer` and returns `false` for anything else, while `encryptBytes` / `encryptContainer` return a plain `Uint8Array` in both runtimes. The browser entry's `hasMagic` accepts any `Uint8Array`. The byte comparison above behaves identically on both entries; `hasMagic` does not. Wrap the value (`hasMagic(Buffer.from(bytes))`) if you want the Node helper specifically. The same `Buffer`-only contract applies to the exported **`parseHeader`**, which throws `INVALID_HEADER_INPUT` on a plain `Uint8Array` from the Node entry — the `inspectHeader` _method_ used above takes `Uint8Array` and works on both entries, which is why the example calls that instead.
 
 Note that `inspectHeader` is deliberately **not** part of this decision: it parses v1 headers only and throws `UNSUPPORTED_VERSION` on a container. Classify first, then call it on the v1 branch.
+
+#### One ciphertext, many strings
+
+By default `decryptText` and `decryptTextSync` read their input as Node's own decoder does: they skip characters that do not belong to the encoding, stop at the first `=`, take `+` and `/` for `-` and `_`, and take some non-ASCII characters for a letter (`Ł` for `A`). A ciphertext that was line-wrapped or converted to standard base64 on its way therefore still opens.
+
+It also means that anyone can write one ciphertext as any number of other strings that open, without knowing the password. They learn nothing and cannot change the text. But an application that recognises a ciphertext **by its string** is fooled: a used token with a space added is not found in the list of used tokens. If yours does that, turn the leniency off:
+
+```typescript
+const cm = new CryptoManager({ strictEncoding: true });
+
+await cm.decryptText(token, password); // the exact string: opens
+await cm.decryptText(`${token} `, password); // throws INVALID_BASE64URL
+```
+
+The refusal comes before any key derivation. With the option on, nobody without the password can turn a string that opens into a different one that opens (`legacyHeaderAad` is an exception, see below). Someone who has the password can always encrypt the same text again, so an ID inside the encrypted text is the better thing to remember.
+
+What to know before you turn it on:
+
+- **Text encrypted by version 0.9.0 or older** is standard base64, and most of it is refused. Convert the stored strings once with `bytesToBase64url(base64urlToBytes(text))`. Do not convert each string as it arrives and then look up the original: that brings the other forms back.
+- **A list of used tokens that you already have** may hold some in another form. Convert its entries in the same way, or such a token opens once more in its exact form.
+- **With `legacyHeaderAad: true`** the header is not authenticated: it can be changed, and sometimes removed, and the ciphertext still opens.
+- **Only the two text methods change.** The methods for bytes, containers and files do not take the ciphertext as a string, and `inspectHeader` always requires the exact form.
 
 ### Decrypting untrusted ciphertext
 
@@ -2167,7 +2193,7 @@ try {
 - `MEMORY_ERROR`: Memory-related errors
 - `VALIDATION_ERROR`: Validation failures
 
-**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **87** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
+**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **88** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
 
 Two consequences worth knowing when writing handlers:
 

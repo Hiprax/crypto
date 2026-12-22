@@ -11,6 +11,16 @@
   constructor takes it as an optional fourth argument, `{ cause }`. Types, codes and messages do not change.
   `JSON.stringify` leaves `cause` out, but `console.log` and many loggers print it, with file paths and a stack trace.
 - **New error code `INVALID_RETRY_CONFIG`** (`src/utils.ts`), type `INVALID_INPUT`: see `retryWithBackoff` below.
+- **New option `strictEncoding`: accept a ciphertext string only in the exact form that encrypting produced**
+  (`src/types.ts`, `src/core.ts`, `src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/strict-encoding.test.ts`, `src/__tests__/option-pollution.test.ts`, `src/__tests__/codec-seam.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). `decryptText` and `decryptTextSync` also open a string with
+  added spaces or line breaks, with text after an `=`, or with `+` and `/`. That is still the default. But it lets
+  anyone rewrite a ciphertext into other strings that open, without the password, which defeats an application that
+  recognises a ciphertext by its string, for example in a list of used tokens. With `strictEncoding: true` both methods
+  refuse such a string with `INVALID_BASE64URL` before deriving a key. A value that is not a boolean is refused with the
+  new code `INVALID_STRICT_ENCODING` (type `INVALID_INPUT`). Text encrypted by version 0.9.0 or older is standard
+  base64: convert it once before you turn the option on. `README.md` says how, and lists the other limits.
 
 ### Changed
 

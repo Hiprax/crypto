@@ -47,11 +47,19 @@
  * where a missing provider is a hard failure. The seam-level assertions (1),
  * (2), (3) and (5) need no KDF at all and always run.
  */
-import { describe, it, expect, beforeAll, jest } from '@jest/globals';
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterEach,
+  jest,
+} from '@jest/globals';
 import { CryptoManager as NodeCryptoManager } from '../crypto-manager';
 import { CryptoManager as BrowserCryptoManager } from '../crypto-manager.browser';
 import { CryptoError } from '../types';
 import {
+  bytesToHex,
   bytesToBase64url,
   base64urlToBytes,
   isValidBase64url,
@@ -450,6 +458,54 @@ describe('base64url codec seam — the Node override cannot change a wire byte',
       }
     }
   }, 60_000);
+
+  describe('decode seam and the Node version', () => {
+    // Node up to 22.23, 24.23 and 26.14 cuts a code unit above 0xFF to its low
+    // 8 bits; 22.24.0, 24.24.0 and 26.15.0 skip it. The stubs behave like each,
+    // so the case can fail on whichever version runs it.
+    const BEYOND_LATIN1 = /[\u0100-\uffff]/g;
+    const HOSTS = [
+      ['cuts to 8 bits', (unit: string): number => unit.charCodeAt(0) & 0xff],
+      ['skips', (): number => 0x20], // a space, which every version skips
+    ] as const;
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it.each(HOSTS)(
+      'decodes a character above U+00FF the same when the host decoder %s it',
+      (_name, replacement) => {
+        const from = Buffer.from.bind(Buffer) as (
+          value: unknown,
+          ...rest: unknown[]
+        ) => Buffer;
+        const host = jest
+          .spyOn(Buffer, 'from')
+          .mockImplementation(((value: unknown, ...rest: unknown[]) =>
+            from(
+              typeof value === 'string' && rest[0] === 'base64url'
+                ? value.replace(BEYOND_LATIN1, unit =>
+                    String.fromCharCode(replacement(unit))
+                  )
+                : value,
+              ...rest
+            )) as typeof Buffer.from);
+
+        const decoded = [
+          'SGVsbG8\u0141', // "SGVsbG8A"
+          'SGVs\u013dbG8g', // low byte 0x3D is "=", which ends the input
+          'SGVs\u0100bG8g', // low byte 0x00 is skipped
+        ].map(text => bytesToHex(Uint8Array.from(nodeProbe.callDecode(text))));
+        // A string without such a character still takes the fast path.
+        host.mockClear();
+        nodeProbe.callDecode('SGVsbG8g');
+
+        expect(decoded).toEqual(['48656c6c6f00', '48656c', '48656c6c6f20']);
+        expect(host).toHaveBeenCalledWith('SGVsbG8g', 'base64url');
+      }
+    );
+  });
 
   describe('encode seam', () => {
     it.each(BYTE_CASES)(

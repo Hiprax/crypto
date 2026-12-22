@@ -1769,9 +1769,10 @@ export abstract class CryptoCore {
    * exposure is narrow — canonical strings (everything this library emits)
    * have exactly one decoding, so a divergence could only appear on malformed
    * or lenient input, and bytes that differ from the sealed ones fail GCM
-   * authentication — and it is guarded: the codec suite runs its leniency properties against the host
-   * decoder as an oracle on whatever runtime the test tier uses, so a host
-   * behaviour change surfaces there rather than in production.
+   * authentication. It has happened once: Node 22.24.0, 24.24.0 and 26.15.0
+   * changed how a code unit above 0xFF is read. The Node override therefore
+   * gives such strings to this decoder. For the rest, the codec suite compares
+   * the two decoders on whatever version runs it.
    *
    * @param s - the encoded string
    * @returns the decoded bytes

@@ -4,7 +4,9 @@
  * This module depends on nothing but `Uint8Array`, `TextEncoder`, and
  * `TextDecoder`, so the exact same code runs unchanged in Node and the
  * browser (no Node global, no Node builtin). Every function is
- * byte-for-byte compatible with the equivalent Node byte-buffer operation:
+ * byte-for-byte compatible with the equivalent Node byte-buffer operation,
+ * with one limit for `base64urlToBytes`, stated there: newer versions of Node
+ * read a character above U+00FF differently.
  *
  *   - `bytesToBase64url(b)`  === `<node-buffer>.from(b).toString('base64url')`
  *   - `base64urlToBytes(s)`  === `new Uint8Array(<node-buffer>.from(s, 'base64url'))`
@@ -47,8 +49,8 @@ for (let index = 0; index < B64URL_CHARS.length; index += 1) {
 /**
  * Reverse lookup indexed by a BYTE value (0..255) -> 6-bit sextet value, or -1
  * for any byte that is not a base64 alphabet character. {@link base64urlToBytes}
- * indexes this with `codeUnit & 0xFF`, mirroring Node's base64 decoder, which
- * truncates each UTF-16 code unit to its low 8 bits before classifying it. A
+ * indexes this with `codeUnit & 0xFF`: each UTF-16 code unit is truncated to its
+ * low 8 bits before it is classified, as Node did when this was written. A
  * full 256-entry table means every low byte is a valid index (no `undefined`).
  */
 const B64URL_REV = new Int8Array(256).fill(-1);
@@ -207,10 +209,10 @@ export function bytesToBase64url(bytes: Uint8Array): string {
 
 /**
  * Decode a base64url string to bytes, byte-for-byte compatible with Node's
- * `Buffer.from(s, 'base64url')` for EVERY input (pinned by the fast-check
- * parity property in `codec.test.ts`, which fuzzes the full UTF-16 code-unit
- * range incl. surrogate pairs). The decoder reproduces Node's lenient decoder
- * exactly:
+ * `Buffer.from(s, 'base64url')` for every input without a code unit above 0xFF,
+ * on every version of Node, and for EVERY input with Node before 22.24.0,
+ * 24.24.0 and 26.15.0, which skip such a unit instead (pinned by the fast-check
+ * parity properties in `codec.test.ts`). The rules are:
  *
  *   - Each UTF-16 code unit is truncated to its low 8 bits (`codeUnit & 0xFF`)
  *     BEFORE classification — so a character >= 256 whose low byte aliases a
@@ -246,7 +248,7 @@ export function base64urlToBytes(s: string): Uint8Array {
   const sextets = new Uint8Array(len);
   let n = 0;
   for (let i = 0; i < len; i += 1) {
-    // Node classifies each UTF-16 code unit by its low 8 bits (so e.g. a
+    // Each UTF-16 code unit is classified by its low 8 bits (so e.g. a
     // surrogate half 0xD83D, low byte 0x3D, terminates just like '=').
     const byte = s.charCodeAt(i) & 0xff;
     if (byte === CHAR_EQUALS) {

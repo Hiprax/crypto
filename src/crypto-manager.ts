@@ -25,7 +25,7 @@ import {
   copyFileSync,
 } from 'node:fs';
 import { createWriteStream } from 'node:fs';
-import type { WriteStream } from 'node:fs';
+import type { ReadStream, WriteStream } from 'node:fs';
 import { Transform } from 'node:stream';
 import type { TransformOptions } from 'node:stream';
 import type { DecipherGCM } from 'node:crypto';
@@ -125,6 +125,9 @@ function assertStreamDrained(stream: {
   }
 }
 
+/** A code unit above 0xFF, which the versions of Node decode differently. */
+const BEYOND_LATIN1 = /[\u0100-\uffff]/;
+
 /**
  * Every setting Node reads from a file stream's options object, as an own
  * `undefined`, which means "use the default".
@@ -166,6 +169,25 @@ const NO_INHERITED_STREAM_OPTIONS = Object.freeze({
   write: undefined,
   writev: undefined,
 });
+
+/**
+ * Open a read stream on an input handle. Every one is created here.
+ *
+ * When Node closes a file stream it flushes it first if `stream.flush` is set,
+ * and it looks that up on read streams as well, which never set it. A value
+ * planted on `Object.prototype` would therefore count, whatever the options
+ * say. Windows refuses to flush a file that is open for reading (`EPERM`), so
+ * encrypting and decrypting would fail there. The own property ends the lookup.
+ */
+function openReadStream(
+  handle: FileHandle,
+  range: { readonly start: number; readonly end?: number }
+): ReadStream {
+  return Object.assign(
+    handle.createReadStream({ ...NO_INHERITED_STREAM_OPTIONS, ...range }),
+    { flush: false }
+  );
+}
 
 /**
  * How an input file is opened: read-only and, where the platform has the flag,
@@ -580,12 +602,14 @@ export class CryptoManager extends CryptoCore {
    * Node override of the {@link CryptoCore.decodeBase64url} seam: decode with
    * `Buffer.from(s, 'base64url')` instead of the pure codec.
    *
-   * `Buffer`'s base64 decoder is the exact oracle the pure
-   * `base64urlToBytes` (`./codec.js`) was written against, leniency included (`=`
-   * terminates, non-alphabet code units are skipped, `+`/`/` are accepted,
-   * each UTF-16 code unit is truncated to its low 8 bits, an incomplete
-   * trailing sextet is discarded), so swapping it in changes no accepted
-   * input and no decoded byte.
+   * For a string without a code unit above 0xFF, which includes everything
+   * this library writes, `Buffer`'s decoder and the pure `base64urlToBytes`
+   * (`./codec.js`) agree on every byte, leniency included (`=` terminates,
+   * non-alphabet code units are skipped, `+`/`/` are accepted, an incomplete
+   * trailing sextet is discarded). With such a code unit the answer of `Buffer`
+   * depends on the version of Node: it used to cut the unit to its low 8 bits,
+   * and skips it from 22.24.0, 24.24.0 and 26.15.0 on. Those strings go to the
+   * pure decoder, so every version and the browser read them alike.
    *
    * The returned `Buffer` is a **pooled** view — into a shared backing store,
    * at a possibly non-zero `byteOffset` — for any decode small enough that
@@ -605,7 +629,9 @@ export class CryptoManager extends CryptoCore {
    * @returns the decoded bytes (a pooled `Buffer` view for small results)
    */
   protected override decodeBase64url(s: string): Uint8Array {
-    return Buffer.from(s, 'base64url');
+    return BEYOND_LATIN1.test(s)
+      ? super.decodeBase64url(s)
+      : Buffer.from(s, 'base64url');
   }
 
   /**
@@ -1941,10 +1967,7 @@ export class CryptoManager extends CryptoCore {
           // a bare `createReadStream()` reads from the handle's CURRENT
           // position, so any non-positional read added above this line in
           // future would silently truncate the plaintext.
-          const inputStream = fileHandle.createReadStream({
-            ...NO_INHERITED_STREAM_OPTIONS,
-            start: 0,
-          });
+          const inputStream = openReadStream(fileHandle, { start: 0 });
 
           // Attach the progress listener BEFORE pipeline() so we never miss a
           // chunk. We accumulate `chunk.length` from the readable side
@@ -2442,8 +2465,7 @@ export class CryptoManager extends CryptoCore {
             // Stream the body from the SAME handle the header and tag were
             // read from — no second name resolution, so the body cannot come
             // from a file that replaced `inputPath` mid-operation.
-            const inputStream = fileHandle.createReadStream({
-              ...NO_INHERITED_STREAM_OPTIONS,
+            const inputStream = openReadStream(fileHandle, {
               start: bodyStart,
               end: bodyEnd - 1, // createReadStream end is INCLUSIVE
             });

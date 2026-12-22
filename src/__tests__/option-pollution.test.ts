@@ -1087,9 +1087,23 @@ describe('Node stream options inherited from Object.prototype', () => {
     await manager.encryptFile(input, sealed.File, PASSWORD);
     manager.encryptFileSync(input, sealed.FileSync, PASSWORD);
 
+    // The async methods read through a FileHandle and write through a path, so
+    // a FileHandle that is flushed is the input. Windows refuses that (EPERM);
+    // Linux and macOS allow it, so there only this count can show it.
+    const handle = await fs.promises.open(input);
+    const FileHandle = Object.getPrototypeOf(handle);
+    await handle.close();
+    const sync = FileHandle.sync;
+    let inputFlushes = 0;
+    FileHandle.sync = function () {
+      inputFlushes += 1;
+      return sync.call(this);
+    };
+
     let count = 0;
     async function run(operation, kind, key, value) {
       count += 1;
+      inputFlushes = 0;
       const folder = path.join(dir, 'new-' + count);
       const output = path.join(folder, 'out');
       const decoy = path.join(dir, 'decoy-' + count);
@@ -1121,6 +1135,7 @@ describe('Node stream options inherited from Object.prototype', () => {
       }
       const report = {
         error,
+        inputFlushes,
         intact: result !== null && result.equals(plain),
         bytesInOtherFile: fs.statSync(decoy).size,
         fileMode: fs.existsSync(output) ? fs.statSync(output).mode & 0o777 : null,
@@ -1190,6 +1205,7 @@ describe('Node stream options inherited from Object.prototype', () => {
       for (const [method, { clean, polluted }] of Object.entries(report)) {
         expect(clean).toMatchObject({
           error: null,
+          inputFlushes: 0,
           intact: true,
           bytesInOtherFile: 0,
         });

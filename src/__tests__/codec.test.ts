@@ -111,6 +111,23 @@ function oracleIsValidBase64Url(str: string): boolean {
 }
 
 /**
+ * `Buffer`'s decoding of `s` with every UTF-16 code unit cut to its low 8 bits
+ * first, which is the contract of `base64urlToBytes`. Node did that cut itself
+ * up to 22.23, 24.23 and 26.14; from 22.24.0, 24.24.0 and 26.15.0 on it skips a
+ * code unit above 0xFF instead. Cutting here keeps `Buffer` an independent
+ * oracle for the whole code-unit range on every version.
+ */
+const bufferDecode = (s: string): Uint8Array =>
+  new Uint8Array(
+    Buffer.from(
+      s.replace(/[\u0100-\uffff]/g, unit =>
+        String.fromCharCode(unit.charCodeAt(0) & 0xff)
+      ),
+      'base64url'
+    )
+  );
+
+/**
  * Code units that stress every branch of the decoder's leniency contract AND
  * every trap in the canonical-form check: both base64 alphabets, `=`, ASCII
  * whitespace / line wrapping, stray punctuation, code units >= 256 whose LOW
@@ -397,7 +414,7 @@ describe('codec: base64urlToBytes', () => {
   // Lenient decode parity with Node's `Buffer.from(s, 'base64url')`.
   //
   // The codec's documented contract (module JSDoc + PLAN.md) is byte-for-byte
-  // equality with `new Uint8Array(Buffer.from(s, 'base64url'))` for ALL input,
+  // equality with `bufferDecode(s)` (above) for ALL input,
   // not just canonical strings. Node's decoder is lenient: it terminates at
   // `=`, SKIPS whitespace / line wrapping / stray non-alphabet characters
   // (rather than truncating at them), and accepts the standard `+`/`/` alphabet
@@ -418,7 +435,7 @@ describe('codec: base64urlToBytes', () => {
       fc.assert(
         fc.property(arbMixed, s => {
           const mine = base64urlToBytes(s);
-          const viaBuffer = new Uint8Array(Buffer.from(s, 'base64url'));
+          const viaBuffer = bufferDecode(s);
           expect(bytesEqual(mine, viaBuffer)).toBe(true);
         }),
         FC_RUNS
@@ -426,12 +443,12 @@ describe('codec: base64urlToBytes', () => {
     });
 
     it('equals Buffer decode over full-range code units incl. >=256 aliases and surrogates (fast-check)', () => {
-      // Node's decoder truncates each UTF-16 code unit to its low 8 bits BEFORE
+      // The decoder truncates each UTF-16 code unit to its low 8 bits BEFORE
       // classifying it, so a character >= 256 whose low byte aliases a base64
       // char (or `=`) is meaningful (e.g. U+0141 'Ł' -> low byte 0x41 'A';
       // U+013D -> low byte 0x3D terminates; the surrogate half 0xD83D -> 0x3D
       // terminates too). A naive "skip all non-ASCII" decoder would DIVERGE
-      // here — this property pins full byte-for-byte parity with Node over the
+      // here — this property pins full byte-for-byte parity with Buffer over the
       // whole code-unit range, incl. lone/paired surrogates.
       const poolCodes: number[] = [];
       for (const c of B64URL_ALPHABET) poolCodes.push(c.charCodeAt(0));
@@ -447,7 +464,7 @@ describe('codec: base64urlToBytes', () => {
       fc.assert(
         fc.property(arbStr, s => {
           const mine = base64urlToBytes(s);
-          const viaBuffer = new Uint8Array(Buffer.from(s, 'base64url'));
+          const viaBuffer = bufferDecode(s);
           expect(bytesEqual(mine, viaBuffer)).toBe(true);
         }),
         { numRuns: 3000 }
@@ -456,17 +473,12 @@ describe('codec: base64urlToBytes', () => {
       // Explicit aliasing / surrogate-termination cases that a "skip all
       // non-ASCII" decoder gets wrong (would produce different byte lengths).
       const aliasCases = [
-        'ŁŁŁŁ', // ŁŁŁŁ -> "AAAA" -> 3 zero bytes
-        'QQ\u{1F600}QQ', // 😀 low byte 0x3D terminates -> "QQ" -> 1 byte
-        'QQĽQQ', // Ľ low byte 0x3D terminates -> "QQ"
-      ];
-      for (const s of aliasCases) {
-        expect(
-          bytesEqual(
-            base64urlToBytes(s),
-            new Uint8Array(Buffer.from(s, 'base64url'))
-          )
-        ).toBe(true);
+        ['ŁŁŁŁ', [0, 0, 0]], // "AAAA"
+        ['QQ\u{1F600}QQ', [0x41]], // 😀 low byte 0x3D terminates -> "QQ"
+        ['QQĽQQ', [0x41]], // Ľ low byte 0x3D terminates -> "QQ"
+      ] as const;
+      for (const [s, expected] of aliasCases) {
+        expect([...base64urlToBytes(s)]).toEqual(expected);
       }
     });
 
@@ -483,12 +495,7 @@ describe('codec: base64urlToBytes', () => {
       expect(bytesEqual(base64urlToBytes(crlf), expected)).toBe(true);
       // Also byte-equal to Node for each mangled form.
       for (const s of [wrapped, spaced, crlf]) {
-        expect(
-          bytesEqual(
-            base64urlToBytes(s),
-            new Uint8Array(Buffer.from(s, 'base64url'))
-          )
-        ).toBe(true);
+        expect(bytesEqual(base64urlToBytes(s), bufferDecode(s))).toBe(true);
       }
     });
 
@@ -546,12 +553,7 @@ describe('codec: base64urlToBytes', () => {
         fc.property(
           fc.string({ minLength: 0, maxLength: 256, unit: 'binary' }),
           s => {
-            expect(
-              bytesEqual(
-                base64urlToBytes(s),
-                new Uint8Array(Buffer.from(s, 'base64url'))
-              )
-            ).toBe(true);
+            expect(bytesEqual(base64urlToBytes(s), bufferDecode(s))).toBe(true);
           }
         ),
         FC_RUNS
@@ -561,12 +563,7 @@ describe('codec: base64urlToBytes', () => {
     it('equals Buffer decode over the adversarial alphabet (fast-check)', () => {
       fc.assert(
         fc.property(arbAdversarialString, s => {
-          expect(
-            bytesEqual(
-              base64urlToBytes(s),
-              new Uint8Array(Buffer.from(s, 'base64url'))
-            )
-          ).toBe(true);
+          expect(bytesEqual(base64urlToBytes(s), bufferDecode(s))).toBe(true);
         }),
         { numRuns: 3000 }
       );
@@ -599,12 +596,7 @@ describe('codec: base64urlToBytes', () => {
       ];
       for (const s of extremes) {
         expect(() => base64urlToBytes(s)).not.toThrow();
-        expect(
-          bytesEqual(
-            base64urlToBytes(s),
-            new Uint8Array(Buffer.from(s, 'base64url'))
-          )
-        ).toBe(true);
+        expect(bytesEqual(base64urlToBytes(s), bufferDecode(s))).toBe(true);
       }
     });
 

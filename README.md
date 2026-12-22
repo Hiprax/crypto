@@ -41,7 +41,7 @@
 - ✅ **Strong password** validation with detailed feedback
 - 🔄 **Cross-platform** compatibility
 - 📝 **Full TypeScript** support with strict typing
-- 🧪 **Comprehensive testing** — 2,887 tests: 2,836 in the Node suite (42 files, Jest) plus 51 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 93% branches / 98% functions / 98% lines)
+- 🧪 **Comprehensive testing** — 2,889 tests: 2,838 in the Node suite (42 files, Jest) plus 51 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 93% branches / 98% functions / 98% lines)
 - 🚀 **Modern ES modules** with tree-shaking support
 - 🔒 **Security-focused** with constant-time comparisons
 - 🔑 **Default passphrase** support for simplified usage
@@ -1014,7 +1014,7 @@ Four notes to read before you write code against these. The first three decide w
 - **The codecs are byte-for-byte compatible with the Node `Buffer` equivalents**, leniency
   included: `base64urlToBytes` terminates at `=`, skips non-alphabet code units (so
   line-wrapped input decodes), accepts the standard `+`/`/` alphabet as aliases, and
-  discards an incomplete trailing sextet. `isValidBase64url`, by contrast, is a strict
+  discards an incomplete trailing sextet. One exception: `Buffer` in Node.js 22.24.0, 24.24.0, 26.15.0 and later skips characters above `U+00FF`, which `base64urlToBytes` still reads by their low 8 bits. `isValidBase64url`, by contrast, is a strict
   **canonical** check: it returns `true` for exactly the strings `bytesToBase64url` emits.
   `decryptText` and `decryptTextSync` are as lenient as `base64urlToBytes` unless
   `strictEncoding` is on; see [One ciphertext, many strings](#one-ciphertext-many-strings).
@@ -1634,7 +1634,7 @@ Note that `inspectHeader` is deliberately **not** part of this decision: it thro
 
 #### One ciphertext, many strings
 
-By default `decryptText` and `decryptTextSync` read their input as Node's own decoder does: they skip characters that do not belong to the encoding, stop at the first `=`, take `+` and `/` for `-` and `_`, and take some non-ASCII characters for a letter (`Ł` for `A`). A ciphertext that was line-wrapped or converted to standard base64 on its way therefore still opens.
+By default `decryptText` and `decryptTextSync` read their input leniently, and in the same way on every version of Node.js and in the browser: they skip characters that do not belong to the encoding, stop at the first `=`, take `+` and `/` for `-` and `_`, and take some non-ASCII characters for a letter (`Ł` for `A`). A ciphertext that was line-wrapped or converted to standard base64 on its way therefore still opens.
 
 It also means that anyone can write one ciphertext as any number of other strings that open, without knowing the password. They learn nothing and cannot change the text. But an application that recognises a ciphertext **by its string** is fooled: a used token with a space added is not found in the list of used tokens. If yours does that, turn the leniency off:
 

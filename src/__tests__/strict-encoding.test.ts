@@ -172,7 +172,14 @@ const canonical = {} as Record<Kdf, Record<LengthName, string>>;
 /** The same with the header removed: a ciphertext from before version 1.0.0. */
 const headerless = {} as Record<Kdf, string>;
 
-const bytesOf = (text: string): Buffer => Buffer.from(text, 'base64url');
+/** What `text` decodes to. Newer Node versions skip a character above U+00FF. */
+const bytesOf = (text: string): Buffer =>
+  Buffer.from(
+    text.replace(/[\u0100-\uffff]/g, unit =>
+      String.fromCharCode(unit.charCodeAt(0) & 0xff)
+    ),
+    'base64url'
+  );
 
 /** Replaces `randomBytes` by a fixed sequence of different bytes. */
 function pinRandomBytes(): void {

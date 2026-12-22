@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-22
+
 ### Added
 
 - **`CryptoError` keeps the error it was made from as `cause`** (`src/types.ts`, `src/core.ts`,
@@ -87,6 +89,7 @@
   left out (`null` used to select the default); otherwise it throws
   `CryptoError(INVALID_INPUT, 'INVALID_RETRY_CONFIG')`. This includes a config object that lacks `maxRetries` or
   `baseDelay`, which the types never allowed but JavaScript callers could pass.
+  **To migrate:** lower a `maxRetries` above 30, and pass both settings when you pass a config object.
 - **An explicit empty, `null` or other falsy password no longer selects `defaultPassphrase`** (`src/core.ts`,
   `src/crypto-manager.ts`, `src/types.ts`, `README.md`, `src/__tests__/password-resolution.test.ts`,
   `src/__tests__/browser/interop.browser.test.ts`). On a manager that holds a default passphrase, passing
@@ -117,7 +120,9 @@
   `0644`. All four file methods now give the output the permissions of the file it replaces, if that is a regular file
   of the same user. New encrypted files still follow the umask.
   **To migrate:** if other users must be able to read a decrypted file, call `chmod` after decrypting. A decrypted
-  file that an earlier version left at `0644` keeps that when it is replaced: run `chmod 600` on it once.
+  file that an earlier version left at `0644` keeps that when it is replaced: run `chmod 600` on it once. If one user
+  decrypts over a file of another, as root for example, the new file belongs to the user who decrypts and the other can
+  no longer read it: call `chown` or `chmod` afterwards.
 - **The file methods flush the output to the disk before they rename it, and a failed flush fails the call**
   (`src/crypto-manager.ts`). Each call takes a little longer. For `decryptFile` this includes a call that fails on a
   wrong password, because its temp file is flushed as well before it is deleted.
@@ -143,6 +148,15 @@
 
 ### Fixed
 
+- **Decrypting text works the same on every version of Node.js again** (`src/crypto-manager.ts`, `src/codec.ts`,
+  `src/core.ts`, `README.md`, `src/__tests__/codec-seam.test.ts`, `src/__tests__/codec.test.ts`,
+  `src/__tests__/strict-encoding.test.ts`). Node.js 22.24.0, 24.24.0 and 26.15.0 changed how a character above `U+00FF`
+  in a base64url string is read. `decryptText` and `decryptTextSync` followed it, so an altered ciphertext string such
+  as one with `Ł` in place of an `A` opened on some versions and not on others. Such strings are now decoded by the
+  library itself, as before that change and as in the browser. Ciphertext this library writes was never affected.
+- **An inherited `flush` no longer stops `encryptFile` and `decryptFile` on Windows** (`src/crypto-manager.ts`,
+  `src/__tests__/option-pollution.test.ts`). If other code had set `flush` on `Object.prototype`, Node.js tried to
+  flush the input file, which Windows refuses with `EPERM`, so both methods failed.
 - **A very long delay in `retryWithBackoff` no longer becomes 1 millisecond** (`src/utils.ts`). A timer cannot hold more
   than `2 ** 31 - 1` ms (about 25 days), and Node runs a longer one almost at once. The delay now stops growing there.
 - **`encryptFile` no longer encrypts past the size it checked, and `encryptFileSync` no longer drops data silently**

@@ -34,10 +34,10 @@ export type LegacyMode = 'auto' | 'strict' | 'reject';
  *
  * Every field is optional. An omitted ceiling resolves to
  * `max(runtime default, this instance's own corresponding cost)` — so a manager
- * can **always** decrypt its own output, whatever it was configured with, and
- * no stored ciphertext becomes unreadable by upgrading. A ceiling you set
- * explicitly is honoured exactly and never widened, because an explicit limit
- * is a deliberate policy statement. One consequence worth knowing: an instance
+ * can always decrypt its own output, unless you set a ceiling below its own
+ * cost or a floor above it. An omitted floor is off. A limit you set explicitly
+ * is honoured exactly and never widened, because it is a deliberate policy
+ * statement. One consequence worth knowing: an instance
  * deliberately configured at the wire-format caps widens its own defaults to
  * those caps, and the policy becomes a no-op for it.
  *

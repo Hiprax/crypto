@@ -26,6 +26,9 @@
  *      the CI legs and the release job do not have, so it stays outside
  *      `verify`; and the two secret-scanner exceptions must not become three.
  *
+ *   5. The links inside `README.md`. No other gate reads them, and one that
+ *      leads nowhere looks the same as one that works until somebody clicks it.
+ *
  * All read the real repo-root files (not a fixture), because the shipped
  * configuration is the thing under test.
  */
@@ -387,4 +390,39 @@ describe('gate surface: dependency overrides', () => {
       expect(parentsOffThisMajor).toEqual([]);
     }
   );
+});
+
+describe('README: links inside the page', () => {
+  /**
+   * The anchor GitHub gives a heading. An emoji is dropped, but the invisible
+   * variation selector U+FE0F that follows some of them is a mark and stays, so
+   * a link to such a heading leads nowhere unless it carries it too.
+   */
+  const anchorOf = (heading: string): string =>
+    heading
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\p{M}\s_-]/gu, '')
+      .replace(/ /g, '-');
+
+  it('each lead to a heading that exists', () => {
+    const readme = readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+    // Without the code blocks: a `#` comment in one is not a heading.
+    const text = readme
+      .split(/^```/m)
+      .filter((_, index) => index % 2 === 0)
+      .join('');
+
+    const anchors = new Set<string>();
+    for (const [, heading] of text.matchAll(/^#{1,6} (.+)$/gm)) {
+      // A repeated heading gets a number.
+      const anchor = anchorOf(heading as string);
+      let unique = anchor;
+      for (let n = 1; anchors.has(unique); n += 1) unique = `${anchor}-${n}`;
+      anchors.add(unique);
+    }
+
+    const links = [...text.matchAll(/\]\(#([^)]+)\)/g)].map(([, to]) => to);
+    expect(links.length).toBeGreaterThan(100);
+    expect(links.filter(to => !anchors.has(to as string))).toEqual([]);
+  });
 });

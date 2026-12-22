@@ -1236,12 +1236,12 @@ export abstract class CryptoCore {
     // Resolve the decrypt-side KDF budget LAST, because an omitted ceiling
     // widens to this instance's own cost and that is only known once
     // `argon2Options` and the PBKDF2 counts above have been defaulted. This is
-    // what guarantees a manager can always decrypt its own output, whatever it
-    // was configured with, so upgrading cannot render stored data unreadable.
+    // what guarantees that a manager without limits of its own can always
+    // decrypt its own output, whatever cost it was configured with.
     //
     // Precisely: that guarantee is about the CEILINGS, which widen. It does not
     // extend to an explicit ceiling set below this instance's own cost, nor to
-    // a `minWork` set above this instance's own `memoryCost * timeCost` — both
+    // a floor (`minWork`, `minPbkdf2Iterations`) set above that cost — both
     // are deliberate policy statements the resolver honours verbatim, and
     // neither is caught by the satisfiability check below, which compares the
     // floors only against the resolved ceilings.
@@ -1324,8 +1324,8 @@ export abstract class CryptoCore {
    * the most common case (a ciphertext handed to the wrong sync/async method).
    *
    * Together with {@link assertDecryptKdfPolicy} this delivers the invariant
-   * the option promises, which is per DERIVATION: **every** derivation this
-   * manager performs costs at least the floor. It is not an invariant per
+   * the option promises, which is per DERIVATION: **every** derivation a
+   * decrypt method performs costs at least the floor. It is not an invariant per
    * password guess: AES-GCM is not key-committing, so one crafted ciphertext
    * can authenticate under several candidate passwords and a single derivation
    * can answer for all of them (README "AES-GCM is not key-committing").
@@ -1397,7 +1397,7 @@ export abstract class CryptoCore {
    * Get the decrypt-side KDF budget actually in force on this instance.
    *
    * Returns a copy, so a caller mutating the result cannot alter the manager's
-   * policy. These are the RESOLVED values: an omitted option was widened to
+   * policy. These are the RESOLVED values: an omitted ceiling was widened to
    * this instance's own cost, and the runtime baseline differs between Node and
    * the browser, so this — not the exported `DEFAULT_DECRYPT_KDF_LIMITS` table —
    * is the answer to "what will this manager accept?".

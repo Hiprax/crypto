@@ -41,7 +41,7 @@
 - ✅ **Strong password** validation with detailed feedback
 - 🔄 **Cross-platform** compatibility
 - 📝 **Full TypeScript** support with strict typing
-- 🧪 **Comprehensive testing** — 2,886 tests: 2,835 in the Node suite (42 files, Jest) plus 51 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 93% branches / 98% functions / 98% lines)
+- 🧪 **Comprehensive testing** — 2,887 tests: 2,836 in the Node suite (42 files, Jest) plus 51 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 93% branches / 98% functions / 98% lines)
 - 🚀 **Modern ES modules** with tree-shaking support
 - 🔒 **Security-focused** with constant-time comparisons
 - 🔑 **Default passphrase** support for simplified usage
@@ -358,10 +358,10 @@ const crypto = new CryptoManager(options?: CryptoManagerOptions);
 - `aad` (string): Custom Additional Authenticated Data (default: 'secure-crypto-tool-v2')
 - `defaultPassphrase` (string): Default passphrase to use when the `password` argument of an encryption/decryption method is omitted or `undefined`. Any other unusable value (`''`, `null`, a non-string) is refused with `INVALID_PASSWORD` and never selects it. A manager that holds one must not receive caller-supplied passwords; see [Using Default Passphrase](#using-default-passphrase).
 - `legacyMode` (`'auto' | 'strict' | 'reject'`): How to handle legacy (pre-v1) ciphertexts during decryption — `'auto'` (default) accepts them, `'strict'` rejects with `LEGACY_FORMAT_REJECTED`, `'reject'` rejects with `UNSUPPORTED_FORMAT`. It does not affect the format of new ciphertexts. See [Ciphertext Format](#ciphertext-format-v1).
-- `pbkdf2Iterations` (number): PBKDF2 iteration count for sync key derivation (default: **600000** — matches OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256). The chosen value is embedded in every ciphertext header produced by sync paths so it travels with the ciphertext and decryption remains correct even if you change the default later. Must be a positive integer.
+- `pbkdf2Iterations` (number): PBKDF2 iteration count for sync key derivation (default: **600000** — matches OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256). The chosen value is embedded in every ciphertext header produced by sync paths so it travels with the ciphertext, and decryption uses it even if you change this option later, as long as it is within the manager's [`decryptKdfLimits`](#decrypting-untrusted-ciphertext) (by default up to 2,000,000 iterations, or up to this manager's own count if that is higher). Must be a positive integer.
 - `legacyPbkdf2Iterations` (number): PBKDF2 iteration count assumed when decrypting **legacy v0** sync ciphertexts (those produced before the versioned ciphertext format and which carry no embedded iteration count). Default: 100000 — the value baked into every v0 sync ciphertext produced by versions of this library prior to 0.11.0. Override only if you have legacy data that was produced with a non-default iteration count. Has no effect on v1 and v3 ciphertexts.
 - `skipPasswordValidation` (boolean): When `true`, the constructor skips strength validation of `defaultPassphrase` only (default: `false`). This does **not** disable encryption-time password validation, and does **not** disable Unicode NFC normalisation — use it solely to construct a manager for decrypting legacy data whose password predates the current strength rules. See [Password Requirements](#password-requirements).
-- `decryptKdfLimits` (object): Ceilings — and optional floors — on the KDF cost this manager will honour from a **ciphertext's own header** when decrypting. A ciphertext carries the Argon2id/PBKDF2 parameters that produced it, and those bytes are not authenticated until after a key has been derived, so they control how much work an attacker can make you do before you can reject their input. Defaults to a generous but bounded budget (Node: `maxMemoryCost: 2 ** 19` = 512 MiB, `maxTimeCost: 10`, `maxParallelism: 16`, `maxWork: 2 ** 22` KiB-passes, `maxPbkdf2Iterations: 2_000_000`; the browser build is tighter still at `2 ** 18` / `2 ** 20`). Each omitted ceiling widens to _this instance's own_ cost, so a manager can always decrypt its own output. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext).
+- `decryptKdfLimits` (object): Ceilings — and optional floors — on the KDF cost this manager will honour from a **ciphertext's own header** when decrypting. A ciphertext carries the Argon2id/PBKDF2 parameters that produced it, and those bytes are not authenticated until after a key has been derived, so they control how much work an attacker can make you do before you can reject their input. Defaults to a generous but bounded budget (Node: `maxMemoryCost: 2 ** 19` = 512 MiB, `maxTimeCost: 10`, `maxParallelism: 16`, `maxWork: 2 ** 22` KiB-passes, `maxPbkdf2Iterations: 2_000_000`; the browser build is tighter still at `2 ** 18` / `2 ** 20`). Each omitted ceiling widens to _this instance's own_ cost, so a manager can always decrypt its own output, unless you set a ceiling below that cost or a floor above it. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext).
 - `legacyHeaderAad` (boolean): Backward-compat shim for v1 ciphertexts produced by **v1.0.0** (default: `false`). When `true`, v1 ciphertext AAD reverts to the v1.0.0 format (just `aad`, header bytes not bound) so v1.0.0-produced ciphertexts still decrypt; the default `false` binds the header bytes into the AAD. Affects v1 ciphertexts only (v0 always uses `aad` alone). Leave `false` for new code; use only as a temporary migration aid. See [Migration: v1.0.0 → v1.1.0](#migration-v100--v110).
 - `strictEncoding` (boolean): When `true`, `decryptText` and `decryptTextSync` accept only the exact string that encrypting produced, and refuse any other form of it with `INVALID_BASE64URL` before deriving a key (default: `false`). Set it if your application recognises a ciphertext by its string, for example in a list of used tokens. See [One ciphertext, many strings](#one-ciphertext-many-strings).
 - `keyCommitment` (boolean): When `true`, the text, bytes and file methods, async and synchronous, write the key-committing format v3 instead of v1 (default: `false`). Such a ciphertext is 32 bytes longer and opens under one password only. Containers are not affected. See [Key-committing format (v3)](#key-committing-format-v3).
@@ -1124,7 +1124,7 @@ Browser large-file handling is **in-memory** (read the file, `encryptBytes`/`dec
 
 The Node default is 128 MiB Argon2id (`memoryCost = 2 ** 17`, classified `HIGH`). The **browser default is a lighter 32 MiB** profile (`memoryCost = 2 ** 15`, `timeCost = 3`, `parallelism = 1`) — which still **strictly exceeds OWASP's stated minimum configuration on both axes**: 32 MiB against its 19 MiB, at `t=3` against its `t=2`. That is ≈1.68x the minimum's memory with an extra iteration on top. It is nevertheless classified `MEDIUM` by `getSecurityLevel()`, because 32 MiB is below this library's own `HIGH` threshold. This is a runtime-specific **default**, not a format change; you can pass an explicit `memoryCost`, and every ciphertext carries its own KDF parameters on the wire.
 
-> **⚠️ Decrypt-side memory caveat.** Because each ciphertext header embeds the _exact_ `memoryCost` used to derive its key, decrypting a ciphertext produced at 128 MiB requires allocating 128 MiB — which can OOM a memory-constrained mobile browser tab (iOS Safari WASM ceilings are as low as ~64–120 MB). **Data intended to be decrypted in browsers should be encrypted at ≤ the browser memory profile** (e.g. the 32 MiB browser default). The wire format is identical across runtimes; only the affordable KDF cost differs. Node → browser interop is only reliable when the Node side encrypts within the browser's memory budget.
+> **⚠️ Decrypt-side memory caveat.** Because each ciphertext header embeds the _exact_ `memoryCost` used to derive its key, decrypting a ciphertext produced at 128 MiB requires allocating 128 MiB — which can OOM a memory-constrained mobile browser tab (iOS Safari WASM ceilings are as low as ~64–120 MB). **Data intended to be decrypted in browsers should be encrypted at ≤ the browser memory profile** (e.g. the 32 MiB browser default). The wire format is identical across runtimes; only the affordable KDF cost differs. Before it derives a key, a browser manager also refuses a ciphertext that costs more than its [`decryptKdfLimits`](#decrypting-untrusted-ciphertext) accept: by default, for example, one made with 512 MiB (the `ULTRA` level). Node → browser interop is only reliable when the Node side encrypts within the browser's memory budget.
 
 ### Content-Security-Policy (WASM)
 
@@ -1227,7 +1227,7 @@ await writeFile(path.join(inboxDir, name), data, { flag: 'wx', mode: 0o600 });
 Container mode and the methods for text, bytes and files reject each other's blobs:
 
 - Feeding a v2 container to `decryptBytes` / `decryptText` throws `CryptoError` (in the default `legacyMode: 'auto'` the header parser rejects the `0x02` version and the v0 fallback cannot rescue it, surfacing as `DECRYPTION_FAILED`; `strict` / `reject` surface `UNSUPPORTED_VERSION`).
-- Feeding a v0, v1 or v3 blob to `decryptContainer` is rejected by a pure, DoS-bounded header parse **before any key derivation runs** (no `HPCR` magic → `CONTAINER_INVALID_MAGIC`; wrong version → `CONTAINER_UNSUPPORTED_VERSION`).
+- Feeding a v0, v1 or v3 blob to `decryptContainer` is rejected by a pure, DoS-bounded header parse **before any key derivation runs** (shorter than the 174-byte fixed overhead → `TRUNCATED_CONTAINER`; otherwise no `HPCR` magic → `CONTAINER_INVALID_MAGIC`, wrong version → `CONTAINER_UNSUPPORTED_VERSION`).
 
 ### Container error codes
 
@@ -1263,7 +1263,7 @@ The library provides both asynchronous and synchronous versions of encryption/de
 - Useful for simple scripts or when async/await is not available
 - Methods: `encryptTextSync()`, `decryptTextSync()`, `encryptFileSync()`, `decryptFileSync()`
 
-**Note**: Synchronous operations use PBKDF2 with **600,000 iterations** (SHA-256) by default — matching the OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256 (still current in 2026). The iteration count is configurable via the constructor option `pbkdf2Iterations` and is embedded in every ciphertext header so changing it later does not break old data. Argon2id (used by the async paths) remains the stronger choice for production use because it is memory-hard.
+**Note**: Synchronous operations use PBKDF2 with **600,000 iterations** (SHA-256) by default — matching the OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256 (still current in 2026). The iteration count is configurable via the constructor option `pbkdf2Iterations` and is embedded in every ciphertext header, so changing it later does not break old data, unless the iteration count of that data is outside the manager's [`decryptKdfLimits`](#decrypting-untrusted-ciphertext) (by default they accept up to 2,000,000, or up to the manager's own count if that is higher). Argon2id (used by the async paths) remains the stronger choice for production use because it is memory-hard.
 
 **Backward compatibility**: Versions of this library prior to 0.11.0 used 100,000 PBKDF2 iterations and did not embed the iteration count in the ciphertext. Such legacy v0 ciphertexts continue to decrypt successfully under the default `legacyMode: 'auto'`; the decoder uses `legacyPbkdf2Iterations` (default 100,000) as the assumed iteration count. Override `legacyPbkdf2Iterations` only if you have legacy data that was produced with a non-default value.
 
@@ -1441,7 +1441,7 @@ The two rules above are applied before that normalisation, to the string as you 
 
 ### Ciphertext Format (v1)
 
-This is the format every text, bytes and file method writes, async or sync, unless you turn on `keyCommitment`: then they write [v3](#key-committing-format-v3). It begins with a 22-byte versioned header. This makes the format self-describing: the KDF used and its exact parameters travel with the ciphertext, so a `CryptoManager` configured with different defaults can still decrypt data produced by another instance.
+This is the format every text, bytes and file method writes, async or sync, unless you turn on `keyCommitment`: then they write [v3](#key-committing-format-v3). It begins with a 22-byte versioned header. This makes the format self-describing: the KDF used and its exact parameters travel with the ciphertext, so a `CryptoManager` configured with different defaults can still decrypt data produced by another instance, if its cost is within the reading manager's [`decryptKdfLimits`](#decrypting-untrusted-ciphertext).
 
 **Header layout (22 bytes total)**
 
@@ -1700,9 +1700,9 @@ not have to set the option: the defaults below are already applied.
 
 **An omitted ceiling widens to this instance's own cost.** A manager configured
 with `memoryCost: 2 ** 21` carries a `maxMemoryCost` of `2 ** 21`, so **a manager
-can always decrypt its own output** and upgrading cannot make stored data
-unreadable. A ceiling you set explicitly is used exactly as given and never
-widened. Read the effective budget with `getDecryptKdfLimits()`; the exported
+can always decrypt its own output**, unless you set a ceiling below its own cost
+or a floor above it. A ceiling you set explicitly is used exactly as given and
+never widened. Read the effective budget with `getDecryptKdfLimits()`; the exported
 `DEFAULT_DECRYPT_KDF_LIMITS` is the default _table_, not your instance's budget.
 
 **Why `maxWork` exists alongside the per-axis caps.** Argon2id's cost is
@@ -1920,7 +1920,7 @@ key is derived. If it does, the input is accepted exactly as before, so **raisin
 `legacyPbkdf2Iterations` (or your own `memoryCost`/`timeCost`) to meet the floor
 remains a working remedy**, as does `legacyMode: 'strict'`/`'reject'`. Together
 with the ceilings this gives an invariant **per derivation**: every derivation
-this manager performs costs at least the floor. It is **not** an invariant per
+a decrypt method performs costs at least the floor. It is **not** an invariant per
 password guess. AES-GCM is not key-committing, so one v1 ciphertext can be built to
 authenticate under several candidate passwords at once, and a single derivation
 on your side can then answer for all of them. A floor makes the attacker pay at
@@ -2122,7 +2122,7 @@ const tokens = new CryptoManager({
 });
 ```
 
-## 🛡️ Security Features
+## 🔒 Security Features
 
 ### Cryptographic Security
 
@@ -2706,7 +2706,7 @@ npm run type-check
 5. Ensure all tests pass
 6. Submit a pull request
 
-## 🛡️ Threat Model
+## 🎯 Threat Model
 
 A cryptography library is only as useful as its honesty about what it does and does not protect against. The list below is descriptive, not aspirational — it documents the actual security boundary of this codebase. The companion [SECURITY.md](SECURITY.md) covers the disclosure policy and the formal in-scope / out-of-scope split for vulnerability reports; the section below is the engineering-level rationale.
 

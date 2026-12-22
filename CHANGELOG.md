@@ -173,14 +173,21 @@
 - **The documentation no longer says that a `progress` callback that throws always leaves the output path as it was**
   (`README.md`, `src/crypto-manager.ts`). Its last call comes after the rename, when the new output is already in place.
 - **The documentation no longer promises more than the code does** (`README.md`, `SECURITY.md`, `src/core.ts`,
-  `src/crypto-manager.ts`, `src/types.ts`, `src/utils.ts`, `src/__tests__/gate-surface.test.ts`). The main correction:
+  `src/crypto-manager.ts`, `src/format-core.ts`, `src/types.ts`, `src/utils.ts`,
+  `src/__tests__/gate-surface.test.ts`). The main correction:
   **the file methods do not validate paths.** They use a path exactly as you pass it, follow symbolic links and create
   missing directories. The README said that inputs are checked against path traversal; it now shows how to check a path
-  yourself before you pass it on. Also corrected: which methods check the password strength, how authentication tags are
-  compared, what "atomic" means for an output file, which error you get outside a secure context, and which error codes a
-  changed ciphertext can give. `SECURITY.md` has two new sections, "Files written by the library" and "Known
+  yourself before you pass it on. Also corrected: which methods check the password strength, how authentication tags
+  are compared, what "atomic" means for an output file, which error you get outside a secure context, that a floor in
+  `decryptKdfLimits` covers decryption only, that a manager can refuse its own output if you set a ceiling below its
+  cost or a floor above it, that data sealed at a higher cost than `decryptKdfLimits` allow is refused although its
+  header carries that cost, and which error codes a changed ciphertext, or a short one of another format given to
+  `decryptContainer`, can give. `SECURITY.md` has two new sections, "Files written by the library" and "Known
   limitations". The coverage thresholds in the README are now compared with `jest.config.js` by a test. No executable
   code changes.
+- **The links to "Security Features" and "Threat Model" in the README now work** (`README.md`,
+  `src/__tests__/gate-surface.test.ts`). Eight links led nowhere on GitHub, because the emoji of both headings put an
+  invisible character into their anchors. A test now checks that every link inside the README leads to a heading.
 
 ### Security
 

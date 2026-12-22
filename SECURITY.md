@@ -367,7 +367,7 @@ please call that out explicitly in the report.
   whose _threshold_ (16 MiB / `t=2`) does sit below that minimum; the browser
   default itself does not. This is a runtime-specific default, not a
   format change; each ciphertext embeds the exact KDF parameters used, so a
-  ciphertext decrypts anywhere that can afford its embedded `memoryCost`.
+  ciphertext decrypts wherever `decryptKdfLimits` accepts them and there is enough memory.
 - **Default PBKDF2 iterations** (sync paths, Node only): `600000`. Matches the
   OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256, still current in 2026.
 - **Ciphertext format**: v1, or with `keyCommitment: true` v3, in the text, bytes
@@ -448,8 +448,8 @@ please call that out explicitly in the report.
   Argon2id provider blocks the calling thread and enforces no memory ceiling of
   its own. Note that the Node ceilings bound ONE invocation: with the four-slot
   libuv threadpool the process worst case is four concurrent derivations. Each omitted ceiling widens to the instance's own configured cost, so
-  a manager can always decrypt its own output. The optional `minWork` /
-  `minPbkdf2Iterations` floors default to off.
+  a manager can always decrypt its own output, unless you set a ceiling below that
+  cost or a floor above it. The optional `minWork` / `minPbkdf2Iterations` floors default to off.
 
 See the [README](README.md) for the full parameter reference.
 

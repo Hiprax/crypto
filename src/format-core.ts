@@ -304,11 +304,11 @@ function readOption<T extends object, K extends keyof T>(
  * error messages keep the house form: they interpolate the offending value,
  * name the bound, and say what to do.
  *
- * Resolution rule: a field the caller omitted becomes
- * `max(defaults[field], the instance's own corresponding cost)`, so an instance
- * can always read back its own output. A field the caller set is used exactly
- * as given — an explicit limit is a deliberate policy statement and is never
- * silently widened.
+ * Resolution rule: a ceiling the caller omitted becomes
+ * `max(defaults[field], the instance's own corresponding cost)`, so it never
+ * refuses the instance's own output. A floor the caller omitted is taken from
+ * `defaults` as it is. A field the caller set is used exactly as given — an
+ * explicit limit is a deliberate policy statement and is never silently widened.
  *
  * `defaults` and `own` remain PRECONDITIONS of the caller: `defaults` should be
  * one of the frozen tables in {@link DEFAULT_DECRYPT_KDF_LIMITS} and `own`

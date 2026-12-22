@@ -559,7 +559,7 @@ describe('file AES-GCM entry points refuse an oversized file', () => {
   it('decryptFileSync refuses BEFORE the 600 000-iteration PBKDF2 and before the temp file exists', async () => {
     // The hoist this phase performs is exactly what this case pins: with the
     // guard left where `bodyLen` used to be computed, `deriveKeySync` and
-    // `openSync(tempPath, 'w')` would both have already run.
+    // `openSync(newTempPath, 'wx')` would both have already run.
     const mod = await importManagerWithFakedFileSize(
       MAX_GCM_PLAINTEXT_BYTES + 83
     );

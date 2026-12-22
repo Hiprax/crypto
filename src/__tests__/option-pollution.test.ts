@@ -1217,6 +1217,78 @@ describe('Node stream options inherited from Object.prototype', () => {
     });
   }, 60_000);
 
+  // Before the rename the methods look at the file they replace, to keep its
+  // permissions. `lstat` takes these two settings from an options object.
+  const LOOKUP_PROBE = `
+    import fs from 'node:fs';
+    import path from 'node:path';
+    const [dist, dir] = process.argv.slice(2);
+    const { CryptoManager } = await import(dist);
+    const PASSWORD = 'correct horse battery staple';
+    const manager = new CryptoManager({
+      memoryCost: 64, timeCost: 1, parallelism: 1, pbkdf2Iterations: 1000,
+    });
+    const input = path.join(dir, 'plain');
+    fs.writeFileSync(input, 'some plaintext');
+    const sealed = { File: path.join(dir, 'a'), FileSync: path.join(dir, 's') };
+    await manager.encryptFile(input, sealed.File, PASSWORD);
+    manager.encryptFileSync(input, sealed.FileSync, PASSWORD);
+
+    const report = {};
+    for (const key of ['none', 'bigint', 'throwIfNoEntry']) {
+      report[key] = {};
+      for (const operation of ['encrypt', 'decrypt']) {
+        for (const kind of ['File', 'FileSync']) {
+          for (const place of ['new', 'taken']) {
+            const name = operation + kind + '-' + place;
+            const output = path.join(dir, key + '-' + name);
+            if (place === 'taken') {
+              fs.writeFileSync(output, 'written earlier');
+              fs.chmodSync(output, 0o640);
+            }
+            const source = operation === 'encrypt' ? input : sealed[kind];
+            let result = 'ok';
+            if (key !== 'none') Object.prototype[key] = true;
+            try {
+              await manager[operation + kind](source, output, PASSWORD);
+            } catch (caught) {
+              result = caught.code + ': ' + caught.message;
+            } finally {
+              delete Object.prototype[key];
+            }
+            report[key][name] = [result, fs.statSync(output, { throwIfNoEntry: false })?.mode & 0o777];
+          }
+        }
+      }
+    }
+    console.log(JSON.stringify(report));
+  `;
+
+  it('leave every file method able to look up the file it replaces', () => {
+    const work = mkdtempSync(join(directory, 'lookup-'));
+    const probe = join(work, 'probe.mjs');
+    writeFileSync(probe, LOOKUP_PROBE);
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [
+        probe,
+        pathToFileURL(join(process.cwd(), 'dist', 'crypto-manager.js')).href,
+        work,
+      ],
+      { encoding: 'utf8', timeout: 30_000 }
+    );
+    expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+
+    const { none, ...polluted } = JSON.parse(stdout) as Record<
+      string,
+      Record<string, [result: string, mode: number]>
+    >;
+    expect(Object.values(none ?? {}).map(([result]) => result)).toEqual(
+      Array(8).fill('ok')
+    );
+    expect(polluted).toEqual({ bigint: none, throwIfNoEntry: none });
+  }, 60_000);
+
   // An inherited `readable: false` makes Node's own `pipeline()` report success
   // before the cipher's output has been written (measured on Node 24.22.3;
   // other versions reject or never settle). The early success is replayed here

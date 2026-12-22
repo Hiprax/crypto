@@ -27,6 +27,22 @@
   that became shorter, which is now `INPUT_FILE_CHANGED`.
   **To migrate:** copy an input that is not a regular file, or that others may write to, to a private regular file
   and encrypt that. A change that keeps the size is not detected.
+- **A new decrypted file is readable by its owner only, and replacing a file keeps its permissions**
+  (`src/crypto-manager.ts`, `README.md`, `src/__tests__/file-output-safety.test.ts`,
+  `src/__tests__/streaming-cleanup.test.ts`, `src/__tests__/option-pollution.test.ts`). On POSIX systems `decryptFile`
+  and `decryptFileSync` create a new output with the mode `0600`; it used to follow the umask, which usually gives
+  `0644`. All four file methods now give the output the permissions of the file it replaces, if that is a regular file
+  of the same user. New encrypted files still follow the umask.
+  **To migrate:** if other users must be able to read a decrypted file, call `chmod` after decrypting. A decrypted
+  file that an earlier version left at `0644` keeps that when it is replaced: run `chmod 600` on it once.
+- **The file methods flush the output to the disk before they rename it, and a failed flush fails the call**
+  (`src/crypto-manager.ts`). Each call takes a little longer. For `decryptFile` this includes a call that fails on a
+  wrong password, because its temp file is flushed as well before it is deleted.
+- **On Linux and macOS the file methods no longer copy when the final rename fails**
+  (`src/crypto-manager.ts`). They report the error and leave `outputPath` as it was. The copy was meant for locked
+  files on Windows, where it remains.
+  **To migrate:** an output path that is itself a mount point, such as a single file mounted into a container, cannot
+  be renamed over. Mount its directory instead.
 - **The coverage ratchet moved up, from 96 / 88 / 98 / 96 to 97 / 89 / 98 / 97** for statements, branches,
   functions and lines (`jest.config.js`, `src/__tests__/gate-surface.test.ts`, `codecov.yml`,
   `.github/workflows/ci.yml`, `README.md`). Measured on Node 22 and Node 24 with the same result.
@@ -40,9 +56,21 @@
   `/proc` do), and the encrypted file lacked the rest. All of these are now refused.
 - **A named pipe as input no longer blocks** (`src/crypto-manager.ts`). Opening one waited until another process
   opened it for writing, and the synchronous methods blocked the whole process meanwhile.
+- **`encryptFileSync` and `decryptFileSync` no longer close the same descriptor twice when closing the output fails**
+  (`src/crypto-manager.ts`). The second close could hit a file that another part of the program had opened since.
+- **The README no longer says that a `progress` callback that throws always leaves the output path as it was**
+  (`README.md`). Its last call comes after the rename, when the new output is already in place.
 
 ### Security
 
+- **On Linux and macOS, new decrypted files and the temp files used for decrypting are no longer readable by other
+  local users** (`src/crypto-manager.ts`).
+  The temp file that receives plaintext before its authentication tag has been checked, and a new decrypted file, were
+  created with the usual umask mode, and decrypting over a `0600` file made it `0644`. They are now `0600`, and an
+  existing file's permissions are applied only after authentication.
+- **The temp file is always a new one** (`src/crypto-manager.ts`). If its name is already taken, also by a symbolic
+  link, the call fails instead of writing through it, and does not delete what is there. Outside Windows, a failed
+  rename is no longer answered by a copy, which followed a symbolic link at `outputPath`.
 - **The npm publish identity is isolated from all dependency code** (`.github/workflows/release.yml`,
   `SECURITY.md`, `README.md`, `src/__tests__/workflow-hardening.test.ts`, `package.json`,
   `package-lock.json`). The release ran as one job in which install scripts, the test toolchain, an

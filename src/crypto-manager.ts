@@ -10,6 +10,10 @@ import type { FileHandle } from 'node:fs/promises';
 import {
   constants as fsConstants,
   existsSync,
+  fchmod,
+  fchmodSync,
+  fsyncSync,
+  lstatSync,
   writeFileSync,
   mkdirSync,
   unlinkSync,
@@ -21,10 +25,12 @@ import {
   copyFileSync,
 } from 'node:fs';
 import { createWriteStream } from 'node:fs';
+import type { WriteStream } from 'node:fs';
 import { Transform } from 'node:stream';
 import type { TransformOptions } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirname } from 'node:path';
+import { promisify } from 'node:util';
 import type { CryptoManagerOptions, ProgressCallback } from './types.js';
 import { CryptoError, CryptoErrorType } from './types.js';
 import type { KdfHeaderParams } from './format.js';
@@ -232,6 +238,142 @@ function sizeGuard(size: number, inputPath: string): Transform {
       },
     } satisfies TransformOptions)
   );
+}
+
+/**
+ * Permissions of a file that receives decrypted data: its owner and nobody else.
+ * They apply from the moment the temp file is created, when what goes into it
+ * has not even been authenticated.
+ */
+const PRIVATE_FILE_MODE = 0o600;
+
+/**
+ * The permissions the temp file open on `fd` has to take over from the file at
+ * `outputPath`, or `null` if there is nothing to take over:
+ *
+ * - there is no file, or it is not a regular one. In particular the rename
+ *   replaces a symbolic link itself, so neither the link nor its target says
+ *   anything about the new file;
+ * - the file belongs to another user. Otherwise somebody who can write to the
+ *   directory could decide who may read decrypted data, by putting a file of
+ *   their own there first. (They can still move one of the caller's files there;
+ *   nothing tells it from a file the caller wants to replace.)
+ * - the temp file has these permissions already. Some mounts refuse every change
+ *   of permissions, and replacing a file there has to work;
+ * - on Windows, which has no permission bits.
+ *
+ * Both options are stated because Node would take a missing one from
+ * `Object.prototype` (see {@link NO_INHERITED_STREAM_OPTIONS}).
+ */
+function modeToKeep(outputPath: string, fd: number): number | null {
+  if (process.platform === 'win32') {
+    return null;
+  }
+  const stats = lstatSync(outputPath, { bigint: false, throwIfNoEntry: false });
+  if (
+    stats === undefined ||
+    (stats.mode & fsConstants.S_IFMT) !== fsConstants.S_IFREG
+  ) {
+    return null;
+  }
+  const temp = fstatSync(fd);
+  const mode = stats.mode & 0o777;
+  return stats.uid === temp.uid && mode !== (temp.mode & 0o777) ? mode : null;
+}
+
+/** The temp file an async file method writes its output to. */
+interface TempOutput {
+  readonly path: string;
+  readonly stream: WriteStream;
+  /**
+   * Whether this call created the file, and so may delete it. Final once
+   * {@link closed} has settled; the reason an open failed cannot be read from
+   * the stream's error, which another failure may have replaced.
+   */
+  created: boolean;
+  /** The descriptor, from the moment the file is open. */
+  fd: number;
+  /** Settles when the stream has closed the file, or has failed to open it. */
+  readonly closed: Promise<void>;
+}
+
+/**
+ * Create the temp file at `path` and open a write stream on it. `encryptFile`
+ * and `decryptFile` create theirs only here; the synchronous methods do the same
+ * with `openSync(path, 'wx', mode)`.
+ *
+ * `wx` refuses a name that is taken, also by a symbolic link, so data can go
+ * into a new file only. With `flush` the stream calls `fsync` before it closes
+ * the file, and reports a failure of that as an `'error'` event: keep a listener
+ * attached until `closed` has settled.
+ */
+function openTempOutput(path: string, mode: number | undefined): TempOutput {
+  const stream = createWriteStream(path, {
+    ...NO_INHERITED_STREAM_OPTIONS,
+    flags: 'wx',
+    mode,
+    flush: true,
+  });
+  const temp: TempOutput = {
+    path,
+    stream,
+    created: false,
+    fd: -1,
+    closed: new Promise(resolve => {
+      stream.once('close', () => resolve());
+    }),
+  };
+  stream.once('open', fd => {
+    temp.created = true;
+    temp.fd = fd;
+  });
+  return temp;
+}
+
+/**
+ * Give the temp file the permissions of the file it is about to replace (see
+ * {@link modeToKeep}). Call it when everything has been written and, for
+ * decrypted data, authenticated: these permissions may be wider than the ones
+ * the file was created with.
+ */
+async function keepExistingMode(
+  temp: TempOutput,
+  outputPath: string
+): Promise<void> {
+  // An empty write completes when the file is open and all earlier writes are
+  // done. After an empty or a very short body, the open may still be pending.
+  const { stream } = temp;
+  await new Promise<void>((resolve, reject) => {
+    stream.write(Buffer.alloc(0), error => {
+      if (error) {
+        // If the stream failed before this, `error` only says that it is gone.
+        reject(stream.errored ?? error);
+      } else {
+        resolve();
+      }
+    });
+  });
+  const mode = modeToKeep(outputPath, temp.fd);
+  if (mode !== null) {
+    // On the descriptor, never on the path: `chmod` follows a symbolic link
+    // that somebody may have put in the place of the temp file.
+    await promisify(fchmod)(temp.fd, mode);
+  }
+}
+
+/**
+ * Close the temp file and wait until that has happened, so that it is on the
+ * disk before a rename and can be deleted on Windows. Never rejects: a failure
+ * reaches the stream's `'error'` listener, and throwing here could hide an
+ * exception that is already on its way.
+ */
+async function closeTempOutput(temp: TempOutput): Promise<void> {
+  // A destroyed stream is closing already, and `end()` would add an error of its
+  // own.
+  if (!temp.stream.destroyed) {
+    temp.stream.end();
+  }
+  await temp.closed;
 }
 
 /**
@@ -952,8 +1094,9 @@ export class CryptoManager extends CryptoCore {
    * **Throw-propagation policy (Option A — "honest abort"):** if the supplied
    * callback throws, the error propagates out of the surrounding file
    * operation and aborts it. The temp file is then cleaned up in the calling
-   * method's `catch` block, leaving `outputPath` untouched (per the atomic
-   * rename contract). The error is wrapped in `CryptoError` only if it is not
+   * method's `catch` block, leaving `outputPath` untouched, except when the
+   * callback throws in the final event: that one comes after the rename, so the
+   * new output is already in place. The error is wrapped in `CryptoError` only if it is not
    * already one — application errors thrown from a progress callback come
    * through unchanged so callers can identify their own throw site.
    *
@@ -1019,9 +1162,18 @@ export class CryptoManager extends CryptoCore {
    * the standard idiom used by atomic-write helpers (e.g. `write-file-atomic`
    * on npm) and is the right choice for our use case.
    *
-   * If rename fails, we fall back to copy-then-delete to maximize the chance
-   * the operation completes even in adversarial Windows scenarios. The
-   * fallback is non-atomic but only kicks in when the atomic path fails.
+   * If the rename fails on Windows, we fall back to copy-then-delete to
+   * maximize the chance the operation completes when the target is locked
+   * against renaming but not against writing. The fallback is non-atomic but
+   * only kicks in when the atomic path fails.
+   *
+   * On every other platform a failed rename is an error. No lock of that kind
+   * exists there, and a copy would do what the rename was refused: write
+   * through a symbolic link at `outputPath`, or into a file that another user
+   * owns in a sticky directory.
+   *
+   * The rename itself is not synced: after a crash `outputPath` holds either
+   * the previous file or the complete new one, not necessarily the new one.
    */
   private async atomicRename(
     tempPath: string,
@@ -1030,6 +1182,9 @@ export class CryptoManager extends CryptoCore {
     try {
       await fsRename(tempPath, outputPath);
     } catch (error) {
+      if (process.platform !== 'win32') {
+        throw error;
+      }
       // Best-effort fallback for adversarial Windows cases (target locked
       // for renaming but not for opening). Copy + delete is non-atomic but
       // strictly better than leaving the temp file behind.
@@ -1050,6 +1205,9 @@ export class CryptoManager extends CryptoCore {
     try {
       renameSync(tempPath, outputPath);
     } catch (error) {
+      if (process.platform !== 'win32') {
+        throw error;
+      }
       try {
         copyFileSync(tempPath, outputPath);
         this.safeUnlinkSync(tempPath);
@@ -1057,6 +1215,19 @@ export class CryptoManager extends CryptoCore {
         throw error;
       }
     }
+  }
+
+  /**
+   * Synchronous companion to {@link keepExistingMode} and the `flush` of
+   * {@link openTempOutput}: call it when everything has been written and
+   * authenticated, before the descriptor is closed.
+   */
+  private completeTempSync(fd: number, outputPath: string): void {
+    const mode = modeToKeep(outputPath, fd);
+    if (mode !== null) {
+      fchmodSync(fd, mode);
+    }
+    fsyncSync(fd);
   }
 
   /**
@@ -1346,7 +1517,10 @@ export class CryptoManager extends CryptoCore {
    * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`)
    * and atomically renamed to `outputPath` only on success. Readers of
    * `outputPath` therefore never observe a half-written ciphertext, and any
-   * failure mid-stream leaves no file at the canonical destination.
+   * failure mid-stream leaves no file at the canonical destination. The temp
+   * file is flushed to the disk before the rename. A new output follows the
+   * umask; one that replaces a regular file of the same user keeps that file's
+   * permissions.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before any plaintext is read, then
@@ -1420,7 +1594,8 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    let tempPath: string | null = null;
+    // Set when the temp file is opened, cleared when it has become the output.
+    let temp: TempOutput | null = null;
     let key: Buffer | null = null;
 
     // Assigned from the input handle's own `stat()` below; read again after
@@ -1462,7 +1637,7 @@ export class CryptoManager extends CryptoCore {
         }
 
         // Allocate a sibling temp path; we only rename to outputPath on success.
-        tempPath = this.buildTempOutputPath(outputPath);
+        const tempPath = this.buildTempOutputPath(outputPath);
 
         // Generate salt and IV
         const salt = this.generateSecureRandom(this.saltLength);
@@ -1490,10 +1665,8 @@ export class CryptoManager extends CryptoCore {
         cipher.setAAD(this.aadForV1(versionHeader));
 
         // Open the temp output file once and stream everything through it.
-        const outputStream = createWriteStream(tempPath, {
-          ...NO_INHERITED_STREAM_OPTIONS,
-          flags: 'w',
-        });
+        temp = openTempOutput(tempPath, undefined);
+        const outputStream = temp.stream;
 
         // Persistent stream-error guard for the lifetime of this operation.
         // Records the first stream 'error' event so subsequent writeChunk
@@ -1668,19 +1841,13 @@ export class CryptoManager extends CryptoCore {
 
           // Trailing auth tag.
           await writeChunk(cipher.getAuthTag());
+
+          await keepExistingMode(temp, outputPath);
         } finally {
           // Close without rejecting — a close/flush error is captured by
-          // onStreamError and re-thrown below. Rejecting here would mask an
-          // in-flight error (a throw in `finally` replaces the current
-          // exception). Skip end() on an already-destroyed stream to avoid
-          // ERR_STREAM_DESTROYED; with the persistent 'error' listener
-          // attached, end(cb) still fires its callback on a failed-open
-          // stream, so this path neither hangs nor crashes the process.
-          if (!outputStream.destroyed) {
-            await new Promise<void>(resolve => {
-              outputStream.end(() => resolve());
-            });
-          }
+          // onStreamError and re-thrown below. The listener has to stay until
+          // then: the flush runs after the stream has finished writing.
+          await closeTempOutput(temp);
           // Remove the persistent error listener now that the stream is
           // closed — prevents a dangling reference on the (now-closed)
           // stream object.
@@ -1688,8 +1855,8 @@ export class CryptoManager extends CryptoCore {
         }
 
         // Surface any stream error captured by onStreamError that was not
-        // already thrown by writeChunk or pipeline (belt-and-suspenders;
-        // on the success path streamError is null — no-op).
+        // already thrown by writeChunk or pipeline, such as a failed fsync
+        // (on the success path streamError is null — no-op).
         if (streamError !== null) {
           throw streamError;
         }
@@ -1720,13 +1887,13 @@ export class CryptoManager extends CryptoCore {
       }
 
       // Atomically promote the temp file to the final output path.
-      await this.atomicRename(tempPath, outputPath);
-      tempPath = null;
+      await this.atomicRename(temp.path, outputPath);
+      temp = null;
 
       // Final progress event: every byte of plaintext has now been encrypted,
-      // authenticated, written, and fsync'd-via-rename to outputPath. We
-      // emit this AFTER the rename so callers seeing 100% know the canonical
-      // destination is fully populated.
+      // authenticated, written and fsync'd, and the file has been renamed to
+      // outputPath. We emit this AFTER the rename so callers seeing 100% know
+      // the canonical destination is fully populated.
       this.invokeProgress(progress, totalBytes, totalBytes);
 
       // Clear sensitive data
@@ -1735,12 +1902,13 @@ export class CryptoManager extends CryptoCore {
       if (key !== null) {
         this.secureClear(key);
       }
-      // Clean up the temp file if we created one. Never touch the final
+      // Clean up the temp file if we created one (a file that was already there
+      // under its name is not ours). Never touch the final
       // outputPath: it either already existed before this call (and is
       // therefore the caller's pre-existing data, which we must not delete)
       // or it was never created (because rename failed before completion).
-      if (tempPath !== null) {
-        await this.safeUnlink(tempPath);
+      if (temp !== null && temp.created) {
+        await this.safeUnlink(temp.path);
       }
 
       if (error instanceof CryptoError) {
@@ -1771,6 +1939,12 @@ export class CryptoManager extends CryptoCore {
    * `decipher.final()` (which authenticates the GCM tag), the temp file is
    * atomically renamed to `outputPath`. The full ciphertext is never held in
    * memory at once, so this works for arbitrarily large files.
+   *
+   * **Permissions (POSIX):** the temp file and a new output are readable by
+   * their owner only (at most `0600`). An output that replaces a
+   * regular file of the same user takes over that file's permissions, once the
+   * tag has been verified. The temp file is flushed to the disk before the
+   * rename.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before the body stream starts, then
@@ -1832,7 +2006,8 @@ export class CryptoManager extends CryptoCore {
 
     const finalPassword = this.resolvePassword(password);
 
-    let tempPath: string | null = null;
+    // Set when the temp file is opened, cleared when it has become the output.
+    let temp: TempOutput | null = null;
     let key: Buffer | null = null;
 
     // All assigned inside the input-handle block below and read after it has
@@ -2039,7 +2214,7 @@ export class CryptoManager extends CryptoCore {
         }
 
         // Allocate a sibling temp path; only rename on success.
-        tempPath = this.buildTempOutputPath(outputPath);
+        const tempPath = this.buildTempOutputPath(outputPath);
 
         // Create the decipher and bind AAD and auth tag BEFORE writing any
         // ciphertext to it. The tag is read from the trailing bytes of the
@@ -2072,10 +2247,8 @@ export class CryptoManager extends CryptoCore {
         // bound the read to [bodyStart, bodyEnd) so the trailing tag is not
         // fed back into update(). For empty bodies (bodyLen === 0) we skip
         // the read stream and just call decipher.final() to authenticate.
-        const outputStream = createWriteStream(tempPath, {
-          ...NO_INHERITED_STREAM_OPTIONS,
-          flags: 'w',
-        });
+        temp = openTempOutput(tempPath, PRIVATE_FILE_MODE);
+        const outputStream = temp.stream;
 
         // Persistent stream-error guard for the output stream's lifetime.
         // Without this, an 'error' event on outputStream with no listener
@@ -2157,25 +2330,21 @@ export class CryptoManager extends CryptoCore {
               });
             }
           }
+
+          // The tag has been verified: only now may the permissions widen.
+          await keepExistingMode(temp, outputPath);
         } finally {
           // Close without rejecting — a close/flush error is captured by
-          // onStreamError and re-thrown below. Rejecting here would mask an
-          // in-flight error (a throw in `finally` replaces the current
-          // exception). Skip end() on an already-destroyed stream to avoid
-          // ERR_STREAM_DESTROYED; with the persistent 'error' listener
-          // attached, end(cb) still fires its callback on a failed-open
-          // stream, so this path neither hangs nor crashes the process.
-          if (!outputStream.destroyed) {
-            await new Promise<void>(resolve => {
-              outputStream.end(() => resolve());
-            });
-          }
+          // onStreamError and re-thrown below. The listener has to stay until
+          // then: the flush runs after the stream has finished writing.
+          await closeTempOutput(temp);
           outputStream.removeListener('error', onStreamError);
         }
 
         // Surface a stream error captured by onStreamError that was not
-        // already thrown by the body pipeline (e.g. a failed temp-file open
-        // on the empty-body path where pipeline() is never called).
+        // already thrown by the body pipeline (e.g. a failed fsync, or a failed
+        // temp-file open on the empty-body path where pipeline() is never
+        // called).
         // On the success path streamError is null — this is a no-op.
         if (streamError !== null) {
           throw streamError;
@@ -2213,8 +2382,8 @@ export class CryptoManager extends CryptoCore {
       }
 
       // Atomic rename and scrub key material.
-      await this.atomicRename(tempPath, outputPath);
-      tempPath = null;
+      await this.atomicRename(temp.path, outputPath);
+      temp = null;
 
       // Final progress event: every byte of input ciphertext has now been
       // consumed and the validated plaintext is at outputPath.
@@ -2228,12 +2397,12 @@ export class CryptoManager extends CryptoCore {
       if (key !== null) {
         this.secureClear(key);
       }
-      // Clean up the temp file if any partial output exists. We never
+      // Clean up the temp file if we created one. We never
       // touch outputPath itself: if rename succeeded, outputPath is the
       // valid plaintext; if rename failed, outputPath is whatever the
       // caller had there before (or doesn't exist).
-      if (tempPath !== null) {
-        await this.safeUnlink(tempPath);
+      if (temp !== null && temp.created) {
+        await this.safeUnlink(temp.path);
       }
 
       if (error instanceof CryptoError) {
@@ -2256,7 +2425,8 @@ export class CryptoManager extends CryptoCore {
    * Encrypt file with password (synchronous version). Produces v1 format.
    *
    * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`)
-   * and atomically renamed to `outputPath` only on success.
+   * and atomically renamed to `outputPath` only on success. It is flushed to
+   * the disk before that, and permissions are handled as in `encryptFile`.
    *
    * Reads the input in fixed 64 KiB chunks via `fs.readSync`, feeds each
    * chunk through `cipher.update()`, and writes the resulting ciphertext
@@ -2333,6 +2503,7 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
+    // Set when the temp file exists, cleared when it has become the output.
     let tempPath: string | null = null;
     let inputFd: number | null = null;
     let outputFd: number | null = null;
@@ -2373,9 +2544,6 @@ export class CryptoManager extends CryptoCore {
       // Initial progress event before the heavy work begins.
       this.invokeProgress(progress, 0, totalBytes);
 
-      // Allocate temp path; only rename on success.
-      tempPath = this.buildTempOutputPath(outputPath);
-
       // Generate salt and IV
       const salt = this.generateSecureRandom(this.saltLength);
       const iv = this.generateSecureRandom(this.ivLength);
@@ -2394,7 +2562,11 @@ export class CryptoManager extends CryptoCore {
 
       // Open the temp file for writing. (Input fd was opened at the top of
       // this try block to eliminate TOCTOU — it is already assigned above.)
-      outputFd = openSync(tempPath, 'w');
+      // `wx` refuses a name that is taken; `tempPath` is set after it, so that
+      // what has the name is not deleted below.
+      const newTempPath = this.buildTempOutputPath(outputPath);
+      outputFd = openSync(newTempPath, 'wx');
+      tempPath = newTempPath;
 
       // Write the prefix: [v1 header][salt][iv]. These three fields are
       // always written together up front; the ciphertext body follows
@@ -2445,10 +2617,15 @@ export class CryptoManager extends CryptoCore {
       const tag = cipher.getAuthTag();
       writeFileSync(outputFd, tag);
 
+      this.completeTempSync(outputFd, outputPath);
+
       // Close the output file BEFORE the rename so Windows lets us replace
-      // the destination.
-      closeSync(outputFd);
+      // the destination. The variable is cleared first: a close that fails has
+      // freed the number all the same, and closing it again below could close
+      // a file that another thread has opened since.
+      const writtenFd = outputFd;
       outputFd = null;
+      closeSync(writtenFd);
 
       // Close the input fd (holding it open through the rename is
       // unnecessary). A failure here is benign — the input is read-only
@@ -2540,10 +2717,11 @@ export class CryptoManager extends CryptoCore {
    *
    * Reads the file in fixed 64 KiB chunks via `fs.readSync`, feeds each
    * chunk through `decipher.update()`, and writes the resulting plaintext
-   * chunk to a sibling temp file via `fs.writeSync`. This keeps peak memory
+   * chunk to a sibling temp file via `fs.writeFileSync(fd, ...)`. This keeps peak memory
    * proportional to the chunk size, regardless of input file size. The
    * temp file is renamed atomically to `outputPath` only after
-   * `decipher.final()` validates the GCM auth tag.
+   * `decipher.final()` validates the GCM auth tag. It is flushed to the disk
+   * before that, and permissions are handled as in `decryptFile`.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before the body stream starts (a
@@ -2606,6 +2784,7 @@ export class CryptoManager extends CryptoCore {
 
     const finalPassword = this.resolvePassword(password);
 
+    // Set when the temp file exists, cleared when it has become the output.
     let tempPath: string | null = null;
     let inputFd: number | null = null;
     let outputFd: number | null = null;
@@ -2742,7 +2921,7 @@ export class CryptoManager extends CryptoCore {
       // at which both `totalSize` and `formatHeaderLen` are known — rather
       // than next to the read loop below, so the AES-GCM bound can be enforced
       // before `deriveKeySync` burns hundreds of thousands of PBKDF2
-      // iterations and before `openSync(tempPath, 'w')` puts a `.tmp` file on
+      // iterations and before `openSync(newTempPath, 'wx')` puts a `.tmp` file on
       // disk. Refusing after either of those would still be correct, but it
       // would do irreversible work on input we are about to reject.
       const bodyStart = formatHeaderLen + this.saltLength + this.ivLength;
@@ -2782,9 +2961,12 @@ export class CryptoManager extends CryptoCore {
         throw this.remapKdfErrorForDecryption(err);
       }
 
-      // Allocate temp path and open it for writing.
-      tempPath = this.buildTempOutputPath(outputPath);
-      outputFd = openSync(tempPath, 'w');
+      // Create the temp file, readable by its owner only. `wx` refuses a name
+      // that is taken; `tempPath` is set after it, so that what has the name is
+      // not deleted below.
+      const newTempPath = this.buildTempOutputPath(outputPath);
+      outputFd = openSync(newTempPath, 'wx', PRIVATE_FILE_MODE);
+      tempPath = newTempPath;
 
       // Create the decipher and bind AAD + auth tag BEFORE feeding any
       // ciphertext bytes in. setAuthTag() must be called before final().
@@ -2858,10 +3040,16 @@ export class CryptoManager extends CryptoCore {
       // throws and the catch block below cleans up the temp file.
       this.writeAndClearSync(outputFd, decipher.final());
 
+      // The tag has been verified: only now may the permissions widen.
+      this.completeTempSync(outputFd, outputPath);
+
       // Close the output file BEFORE the rename so Windows lets us replace
-      // the destination.
-      closeSync(outputFd);
+      // the destination. The variable is cleared first: a close that fails has
+      // freed the number all the same, and closing it again below could close
+      // a file that another thread has opened since.
+      const writtenFd = outputFd;
       outputFd = null;
+      closeSync(writtenFd);
 
       // Close the input handle (keeping it open through the rename below
       // is unnecessary). A failure here is benign — the input is

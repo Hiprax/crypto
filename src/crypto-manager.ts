@@ -25,7 +25,7 @@ import {
   copyFileSync,
 } from 'node:fs';
 import { createWriteStream } from 'node:fs';
-import type { ReadStream, WriteStream } from 'node:fs';
+import type { BigIntStats, ReadStream, WriteStream } from 'node:fs';
 import { Transform } from 'node:stream';
 import type { TransformOptions } from 'node:stream';
 import type { DecipherGCM } from 'node:crypto';
@@ -211,16 +211,41 @@ function inputOpenError(error: unknown, inputPath: string): unknown {
 }
 
 /**
+ * How the open input is asked for its `stat`: with whole numbers, because device
+ * and inode can be larger than a double can tell apart. Both settings are stated
+ * because Node would take a missing one from `Object.prototype`; it reads `signal`
+ * from Node 26 on, and only for a `FileHandle`.
+ */
+const INPUT_STAT_OPTIONS = Object.freeze({
+  bigint: true,
+  signal: undefined,
+} as const);
+
+/** What makes a file the same file, whatever name it was reached by. */
+interface FileIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+/** Whether `stats` describe the file type `type`, one of the `S_IF*` constants. */
+function isOfType(
+  stats: { readonly mode: number | bigint },
+  type: number
+): boolean {
+  return (Number(stats.mode) & fsConstants.S_IFMT) === type;
+}
+
+/**
  * Refuse an input that is not a regular file: a device, a named pipe, a
  * directory. The size of such an input says nothing about how much can be read
  * from it (`/dev/zero` reports 0 and never ends), and the AES-GCM bound is
  * checked against that size.
  */
 function assertRegularFile(
-  stats: { readonly mode: number },
+  stats: { readonly mode: number | bigint },
   inputPath: string
 ): void {
-  if ((stats.mode & fsConstants.S_IFMT) !== fsConstants.S_IFREG) {
+  if (!isOfType(stats, fsConstants.S_IFREG)) {
     throw new CryptoError(
       `Input is not a regular file: ${inputPath}`,
       CryptoErrorType.FILE_ERROR,
@@ -324,12 +349,79 @@ function committedDecipherStage(decipher: DecipherGCM): Transform {
 const PRIVATE_FILE_MODE = 0o600;
 
 /**
+ * What is at `outputPath` at this moment, or `undefined` if there is nothing. A
+ * symbolic link is not followed, because the rename replaces the link itself.
+ *
+ * Both options are stated because Node would take a missing one from
+ * `Object.prototype` (see {@link NO_INHERITED_STREAM_OPTIONS}).
+ */
+function statOutput(outputPath: string): BigIntStats | undefined {
+  return lstatSync(outputPath, { bigint: true, throwIfNoEntry: false });
+}
+
+/**
+ * Refuse an output path that is a named pipe, a socket or a device. The rename
+ * would replace it by a regular file, and whoever has it open would go on waiting
+ * for data. Every file method calls this before it derives a key.
+ *
+ * A symbolic link is not refused, whatever it leads to, and a directory makes the
+ * rename fail. If the path cannot be looked at, nothing is refused either: what is
+ * wrong with it shows when the temp file is created beside it or renamed. If
+ * neither fails, a pipe is replaced unseen, for example when the permission model
+ * of Node hides it. The answer is used for nothing else, because it is old by the
+ * time the output is written.
+ */
+function assertReplaceable(outputPath: string): void {
+  let stats: BigIntStats | undefined;
+  try {
+    stats = statOutput(outputPath);
+  } catch {
+    return;
+  }
+  if (
+    stats !== undefined &&
+    !isOfType(stats, fsConstants.S_IFREG) &&
+    !isOfType(stats, fsConstants.S_IFLNK) &&
+    !isOfType(stats, fsConstants.S_IFDIR)
+  ) {
+    throw new CryptoError(
+      `Output exists and is not a regular file: ${outputPath}`,
+      CryptoErrorType.FILE_ERROR,
+      'OUTPUT_FILE_NOT_REGULAR'
+    );
+  }
+}
+
+/** Whether `error` says that the permission model of Node refused a call. */
+function isAccessDenied(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'ERR_ACCESS_DENIED';
+}
+
+/**
+ * Whether the folder of the output has to be created before the temp file.
+ *
+ * Under the permission model of Node `existsSync` throws for a path that may not
+ * be read. Then the folder is created if that is allowed, which does nothing if it
+ * is there. If it is not allowed either, creating the temp file decides: that
+ * takes a permission for its own name only.
+ */
+function mustCreateFolder(dir: string): boolean {
+  try {
+    return !existsSync(dir);
+  } catch {
+    return process.permission.has('fs.write', dir);
+  }
+}
+
+/**
  * The permissions the temp file open on `fd` has to take over from the file at
  * `outputPath`, or `null` if there is nothing to take over:
  *
  * - there is no file, or it is not a regular one. In particular the rename
  *   replaces a symbolic link itself, so neither the link nor its target says
  *   anything about the new file;
+ * - it is `input`, the ciphertext that has just been decrypted, under whatever
+ *   name. Its permissions were chosen for encrypted data;
  * - the file belongs to another user. Otherwise somebody who can write to the
  *   directory could decide who may read decrypted data, by putting a file of
  *   their own there first. (They can still move one of the caller's files there;
@@ -337,24 +429,98 @@ const PRIVATE_FILE_MODE = 0o600;
  * - the temp file has these permissions already. Some mounts refuse every change
  *   of permissions, and replacing a file there has to work;
  * - on Windows, which has no permission bits.
- *
- * Both options are stated because Node would take a missing one from
- * `Object.prototype` (see {@link NO_INHERITED_STREAM_OPTIONS}).
  */
-function modeToKeep(outputPath: string, fd: number): number | null {
+function modeToKeep(
+  outputPath: string,
+  fd: number,
+  input: FileIdentity | undefined
+): number | null {
   if (process.platform === 'win32') {
     return null;
   }
-  const stats = lstatSync(outputPath, { bigint: false, throwIfNoEntry: false });
+  const stats = statOutput(outputPath);
   if (
     stats === undefined ||
-    (stats.mode & fsConstants.S_IFMT) !== fsConstants.S_IFREG
+    !isOfType(stats, fsConstants.S_IFREG) ||
+    (stats.dev === input?.dev && stats.ino === input.ino)
   ) {
     return null;
   }
   const temp = fstatSync(fd);
-  const mode = stats.mode & 0o777;
-  return stats.uid === temp.uid && mode !== (temp.mode & 0o777) ? mode : null;
+  const mode = Number(stats.mode) & 0o777;
+  return Number(stats.uid) === temp.uid && mode !== (temp.mode & 0o777)
+    ? mode
+    : null;
+}
+
+/** How the temp file of one call is created and completed. */
+interface TempOpening {
+  readonly flags: string | number;
+  readonly mode: number | undefined;
+  /**
+   * Whether the permission model of Node is on. If so, the file has its final
+   * permissions from the start and every write goes through to the disk, because
+   * nothing can be done about either later: Node refuses `fchmod` and `fsync`
+   * then, whatever has been granted.
+   */
+  readonly restricted: boolean;
+}
+
+/**
+ * How to create a temp file for `outputPath`. All four file methods ask this
+ * directly before they do it.
+ *
+ * Both sets of flags create a new file or fail. `process.permission` exists only
+ * if Node was started with the permission model, and is always its own property.
+ * Windows has no `O_SYNC`, so with the permission model nothing forces the data to
+ * the disk there.
+ *
+ * @param mode - the permissions of the file, or `undefined` for the usual ones
+ */
+function tempOpening(
+  outputPath: string,
+  mode: number | undefined
+): TempOpening {
+  if (!Object.hasOwn(process, 'permission')) {
+    return { flags: 'wx', mode, restricted: false };
+  }
+  return {
+    flags:
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_SYNC ?? 0),
+    mode: mode ?? modeToStartWith(outputPath),
+    restricted: true,
+  };
+}
+
+/**
+ * Counterpart of {@link modeToKeep} for a temp file that does not exist yet and
+ * whose permissions cannot be changed later: those of the regular file at
+ * `outputPath` if it belongs to the user the new file will belong to. The umask
+ * narrows them. `undefined` if there is no such file, or if the permission model
+ * does not let us see it.
+ *
+ * Only for encrypted data. What is decrypted has to stay private until it has
+ * been authenticated, and here that means for good.
+ */
+function modeToStartWith(outputPath: string): number | undefined {
+  let stats: BigIntStats | undefined;
+  try {
+    stats = statOutput(outputPath);
+  } catch (error) {
+    if (isAccessDenied(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+  return stats !== undefined &&
+    isOfType(stats, fsConstants.S_IFREG) &&
+    // Windows has no `geteuid`, and no permissions to keep.
+    Number(stats.uid) === process.geteuid?.()
+    ? Number(stats.mode) & 0o777
+    : undefined;
 }
 
 /** The temp file an async file method writes its output to. */
@@ -369,32 +535,43 @@ interface TempOutput {
   created: boolean;
   /** The descriptor, from the moment the file is open. */
   fd: number;
+  /** See {@link TempOpening.restricted}. */
+  readonly restricted: boolean;
   /** Settles when the stream has closed the file, or has failed to open it. */
   readonly closed: Promise<void>;
 }
 
 /**
- * Create the temp file at `path` and open a write stream on it. `encryptFile`
- * and `decryptFile` create theirs only here; the synchronous methods do the same
- * with `openSync(path, 'wx', mode)`.
+ * Create the temp file at `path`, for `outputPath`, and open a write stream on it.
+ * `encryptFile` and `decryptFile` create theirs only here; the synchronous methods
+ * do the same with `openSync`.
  *
  * `wx` refuses a name that is taken, also by a symbolic link, so data can go
  * into a new file only. With `flush` the stream calls `fsync` before it closes
  * the file, and reports a failure of that as an `'error'` event: keep a listener
- * attached until `closed` has settled.
+ * attached until `closed` has settled. {@link tempOpening} has what is different
+ * under the permission model.
  */
-function openTempOutput(path: string, mode: number | undefined): TempOutput {
+function openTempOutput(
+  path: string,
+  outputPath: string,
+  initialMode: number | undefined
+): TempOutput {
+  const { flags, mode, restricted } = tempOpening(outputPath, initialMode);
   const stream = createWriteStream(path, {
     ...NO_INHERITED_STREAM_OPTIONS,
-    flags: 'wx',
+    // Declared as a string only, but the stream hands it to `fs.open` as it is,
+    // which takes a number as well, and no string means "new file, O_SYNC".
+    flags: flags as string,
     mode,
-    flush: true,
+    flush: !restricted,
   });
   const temp: TempOutput = {
     path,
     stream,
     created: false,
     fd: -1,
+    restricted,
     closed: new Promise(resolve => {
       stream.once('close', () => resolve());
     }),
@@ -411,10 +588,13 @@ function openTempOutput(path: string, mode: number | undefined): TempOutput {
  * {@link modeToKeep}). Call it when everything has been written and, for
  * decrypted data, authenticated: these permissions may be wider than the ones
  * the file was created with.
+ *
+ * @param input - when decrypting, the ciphertext that was opened
  */
 async function keepExistingMode(
   temp: TempOutput,
-  outputPath: string
+  outputPath: string,
+  input?: FileIdentity
 ): Promise<void> {
   // An empty write completes when the file is open and all earlier writes are
   // done. After an empty or a very short body, the open may still be pending.
@@ -429,7 +609,10 @@ async function keepExistingMode(
       }
     });
   });
-  const mode = modeToKeep(outputPath, temp.fd);
+  if (temp.restricted) {
+    return;
+  }
+  const mode = modeToKeep(outputPath, temp.fd, input);
   if (mode !== null) {
     // On the descriptor, never on the path: `chmod` follows a symbolic link
     // that somebody may have put in the place of the temp file.
@@ -1169,8 +1352,9 @@ export class CryptoManager extends CryptoCore {
 
   /**
    * Open `inputPath` for reading, require a regular file, and return the handle
-   * with the file's size. `encryptFile` and `decryptFile` open their input only
-   * here; {@link openInputSync} does the same for the synchronous methods.
+   * with the file's size and identity. `encryptFile` and `decryptFile` open their
+   * input only here; {@link openInputSync} does the same for the synchronous
+   * methods.
    *
    * 1. **No TOCTOU window.** An `existsSync` pre-check followed by a later
    *    open answers a question about a *name* at time T and then acts on
@@ -1206,7 +1390,7 @@ export class CryptoManager extends CryptoCore {
    */
   private async openInputHandle(
     inputPath: string
-  ): Promise<{ fileHandle: FileHandle; size: number }> {
+  ): Promise<{ fileHandle: FileHandle; size: number; identity: FileIdentity }> {
     let fileHandle: FileHandle;
     try {
       fileHandle = await fsOpen(inputPath, inputOpenFlags());
@@ -1214,9 +1398,11 @@ export class CryptoManager extends CryptoCore {
       throw inputOpenError(openErr, inputPath);
     }
     try {
-      const stats = await fileHandle.stat();
+      const stats = await fileHandle.stat(INPUT_STAT_OPTIONS);
       assertRegularFile(stats, inputPath);
-      return { fileHandle, size: stats.size };
+      // The size is a bigint too, and exact as a number up to 2 ** 53, far above
+      // the AES-GCM bound.
+      return { fileHandle, size: Number(stats.size), identity: stats };
     } catch (error) {
       try {
         await fileHandle.close();
@@ -1231,7 +1417,11 @@ export class CryptoManager extends CryptoCore {
    * Synchronous companion to {@link openInputHandle}. The caller closes the
    * returned descriptor.
    */
-  private openInputSync(inputPath: string): { fd: number; size: number } {
+  private openInputSync(inputPath: string): {
+    fd: number;
+    size: number;
+    identity: FileIdentity;
+  } {
     let fd: number;
     try {
       fd = openSync(inputPath, inputOpenFlags());
@@ -1239,9 +1429,9 @@ export class CryptoManager extends CryptoCore {
       throw inputOpenError(openErr, inputPath);
     }
     try {
-      const stats = fstatSync(fd);
+      const stats = fstatSync(fd, INPUT_STAT_OPTIONS);
       assertRegularFile(stats, inputPath);
-      return { fd, size: stats.size };
+      return { fd, size: Number(stats.size), identity: stats };
     } catch (error) {
       try {
         closeSync(fd);
@@ -1327,7 +1517,8 @@ export class CryptoManager extends CryptoCore {
    * On every other platform a failed rename is an error. No lock of that kind
    * exists there, and a copy would do what the rename was refused: write
    * through a symbolic link at `outputPath`, or into a file that another user
-   * owns in a sticky directory.
+   * owns in a sticky directory. Neither is a rename answered that the permission
+   * model of Node refused: a copy takes the same permissions.
    *
    * The rename itself is not synced: after a crash `outputPath` holds either
    * the previous file or the complete new one, not necessarily the new one.
@@ -1339,7 +1530,7 @@ export class CryptoManager extends CryptoCore {
     try {
       await fsRename(tempPath, outputPath);
     } catch (error) {
-      if (process.platform !== 'win32') {
+      if (process.platform !== 'win32' || isAccessDenied(error)) {
         throw error;
       }
       // Best-effort fallback for adversarial Windows cases (target locked
@@ -1362,7 +1553,7 @@ export class CryptoManager extends CryptoCore {
     try {
       renameSync(tempPath, outputPath);
     } catch (error) {
-      if (process.platform !== 'win32') {
+      if (process.platform !== 'win32' || isAccessDenied(error)) {
         throw error;
       }
       try {
@@ -1378,9 +1569,19 @@ export class CryptoManager extends CryptoCore {
    * Synchronous companion to {@link keepExistingMode} and the `flush` of
    * {@link openTempOutput}: call it when everything has been written and
    * authenticated, before the descriptor is closed.
+   *
+   * @param restricted - see {@link TempOpening.restricted}
    */
-  private completeTempSync(fd: number, outputPath: string): void {
-    const mode = modeToKeep(outputPath, fd);
+  private completeTempSync(
+    fd: number,
+    restricted: boolean,
+    outputPath: string,
+    input?: FileIdentity
+  ): void {
+    if (restricted) {
+      return;
+    }
+    const mode = modeToKeep(outputPath, fd, input);
     if (mode !== null) {
       fchmodSync(fd, mode);
     }
@@ -1780,7 +1981,8 @@ export class CryptoManager extends CryptoCore {
    * as given: nothing here calls `validatePath`. The temp
    * file is flushed to the disk before the rename. A new output follows the
    * umask; one that replaces a regular file of the same user keeps that file's
-   * permissions.
+   * permissions. README "Output files" and "Node's permission model" have the
+   * exact rules.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before any plaintext is read, then
@@ -1819,6 +2021,9 @@ export class CryptoManager extends CryptoCore {
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
    *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_FILE_NOT_REGULAR` if there is a
+   *   named pipe, a socket or a device at `outputPath`. Checked before any key
+   *   derivation.
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_CHANGED` if the file turns
    *   out longer or shorter than it was when it was opened, or its size was
    *   reported incorrectly. A change that keeps the size is not noticed: to
@@ -1889,9 +2094,11 @@ export class CryptoManager extends CryptoCore {
         // whole; past it the block counter wraps. No opt-out.
         assertGcmPlaintextLimit(totalBytes, 'DATA_TOO_LARGE_FOR_GCM');
 
+        assertReplaceable(outputPath);
+
         // Ensure output directory exists
         const outputDir = dirname(outputPath);
-        if (!existsSync(outputDir)) {
+        if (mustCreateFolder(outputDir)) {
           try {
             await mkdir(outputDir, { recursive: true, mode: undefined });
           } catch (dirError) {
@@ -1930,7 +2137,7 @@ export class CryptoManager extends CryptoCore {
         cipher.setAAD(sealing.aad);
 
         // Open the temp output file once and stream everything through it.
-        temp = openTempOutput(tempPath, undefined);
+        temp = openTempOutput(tempPath, outputPath, undefined);
         const outputStream = temp.stream;
 
         // Persistent stream-error guard for the lifetime of this operation.
@@ -2167,8 +2374,10 @@ export class CryptoManager extends CryptoCore {
    * **Permissions (POSIX):** the temp file and a new output are readable by
    * their owner only (at most `0600`). An output that replaces a
    * regular file of the same user takes over that file's permissions, once the
-   * tag has been verified. The temp file is flushed to the disk before the
-   * rename.
+   * tag has been verified. It does not if that file is the input itself, because
+   * those are the permissions of a ciphertext, or under Node's permission model.
+   * The temp file is flushed to the disk before the rename. README "Output files"
+   * and "Node's permission model" have the exact rules.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before the body stream starts, then
@@ -2214,6 +2423,9 @@ export class CryptoManager extends CryptoCore {
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
    *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_FILE_NOT_REGULAR` if there is a
+   *   named pipe, a socket or a device at `outputPath`. Checked before any key
+   *   derivation.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   ciphertext body exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1) — such a body could only come from a counter-wrapped,
@@ -2262,7 +2474,8 @@ export class CryptoManager extends CryptoCore {
       //
       // This comes before the output directory is created, so an input that is
       // missing or not a regular file aborts without creating any directory.
-      const { fileHandle, size } = await this.openInputHandle(inputPath);
+      const { fileHandle, size, identity } =
+        await this.openInputHandle(inputPath);
       totalSize = size;
 
       let format: CiphertextFormat = 'v0';
@@ -2275,9 +2488,11 @@ export class CryptoManager extends CryptoCore {
         | { memoryCost: number; timeCost: number; parallelism: number }
         | undefined;
       try {
+        assertReplaceable(outputPath);
+
         // Ensure output directory exists
         const outputDir = dirname(outputPath);
-        if (!existsSync(outputDir)) {
+        if (mustCreateFolder(outputDir)) {
           try {
             await mkdir(outputDir, { recursive: true, mode: undefined });
           } catch (dirError) {
@@ -2477,7 +2692,7 @@ export class CryptoManager extends CryptoCore {
         // bound the read to [bodyStart, bodyEnd) so the trailing tag is not
         // fed back into update(). For empty bodies (bodyLen === 0) we skip
         // the read stream and just call decipher.final() to authenticate.
-        temp = openTempOutput(tempPath, PRIVATE_FILE_MODE);
+        temp = openTempOutput(tempPath, outputPath, PRIVATE_FILE_MODE);
         const outputStream = temp.stream;
 
         // Persistent stream-error guard for the output stream's lifetime.
@@ -2535,7 +2750,7 @@ export class CryptoManager extends CryptoCore {
           }
 
           // The tag has been verified: only now may the permissions widen.
-          await keepExistingMode(temp, outputPath);
+          await keepExistingMode(temp, outputPath, identity);
         } catch (error) {
           // As in `encryptFile`.
           throw watch.firstOf(error);
@@ -2631,8 +2846,8 @@ export class CryptoManager extends CryptoCore {
    * with the `keyCommitment` option.
    *
    * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`)
-   * and renamed to `outputPath` only on success. It is flushed to
-   * the disk before that, and permissions and Windows are handled as in `encryptFile`.
+   * and renamed to `outputPath` only on success. Flushing it to the disk before
+   * that, permissions and Windows are handled as in `encryptFile`.
    *
    * Reads the input in fixed 64 KiB chunks via `fs.readSync`, feeds each
    * chunk through `cipher.update()`, and writes the resulting ciphertext
@@ -2674,6 +2889,9 @@ export class CryptoManager extends CryptoCore {
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
    *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_FILE_NOT_REGULAR` if there is a
+   *   named pipe, a socket or a device at `outputPath`. Checked before any key
+   *   derivation.
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_CHANGED` if the file turns
    *   out longer or shorter than it was when it was opened, or its size was
    *   reported incorrectly. A change that keeps the size is not noticed: to
@@ -2739,9 +2957,11 @@ export class CryptoManager extends CryptoCore {
       // {@link assertGcmPlaintextLimit}. No opt-out.
       assertGcmPlaintextLimit(totalBytes, 'DATA_TOO_LARGE_FOR_GCM');
 
+      assertReplaceable(outputPath);
+
       // Ensure output directory exists
       const outputDir = dirname(outputPath);
-      if (!existsSync(outputDir)) {
+      if (mustCreateFolder(outputDir)) {
         try {
           mkdirSync(outputDir, { recursive: true, mode: undefined });
         } catch (dirError) {
@@ -2771,10 +2991,11 @@ export class CryptoManager extends CryptoCore {
 
       // Open the temp file for writing. (Input fd was opened at the top of
       // this try block to eliminate TOCTOU — it is already assigned above.)
-      // `wx` refuses a name that is taken; `tempPath` is set after it, so that
+      // A name that is taken is refused; `tempPath` is set after it, so that
       // what has the name is not deleted below.
       const newTempPath = this.buildTempOutputPath(outputPath);
-      outputFd = openSync(newTempPath, 'wx');
+      const { flags, mode, restricted } = tempOpening(outputPath, undefined);
+      outputFd = openSync(newTempPath, flags, mode);
       tempPath = newTempPath;
 
       // Everything in front of the body is written together; the ciphertext
@@ -2825,7 +3046,7 @@ export class CryptoManager extends CryptoCore {
       const tag = cipher.getAuthTag();
       writeFileSync(outputFd, tag);
 
-      this.completeTempSync(outputFd, outputPath);
+      this.completeTempSync(outputFd, restricted, outputPath);
 
       // Close the output file BEFORE the rename so Windows lets us replace
       // the destination. The variable is cleared first: a close that fails has
@@ -2927,8 +3148,8 @@ export class CryptoManager extends CryptoCore {
    * chunk to a sibling temp file via `fs.writeFileSync(fd, ...)`. This keeps peak memory
    * proportional to the chunk size, regardless of input file size. The
    * temp file is renamed to `outputPath` only after
-   * `decipher.final()` validates the GCM auth tag. It is flushed to the disk
-   * before that, and permissions and Windows are handled as in `decryptFile`.
+   * `decipher.final()` validates the GCM auth tag. Flushing it to the disk before
+   * that, permissions and Windows are handled as in `decryptFile`.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before the body stream starts (a
@@ -2973,6 +3194,9 @@ export class CryptoManager extends CryptoCore {
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
    *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_FILE_NOT_REGULAR` if there is a
+   *   named pipe, a socket or a device at `outputPath`. Checked before any key
+   *   derivation.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   ciphertext body exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1) — such a body could only come from a counter-wrapped,
@@ -3018,9 +3242,11 @@ export class CryptoManager extends CryptoCore {
       inputFd = input.fd;
       const totalSize = input.size;
 
+      assertReplaceable(outputPath);
+
       // Ensure output directory exists
       const outputDir = dirname(outputPath);
-      if (!existsSync(outputDir)) {
+      if (mustCreateFolder(outputDir)) {
         try {
           mkdirSync(outputDir, { recursive: true, mode: undefined });
         } catch (dirError) {
@@ -3144,7 +3370,7 @@ export class CryptoManager extends CryptoCore {
       // at which both `totalSize` and `formatHeaderLen` are known — rather
       // than next to the read loop below, so the AES-GCM bound can be enforced
       // before `deriveKeySync` burns hundreds of thousands of PBKDF2
-      // iterations and before `openSync(newTempPath, 'wx')` puts a `.tmp` file on
+      // iterations and before `openSync(newTempPath, ...)` puts a `.tmp` file on
       // disk. Refusing after either of those would still be correct, but it
       // would do irreversible work on input we are about to reject.
       const bodyEnd = totalSize - this.tagLength; // exclusive
@@ -3190,11 +3416,15 @@ export class CryptoManager extends CryptoCore {
       decipher.setAAD(opening.aad);
       decipher.setAuthTag(tag);
 
-      // Create the temp file, readable by its owner only. `wx` refuses a name
-      // that is taken; `tempPath` is set after it, so that what has the name is
-      // not deleted below.
+      // Create the temp file, readable by its owner only. A name that is taken is
+      // refused; `tempPath` is set after it, so that what has the name is not
+      // deleted below.
       const newTempPath = this.buildTempOutputPath(outputPath);
-      outputFd = openSync(newTempPath, 'wx', PRIVATE_FILE_MODE);
+      const { flags, mode, restricted } = tempOpening(
+        outputPath,
+        PRIVATE_FILE_MODE
+      );
+      outputFd = openSync(newTempPath, flags, mode);
       tempPath = newTempPath;
 
       // Stream the body in fixed-size chunks. We read [bodyStart, bodyEnd)
@@ -3257,7 +3487,7 @@ export class CryptoManager extends CryptoCore {
       this.writeAndClearSync(outputFd, finishDecipher(decipher, format));
 
       // The tag has been verified: only now may the permissions widen.
-      this.completeTempSync(outputFd, outputPath);
+      this.completeTempSync(outputFd, restricted, outputPath, input.identity);
 
       // Close the output file BEFORE the rename so Windows lets us replace
       // the destination. The variable is cleared first: a close that fails has

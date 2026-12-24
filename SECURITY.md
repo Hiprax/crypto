@@ -472,13 +472,21 @@ This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
   that receives the data before it is authenticated. A mount that shows the same
   fixed permissions for every file is an exception. New encrypted files follow the
   umask.
-- **A replaced file passes its permissions on**, if it is a regular file of the
-  same user. When decrypting, they are set only after the contents have been
+- **So is a file that is decrypted in place.** If the output is the encrypted input
+  itself, also through a hard link, it gets `0600` and not the permissions of the
+  encrypted file. 1.10.0 gave it those, and earlier versions followed the umask, so
+  check files that were decrypted that way.
+- **Any other replaced file passes its permissions on**, if it is a regular file of
+  the same user. When decrypting, they are set only after the contents have been
   authenticated. A decrypted file that an earlier version left at `0644` stays at
   `0644` until you change it. Owner, group and ACLs are not kept.
 - **The temp file is always a new one**, next to the output. If its name is taken,
   also by a symbolic link, the call fails. A symbolic link at `outputPath` is
   replaced, not followed (see Windows below).
+- **A named pipe, a socket or a device at `outputPath` is refused**
+  (`OUTPUT_FILE_NOT_REGULAR`) before a key is derived. This is a check for
+  mistakes, not a protection against someone who can write to the directory: what
+  appears there during the call is still replaced.
 - **The output gets its name only when it is complete.** The data is written, the
   tag is checked when decrypting, the temp file is flushed to the disk, and then
   it is renamed. The directory is not flushed, so after a power failure either the
@@ -489,6 +497,16 @@ This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
   copy follows a symbolic link at `outputPath`.
 - **The directory has to be yours.** Someone else who can write to it can replace
   files in it, also between two steps of a call.
+- **Node's permission model** (`--permission`) allows neither `fsync` nor a change of
+  permissions on an open file. The temp file is then written with `O_SYNC` (not on
+  Windows) and has its final permissions from the start: `0600` for every decrypted
+  file. On Windows nothing forces the data to the disk then, and on macOS the drive
+  may still hold it in its cache, so after a power failure the output can be
+  incomplete. Allow the methods to read and to write the directory.
+  If they may only write to it, a call fails, but only at the rename: until then the
+  decrypted data is in the temp file. If they may read the temp files only, a pipe is
+  not refused, and an encrypted file that replaces a `0600` one gets the usual
+  permissions.
 
 ## Known limitations
 

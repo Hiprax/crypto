@@ -10,9 +10,15 @@
 - **New error code `UNKNOWN_OPTION`** (`src/core.ts`), type `INVALID_INPUT`: a constructor option is misspelled, see below.
 - **New error code `INVALID_PROGRESS`** (`src/crypto-manager.ts`), type `INVALID_INPUT`: the `progress` argument of a file
   method is not a function, see below.
+- **New error code `OUTPUT_FILE_NOT_REGULAR`** (`src/crypto-manager.ts`), type `FILE_ERROR`: there is a named pipe, a socket
+  or a device at the output path of a file method, see below.
 
 ### Changed
 
+- **A named pipe, a socket or a device at the output path is refused** (`src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/output-target.test.ts`). If they could write to the folder, all four file methods replaced it by a regular
+  file and reported success, and the program at the other end went on waiting. They now fail with `OUTPUT_FILE_NOT_REGULAR`
+  before any key derivation and leave it alone.
 - **Configuration that 1.10.0 accepted without effect is refused** (`src/core.ts`, `src/format-core.ts`, `src/utils.ts`,
   `README.md`). No option turns this off.
   - `new CryptoManager(options)`: an own key that equals an option name except for upper and lower case, `-` and `_`, or
@@ -66,6 +72,11 @@
 
 ### Fixed
 
+- **The file methods work again under Node's permission model** (`src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/output-target.test.ts`). In 1.10.0 all four failed with `ERR_ACCESS_DENIED` when Node was started with
+  `--permission`, whatever was granted, because Node refuses `fsync` and `fchmod` there. The temp file is now opened with
+  `O_SYNC` (not on Windows) and with its final permissions: a decrypted file is always `0600`, also if it replaces a file
+  with wider ones. `README.md` "Node's permission model" lists the grants the methods need. Without the flag nothing changes.
 - **`retryWithBackoff` no longer repeats a file method that its progress callback cancelled** (`src/utils.ts`,
   `src/progress-mark.ts`, `README.md`, `src/__tests__/retry-policy.test.ts`). The cancel was overridden, and the call could
   report success. If a file was encrypted in place and the cancel came in the last progress event, every repeat encrypted
@@ -80,6 +91,10 @@
 
 ### Security
 
+- **A file that is decrypted in place no longer gets the permissions of the encrypted file** (`src/crypto-manager.ts`,
+  `README.md`, `SECURITY.md`, `src/__tests__/output-target.test.ts`). If the output path was the input itself, also through a
+  hard link, the decrypted file took over the permissions of the ciphertext, often `0644`, so other users of the machine
+  could read it. It is now `0600`. Check files that an earlier version decrypted in place, and run `chmod 600` on them.
 - **Several mistakes in the configuration that switched a protection off unnoticed are refused** (`src/core.ts`,
   `src/format-core.ts`, `src/utils.ts`, `README.md`, `SECURITY.md`, `src/__tests__/fail-closed-config.test.ts`,
   `src/__tests__/browser/interop.browser.test.ts`). `validatePath` with a root from an environment variable that is not set

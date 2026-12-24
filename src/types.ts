@@ -410,7 +410,20 @@ export interface EncryptionParameters {
 // `npm run check:types:browser` is the gate that keeps this module Node-free.
 
 /**
- * File encryption progress callback
+ * A function the file methods call to report how far they are.
+ *
+ * **To cancel, throw.** The file method then fails with exactly the value that
+ * was thrown; a primitive, such as a string, arrives as the `cause` of an `Error`.
+ * Nothing is written to the output path, with one exception: the last event comes
+ * after the output is in place, so a throw there cannot undo it.
+ * `retryWithBackoff` does not repeat a cancelled call by default.
+ *
+ * **An async function is accepted, but not waited for.** If it rejects,
+ * `encryptFile` and `decryptFile` are cancelled as by a throw, provided they see
+ * the rejection before they rename the temp file. A later rejection is ignored,
+ * and so is every rejection in `encryptFileSync` and `decryptFileSync`, which
+ * cannot see one before they return. To cancel for certain, throw from a function
+ * that is not async.
  */
 export interface ProgressCallback {
   (bytesProcessed: number, totalBytes: number): void;
@@ -449,14 +462,18 @@ export interface RetryConfig {
    * default policy: a `CryptoError` is retried only when its `cause` has
    * the `code` `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or
    * `ETIMEDOUT`, or when its own `code` is `ARGON2_NOT_AVAILABLE`; every
-   * error that is not a `CryptoError` is retried. A predicate replaces that
-   * policy completely: `() => true` retries everything, a wrong password
+   * error that is not a `CryptoError` is retried, except after a cancel by
+   * a progress callback. A predicate replaces that policy completely:
+   * `() => true` retries everything, a wrong password and a cancelled call
    * included.
+   *
+   * It may return a promise, which is waited for. If the predicate itself throws
+   * or rejects, that error ends the loop and goes to the caller.
    *
    * If the function threw something that is not an `Error`, `error` is a new
    * `Error` with the thrown value as its `cause`.
    */
-  shouldRetry?: (error: Error, attempt: number) => boolean;
+  shouldRetry?: (error: Error, attempt: number) => boolean | Promise<boolean>;
 }
 
 /**

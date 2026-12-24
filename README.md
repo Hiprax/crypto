@@ -960,7 +960,11 @@ console.log('Is Text:', fileInfo.isTextFile);
 > - Some real names change, because Persian and other scripts, and combined emoji, use zero-width characters. If you want to show the original name, keep it separately.
 > - A few characters that look blank but are not format characters stay, such as U+2800 and U+3164. So a long name can still push its extension out of view. Decide by the extension, not by how the name looks.
 
-> **What `retryWithBackoff` retries.** Every error that is not a `CryptoError`, and these `CryptoError`s: `ARGON2_NOT_AVAILABLE`, and any whose [`cause`](#the-original-error-cause) has the code `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT` (a file in use, no free file descriptor, an interrupted call, a timeout). Every other `CryptoError` is re-thrown after the first call, whatever its type, for example after a wrong password (which costs a full key derivation each time), damaged data or a full disk. The system error code alone cannot show that a failure is permanent: an output path that is itself a [mount point](#output-files) also gives `EBUSY`, so that call is repeated until the retries are used up. A lock that Windows reports as `EPERM` is not retried. To decide yourself, pass `shouldRetry: (error, attempt) => boolean`; it replaces this policy completely, so `() => true` also repeats a wrong password. If your function throws something that is not an `Error`, that counts as an error too: it becomes the `cause` of a new `Error`.
+> **What `retryWithBackoff` retries.** Every error that is not a `CryptoError` (with one exception, see below), and these `CryptoError`s: `ARGON2_NOT_AVAILABLE`, and any whose [`cause`](#the-original-error-cause) has the code `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT` (a file in use, no free file descriptor, an interrupted call, a timeout). Every other `CryptoError` is re-thrown after the first call, whatever its type, for example after a wrong password (which costs a full key derivation each time), damaged data or a full disk. The system error code alone cannot show that a failure is permanent: an output path that is itself a [mount point](#output-files) also gives `EBUSY`, so that call is repeated until the retries are used up. A lock that Windows reports as `EPERM` is not retried. If your function throws something that is not an `Error`, that counts as an error too: it becomes the `cause` of a new `Error`.
+>
+> The exception is a file method cancelled by its [progress callback](#throwing-inside-a-progress-callback-aborts-the-operation). It is not repeated, and what it failed with is re-thrown unchanged. That value is recognised by identity, so the call is repeated if your function puts it into an error of its own. It is also repeated if your function itself waits for the promise of an async callback and that rejects with a primitive, such as a string: reject with an `Error`.
+>
+> To decide yourself, pass `shouldRetry: (error, attempt) => boolean | Promise<boolean>`. It replaces this policy completely, so `() => true` also repeats a wrong password and a cancelled call. A promise is waited for, and an error that `shouldRetry` itself throws or rejects with ends the retries.
 >
 > `maxRetries` is an integer from 0 to 30 and `baseDelay` a finite number of milliseconds, 0 or more. If you pass a config object, both are required; `shouldRetry` is a function or left out (`null` is refused). Anything else throws `CryptoError(INVALID_INPUT, 'INVALID_RETRY_CONFIG')` before your function is called. The delay doubles after each failed attempt, up to `2 ** 31 - 1` ms (about 25 days), the longest a timer can hold.
 
@@ -1303,7 +1307,7 @@ The library provides both asynchronous and synchronous versions of encryption/de
 
 ### Progress callbacks for file ops
 
-All four file methods accept an optional fourth argument: a `progress` callback of type `ProgressCallback = (bytesProcessed: number, totalBytes: number) => void`. When supplied, the callback is invoked periodically during encryption/decryption so callers can drive UI updates or back-pressure-aware pipelines.
+All four file methods accept an optional fourth argument: a `progress` callback of type `ProgressCallback = (bytesProcessed: number, totalBytes: number) => void`. When supplied, the callback is invoked periodically during encryption/decryption, for example to update a UI. Its result is not waited for, so an async callback cannot hold the operation back. `progress` is a function, or `undefined` for none; anything else, `null` included, throws `CryptoError(INVALID_INPUT, 'INVALID_PROGRESS')` before a file is opened.
 
 #### Contract
 
@@ -1318,7 +1322,12 @@ Universal invariants: `processed` is monotonically non-decreasing across events 
 
 #### Throwing inside a progress callback aborts the operation
 
-If the supplied callback throws, the throw propagates out of the file method and aborts the encryption/decryption — the temp file is cleaned up, no partial output is written to `outputPath`, and the original error reaches the caller. The last event (`total`, `total`) comes after the rename, so an exception thrown there cannot undo it: the call reports the error, but the complete new output is already at `outputPath`. The library preserves the caller's error identity (e.g. `instanceof MyError` continues to work) rather than wrapping the throw in `CryptoError(FILE_ENCRYPTION_FAILED)`. Only a value that the library cannot mark as yours (an object that cannot be extended, such as a frozen one, a function, or a primitive such as a string) arrives as the `cause` of a plain `Error`. This is the intentional design: a callback that throws is a caller-side bug, and silently swallowing it would hand back a "successful" encryption to a caller who thought they had aborted.
+If the callback throws, the file method stops and fails with what you threw. The temp file is deleted, and nothing is written to `outputPath`. The last event (`total`, `total`) comes after the rename, so an exception thrown there cannot undo it: the call reports the error, but the complete new output is already at `outputPath`. This is the intentional design: silently swallowing the throw would hand back a "successful" encryption to a caller who thought they had aborted.
+
+- **You get back the same value**, not a `CryptoError` around it, so `instanceof MyError` and `===` work. The library neither changes it nor looks into it: a frozen error, a function or an object of your own arrives as itself. Only a primitive, such as a string, arrives as the `cause` of a plain `Error`.
+- **An async callback may cancel too, but only in time.** TypeScript accepts an `async` function here. Nothing waits for it, but if it rejects, `encryptFile` and `decryptFile` are cancelled as by a throw, provided they see the rejection before the rename. A later rejection is ignored, and so is every rejection in `encryptFileSync` and `decryptFileSync`, which return before it can be seen. To cancel for certain, throw from a function that is not async.
+- **[`retryWithBackoff`](#utility-functions) does not repeat a cancelled call**, unless you pass a `shouldRetry` of your own that says so. Repeating it would override your cancel. If the cancel came in the last event of an encryption in place (`inputPath` equal to `outputPath`), it would also encrypt the file once more.
+- **A file error that comes after the cancel does not replace it.** You still get what you threw.
 
 If you want best-effort progress reporting that never aborts the underlying op, wrap your callback in a try/catch yourself:
 
@@ -2695,7 +2704,7 @@ try {
 - `MEMORY_ERROR`: Memory-related errors
 - `VALIDATION_ERROR`: Validation failures
 
-**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **94** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
+**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **95** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
 
 Two consequences worth knowing when writing handlers:
 

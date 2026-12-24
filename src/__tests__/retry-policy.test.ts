@@ -9,6 +9,10 @@
  * work, every place that turns another error into a `CryptoError` has to pass
  * the original on.
  *
+ * A call that its own progress callback cancelled is not repeated either. That
+ * would override the caller, and encrypt a file twice if the cancel came after
+ * the file had been replaced in place.
+ *
  * Mocked: the Argon2 packages (a cheap stand-in that can be told to fail) and
  * the two functions that open a file (they can be told to fail once). Faults
  * inside AES-GCM, PBKDF2 and the random source are injected with spies.
@@ -134,8 +138,8 @@ const SEALED_SYNC = at('sealed-sync.bin');
 
 let sealedText = '';
 let sealedTextSync = '';
-let sealedBytes = new Uint8Array();
-let sealedContainer = new Uint8Array();
+let sealedBytes: Uint8Array = new Uint8Array();
+let sealedContainer: Uint8Array = new Uint8Array();
 
 beforeAll(async () => {
   realFs.writeFileSync(PLAIN, TEXT);
@@ -417,6 +421,332 @@ describe('failures that are retried', () => {
       realFs.rmSync(at('out'));
     }
   );
+});
+
+// ---------------------------------------------------------------------------
+// Calls the caller has cancelled
+// ---------------------------------------------------------------------------
+
+describe('a file method cancelled by its progress callback', () => {
+  /** Three chunks and a bit, so that `encryptFile` has events in the middle. */
+  const LONG = nodeCrypto.randomBytes(200_000);
+
+  const VALUES: [name: string, create: () => unknown][] = [
+    ['an Error', (): unknown => new Error('cancelled')],
+    ['an object', (): unknown => ({ cancelled: true })],
+    ['a function', (): unknown => (): void => undefined],
+    ['a string', (): unknown => 'cancelled'],
+    [
+      'a CryptoError with a transient cause',
+      (): unknown => cryptoErrorCausedBy(systemError('EBUSY')),
+    ],
+  ];
+
+  /** Encrypt a file in place, and take one layer of encryption off again. */
+  const IN_PLACE = {
+    encryptFile: {
+      encrypt: (file: string, progress?: () => unknown): Promise<void> =>
+        cm.encryptFile(file, file, PASSWORD, progress),
+      decrypt: (from: string, to: string): Promise<void> =>
+        cm.decryptFile(from, to, PASSWORD),
+    },
+    encryptFileSync: {
+      encrypt: async (
+        file: string,
+        progress?: () => unknown
+      ): Promise<void> => {
+        cm.encryptFileSync(file, file, PASSWORD, progress);
+      },
+      decrypt: async (from: string, to: string): Promise<void> => {
+        cm.decryptFileSync(from, to, PASSWORD);
+      },
+    },
+  } as const;
+  type InPlace = keyof typeof IN_PLACE;
+  const METHODS = Object.keys(IN_PLACE) as InPlace[];
+
+  let files = 0;
+  const newFile = (): string => {
+    files += 1;
+    const file = at(`in-place-${files}`);
+    realFs.writeFileSync(file, LONG);
+    return file;
+  };
+
+  /** How often the file is encrypted. */
+  async function layersOf(method: InPlace, file: string): Promise<number> {
+    let layers = 0;
+    let current = file;
+    while (!realFs.readFileSync(current).equals(LONG)) {
+      layers += 1;
+      const next = `${file}.${layers}`;
+      await IN_PLACE[method].decrypt(current, next);
+      current = next;
+    }
+    return layers;
+  }
+
+  /** The number of events of one complete run. The last follows the rename. */
+  async function eventsOf(method: InPlace): Promise<number> {
+    let events = 0;
+    await IN_PLACE[method].encrypt(newFile(), () => {
+      events += 1;
+    });
+    return events;
+  }
+
+  /** Fails in event `cancelIn` of the FIRST call only, as `fail` does. */
+  const cancelledOnce = (
+    method: InPlace,
+    file: string,
+    cancelIn: number,
+    fail: () => unknown
+  ): { calls: number; call: () => Promise<void> } => {
+    const run = {
+      calls: 0,
+      call: (): Promise<void> => {
+        run.calls += 1;
+        let event = 0;
+        return IN_PLACE[method].encrypt(file, () => {
+          event += 1;
+          return run.calls === 1 && event === cancelIn ? fail() : undefined;
+        });
+      },
+    };
+    return run;
+  };
+
+  /** When the callback cancels, and how often the file is encrypted then. */
+  const MOMENTS: [
+    name: string,
+    eventOf: (events: number) => number,
+    layers: number,
+  ][] = [
+    ['in the first event', (): number => 1, 0],
+    ['on the last chunk', (events): number => events - 1, 0],
+    ['after the rename', (events): number => events, 1],
+  ];
+
+  it.each(
+    METHODS.flatMap(method =>
+      VALUES.flatMap(([name, create]) =>
+        // `encryptFileSync` has no event for a chunk.
+        MOMENTS.filter(
+          ([moment]) =>
+            method === 'encryptFile' || moment !== 'on the last chunk'
+        ).map(
+          ([moment, eventOf, layers]) =>
+            [method, name, moment, create, eventOf, layers] as const
+        )
+      )
+    )
+  )(
+    '%s, in place, cancelled with %s %s, runs once',
+    async (method, _name, _moment, create, eventOf, layers) => {
+      const file = newFile();
+      const value = create();
+      const cancelIn = eventOf(await eventsOf(method));
+      const run = cancelledOnce(method, file, cancelIn, () => {
+        throw value;
+      });
+      const outcome = await retryWithBackoff(run.call, {
+        maxRetries: 3,
+        baseDelay: 0,
+      }).then(
+        () => 'resolved',
+        (error: unknown) => error
+      );
+      // A primitive cannot be recognised by identity, so an `Error` carries it.
+      const received =
+        typeof value === 'string' && outcome instanceof Error
+          ? outcome.cause
+          : outcome;
+      expect({
+        outcome: received === value ? 'its own value' : received,
+        calls: run.calls,
+        layers: await layersOf(method, file),
+      }).toEqual({ outcome: 'its own value', calls: 1, layers });
+    }
+  );
+
+  it('encryptFile, whose async callback rejected, runs once', async () => {
+    const file = newFile();
+    const value = new Error('cancelled');
+    const run = cancelledOnce('encryptFile', file, 2, () =>
+      Promise.reject(value)
+    );
+    const outcome = await failureOf(() =>
+      retryWithBackoff(run.call, { maxRetries: 3, baseDelay: 0 })
+    );
+    expect(outcome).toBe(value);
+    expect(run.calls).toBe(1);
+    expect(await layersOf('encryptFile', file)).toBe(0);
+  });
+
+  // `encryptFile` ignores a rejection this late, but a caller who waits for the
+  // callback's promise gets it, and by then the file is encrypted. A string has no
+  // identity to be recognised by, a limit README states.
+  it.each(
+    METHODS.flatMap(method => [
+      [
+        method,
+        'is not repeated',
+        'an Error',
+        new Error('too late'),
+        1,
+      ] as const,
+      [method, 'is repeated', 'a string', 'too late', 2] as const,
+    ])
+  )(
+    '%s %s after a late rejection with %s that the caller waits for',
+    async (method, _what, _name, value, times) => {
+      const file = newFile();
+      const events = await eventsOf(method);
+      let report: Promise<never> | undefined;
+      const run = cancelledOnce(method, file, events, () => {
+        report = Promise.reject(value);
+        return report;
+      });
+      const outcome = await retryWithBackoff(
+        async () => {
+          report = undefined;
+          await run.call();
+          await report;
+        },
+        { maxRetries: 3, baseDelay: 0 }
+      ).then(
+        () => 'resolved',
+        (error: unknown) => error
+      );
+      expect({
+        outcome,
+        calls: run.calls,
+        layers: await layersOf(method, file),
+      }).toEqual({
+        outcome: times === 1 ? value : 'resolved',
+        calls: times,
+        layers: times,
+      });
+    }
+  );
+
+  it('hands an object back unchanged also when there are no retries', async () => {
+    const value = { cancelled: true };
+    const outcome = await failureOf(() =>
+      retryWithBackoff(
+        () =>
+          cm.encryptFile(PLAIN, at('no'), PASSWORD, () => {
+            throw value;
+          }),
+        { maxRetries: 0, baseDelay: 0 }
+      )
+    );
+    expect(outcome).toBe(value);
+    expect(realFs.existsSync(at('no'))).toBe(false);
+  });
+
+  it('is repeated if a predicate says so, which decides alone', async () => {
+    const file = newFile();
+    const value = { cancelled: true };
+    const events = await eventsOf('encryptFile');
+    const run = cancelledOnce('encryptFile', file, events, () => {
+      throw value;
+    });
+    const seen: unknown[] = [];
+    await retryWithBackoff(run.call, {
+      maxRetries: 3,
+      baseDelay: 0,
+      shouldRetry: error => {
+        seen.push(error.cause);
+        return true;
+      },
+    });
+    expect(run.calls).toBe(2);
+    expect(seen).toEqual([value]);
+    expect(await layersOf('encryptFile', file)).toBe(2);
+  });
+});
+
+describe('an error marked as final inside the library', () => {
+  it('ends the loop although its cause is transient, unless a predicate decides', async () => {
+    const { isNeverRetry, markNeverRetry } = await import('../progress-mark');
+    const error = cryptoErrorCausedBy(systemError('EBUSY'));
+    const other = cryptoErrorCausedBy(systemError('EBUSY'));
+    markNeverRetry(error);
+    expect([error, other, undefined].map(isNeverRetry)).toEqual([
+      true,
+      false,
+      false,
+    ]);
+
+    const { calls, outcome } = await countCalls(() => Promise.reject(error));
+    expect(outcome).toBe(error);
+    expect(calls).toBe(1);
+    expect((await countCalls(() => Promise.reject(other))).calls).toBe(4);
+
+    let repeated = 0;
+    await failureOf(() =>
+      retryWithBackoff(
+        () => {
+          repeated += 1;
+          return Promise.reject(error);
+        },
+        { maxRetries: 2, baseDelay: 0, shouldRetry: () => true }
+      )
+    );
+    expect(repeated).toBe(3);
+  });
+});
+
+describe('a predicate that answers with a promise', () => {
+  const error = new Error('network down');
+
+  const callsWith = async (
+    shouldRetry: NonNullable<RetryConfig['shouldRetry']>
+  ): Promise<{ calls: number; outcome: unknown }> => {
+    let calls = 0;
+    const outcome = await failureOf(() =>
+      retryWithBackoff(
+        () => {
+          calls += 1;
+          return Promise.reject(error);
+        },
+        { maxRetries: 3, baseDelay: 0, shouldRetry }
+      )
+    );
+    return { calls, outcome };
+  };
+
+  it('stops when it resolves to false', async () => {
+    expect(await callsWith(async () => false)).toEqual({
+      calls: 1,
+      outcome: error,
+    });
+    expect(await callsWith(async (_error, attempt) => attempt < 1)).toEqual({
+      calls: 2,
+      outcome: error,
+    });
+  });
+
+  it('goes on when it resolves to true, until the retries are used up', async () => {
+    expect(await callsWith(async () => true)).toEqual({
+      calls: 4,
+      outcome: error,
+    });
+  });
+
+  it('ends the loop with its own error when it rejects or throws', async () => {
+    const broken = new Error('the predicate failed');
+    expect(await callsWith(() => Promise.reject(broken))).toEqual({
+      calls: 1,
+      outcome: broken,
+    });
+    expect(
+      await callsWith(() => {
+        throw broken;
+      })
+    ).toEqual({ calls: 1, outcome: broken });
+  });
 });
 
 // ---------------------------------------------------------------------------

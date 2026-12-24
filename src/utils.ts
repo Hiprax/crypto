@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { ValidationResult, FileInfo, RetryConfig } from './types.js';
 import { CryptoError, CryptoErrorType } from './types.js';
 import { isValidBase64url } from './codec.js';
+import { isNeverRetry, isProgressThrow } from './progress-mark.js';
 
 /**
  * Read one option from a caller-supplied object, ignoring a value that exists
@@ -875,7 +876,9 @@ const TRANSIENT_ERROR_CODES: ReadonlySet<unknown> = new Set([
  * could use.
  *
  * An error that is not a `CryptoError` says nothing about its reason, usually
- * comes from the caller's own code, and is retried.
+ * comes from the caller's own code, and is retried. The exception, what a
+ * progress callback threw, is decided in {@link retryWithBackoff}, because this
+ * function does not get to see a thrown value that is not an `Error`.
  *
  * Only the direct cause counts. `cause` and `code` are read like options, so a
  * polluted `Object.prototype` cannot make every failure look transient.
@@ -963,7 +966,8 @@ function toError(thrown: unknown): Error {
  * delay grows exponentially with each subsequent failure), but never more
  * than `2 ** 31 - 1`, the longest delay a timer can hold. If every
  * attempt fails, the last captured error is re-thrown. A thrown value that is
- * not an `Error` counts as one: it becomes the `cause` of a new `Error`.
+ * not an `Error` counts as one: it becomes the `cause` of a new `Error` (by
+ * default not after a cancel, see below).
  *
  * Every setting is read and checked once, before the first call; changing
  * `config` while the retries run has no effect.
@@ -972,9 +976,20 @@ function toError(thrown: unknown): Error {
  * the `CryptoError`s, only those with a `cause` whose `code` is `EAGAIN`,
  * `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT`, and
  * `ARGON2_NOT_AVAILABLE`. Every other one, such as a wrong password, damaged
- * data, a refused setting or a full disk, is re-thrown at once. To decide
- * yourself, pass `config.shouldRetry`; `() => true` retries everything, and then
- * a wrong password costs one key derivation per attempt.
+ * data, a refused setting or a full disk, is re-thrown at once.
+ *
+ * **A cancelled call is not repeated.** If the progress callback of a file method
+ * cancelled it, the loop ends, and what the file method failed with is re-thrown
+ * as it is (see `ProgressCallback`), also if it is not an `Error`. Repeating the
+ * call would override the cancel and, if that came after a file had been encrypted
+ * in place, encrypt it once more. The value is recognised by identity. So the call
+ * is repeated if `fn` puts it into an error of its own, or if `fn` itself waits
+ * for the promise of an async callback and that rejects with a primitive.
+ *
+ * To decide yourself, pass `config.shouldRetry`, which replaces all of this. It
+ * may return a promise, and an error of its own ends the loop. `() => true`
+ * retries everything, cancelled calls included, and then a wrong password costs
+ * one key derivation per attempt.
  *
  * @param fn - Function to retry. Must return a promise.
  * @param config - Retry configuration. Defaults to
@@ -984,7 +999,7 @@ function toError(thrown: unknown): Error {
  * @throws `CryptoError(INVALID_INPUT, 'INVALID_RETRY_CONFIG')`, without calling
  *         `fn`, if a setting is missing or invalid.
  * @throws The last captured error if all retries fail or if the error is not
- *         one to retry.
+ *         one to retry, or what `config.shouldRetry` threw or rejected with.
  */
 export async function retryWithBackoff<T>(
   fn: () => Promise<T>,
@@ -996,8 +1011,16 @@ export async function retryWithBackoff<T>(
     try {
       return await fn();
     } catch (thrown) {
+      // Asked about the value as it was thrown: `toError` may put it into a new
+      // error, which carries no mark.
+      if (
+        shouldRetry === defaultShouldRetry &&
+        (isProgressThrow(thrown) || isNeverRetry(thrown))
+      ) {
+        throw thrown;
+      }
       const error = toError(thrown);
-      if (attempt === maxRetries || !shouldRetry(error, attempt)) {
+      if (attempt === maxRetries || !(await shouldRetry(error, attempt))) {
         throw error;
       }
       await sleep(Math.min(baseDelay * 2 ** attempt, MAX_TIMER_DELAY_MS));

@@ -64,6 +64,7 @@ import {
   openGcm,
 } from './engine.node.js';
 import type { Argon2Hasher, Argon2Provider } from './engine.node.js';
+import { isProgressThrow, markProgressThrow } from './progress-mark.js';
 
 // The Argon2 lazy-load implementation (native `argon2` → the runtime's built-in
 // `crypto.argon2` on Node >= 24.7.0 → pure-WASM `hash-wasm`) lives in
@@ -96,19 +97,6 @@ export { SECURITY_THRESHOLDS, isValidPassword };
 // expose the same name. A pure pass-through — nothing in this module's body
 // uses it — hence a `export … from` statement rather than an import binding.
 export { CONTAINER_VERSION } from './core.js';
-
-/**
- * Symbol used to mark an error that was thrown by a user-supplied
- * {@link ProgressCallback}. The catch blocks in the file methods detect
- * this marker and re-throw the error as-is (preserving identity) instead of
- * wrapping it in `CryptoError(FILE_*_FAILED)` — the latter would obscure
- * the caller's own throw site, making the bug harder to diagnose.
- *
- * The marker is attached non-enumerably to avoid leaking it into JSON
- * serialisations and equality checks, and is local to this module so user
- * code cannot forge it.
- */
-const PROGRESS_THROW: unique symbol = Symbol('PROGRESS_THROW');
 
 /**
  * Refuse to go on when `pipeline()` reports success although the cipher still
@@ -178,15 +166,21 @@ const NO_INHERITED_STREAM_OPTIONS = Object.freeze({
  * planted on `Object.prototype` would therefore count, whatever the options
  * say. Windows refuses to flush a file that is open for reading (`EPERM`), so
  * encrypting and decrypting would fail there. The own property ends the lookup.
+ *
+ * The listener does nothing: `pipeline()` has its own and reports the error. But
+ * with a polluted prototype `pipeline()` can fail before it adds that, and then
+ * stopping the stream would end the process with an unhandled `'error'` event.
  */
 function openReadStream(
   handle: FileHandle,
   range: { readonly start: number; readonly end?: number }
 ): ReadStream {
-  return Object.assign(
-    handle.createReadStream({ ...NO_INHERITED_STREAM_OPTIONS, ...range }),
-    { flush: false }
-  );
+  const stream = handle.createReadStream({
+    ...NO_INHERITED_STREAM_OPTIONS,
+    ...range,
+  });
+  stream.on('error', () => undefined);
+  return Object.assign(stream, { flush: false });
 }
 
 /**
@@ -459,56 +453,135 @@ async function closeTempOutput(temp: TempOutput): Promise<void> {
 }
 
 /**
- * Tag a thrown value as originating from a user-supplied
- * {@link ProgressCallback}. The caller's identity is preserved when
- * possible: an object, whether an Error or not, is marked in place. A value
- * that cannot be marked (a primitive, a function, an object that cannot be
- * extended, such as a frozen one) becomes the `cause` of a fresh `Error`, so we
- * have a place to attach the marker.
+ * Refuse a `progress` argument that cannot be called. Every file method asks
+ * this together with its other arguments, before it touches a file.
  */
-function tagProgressThrow(thrown: unknown): unknown {
-  if (thrown !== null && typeof thrown === 'object') {
-    try {
-      Object.defineProperty(thrown, PROGRESS_THROW, {
-        value: true,
-        enumerable: false,
-        writable: false,
-        configurable: false,
-      });
-      return thrown;
-    } catch {
-      // Some host objects refuse new properties (e.g. frozen Errors); fall
-      // through to wrapping below.
-    }
+function assertProgressCallback(progress: unknown): void {
+  if (progress !== undefined && typeof progress !== 'function') {
+    throw new CryptoError(
+      'The progress callback must be a function, or undefined for none',
+      CryptoErrorType.INVALID_INPUT,
+      'INVALID_PROGRESS'
+    );
   }
-  const wrapped = new Error(
-    typeof thrown === 'string' ? thrown : 'Progress callback threw'
-  );
-  Object.defineProperty(wrapped, PROGRESS_THROW, {
-    value: true,
-    enumerable: false,
-    writable: false,
-    configurable: false,
-  });
-  // Surface the original thrown value as `cause` for debuggability.
-  Object.defineProperty(wrapped, 'cause', {
-    value: thrown,
-    enumerable: false,
-    writable: false,
-    configurable: false,
-  });
-  return wrapped;
 }
 
 /**
- * Test whether a thrown value carries the {@link PROGRESS_THROW} marker.
+ * Call a progress callback for one event. Every call of one is made here.
+ *
+ * What it throws leaves this function marked (see {@link markProgressThrow}).
+ * TypeScript also accepts an async function as a callback, so the result may be a
+ * promise. It is not waited for, but it gets a rejection handler: without one a
+ * rejection would end the process.
+ *
+ * @param onRejected - receives what the promise rejects with, marked. It must
+ *   not throw, and it may be called at any time, also before this returns
  */
-function isProgressThrow(thrown: unknown): boolean {
-  return (
-    thrown !== null &&
-    typeof thrown === 'object' &&
-    (thrown as { [PROGRESS_THROW]?: true })[PROGRESS_THROW] === true
-  );
+function callProgress(
+  progress: ProgressCallback,
+  processed: number,
+  total: number,
+  onRejected: (reason: unknown) => void
+): void {
+  let returned: unknown;
+  try {
+    returned = progress(processed, total);
+  } catch (thrown) {
+    throw markProgressThrow(thrown);
+  }
+  try {
+    const then = (returned as { then?: unknown } | null | undefined)?.then;
+    if (typeof then === 'function') {
+      // Both handlers, as `await` passes them: not every object with a `then`
+      // checks whether the first one is there before it calls it.
+      Reflect.apply(then, returned, [
+        (): void => undefined,
+        (reason: unknown): void => onRejected(markProgressThrow(reason)),
+      ]);
+    }
+  } catch {
+    // Not a promise after all. The callback itself has returned normally.
+  }
+}
+
+/**
+ * The progress callback of one `encryptFile` or `decryptFile` call, for every
+ * event before the rename. It remembers the first cancel, that is, the first
+ * throw or rejection of the callback.
+ *
+ * A rejection can arrive at any moment, so the method has to ask: before it does
+ * something that costs time, and before the rename, after which a cancel can no
+ * longer be honoured. A cancel that went unnoticed would let the call succeed; one
+ * reported as another error could make `retryWithBackoff` start the cancelled
+ * call again.
+ */
+class ProgressWatch {
+  /** Never `undefined` once set: {@link markProgressThrow} does not return that. */
+  private cancel: unknown = undefined;
+  private input: ReadStream | undefined;
+
+  public constructor(private readonly progress: ProgressCallback | undefined) {}
+
+  /** Report one event, unless the call has been cancelled. Does not throw. */
+  public report(processed: number, total: number): void {
+    if (this.progress === undefined || this.cancel !== undefined) {
+      return;
+    }
+    const { progress } = this;
+    try {
+      callProgress(progress, processed, total, reason => this.stop(reason));
+    } catch (thrown) {
+      this.stop(thrown);
+    }
+  }
+
+  /**
+   * Report every chunk that is read from `input`, and stop reading when the call
+   * is cancelled. Call it before `pipeline()`, so that no chunk is missed.
+   *
+   * @param offset - what counts as processed before the first chunk
+   */
+  public follow(input: ReadStream, offset: number, total: number): void {
+    this.input = input;
+    if (this.progress === undefined) {
+      return;
+    }
+    let processed = offset;
+    input.on('data', (chunk: Buffer | string) => {
+      processed +=
+        typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      // A chunk past the measured size is about to be refused by `sizeGuard`,
+      // so it is not progress.
+      if (processed <= total) {
+        this.report(processed, total);
+      }
+    });
+  }
+
+  /** Throw what the callback threw or rejected with, if it did. */
+  public throwIfCancelled(): void {
+    if (this.cancel !== undefined) {
+      throw this.cancel;
+    }
+  }
+
+  /** What to throw for `failure`: the cancel, if one has been seen by now. */
+  public firstOf(failure: unknown): unknown {
+    return this.cancel ?? failure;
+  }
+
+  private stop(cancel: unknown): void {
+    if (this.cancel !== undefined) {
+      return;
+    }
+    // This can run inside a stream's 'data' event, where an exception would end
+    // the process. `cancel` can be any value, so it is stored and not looked at.
+    this.cancel = cancel;
+    // The error only makes the pipeline fail; the caller gets `cancel`. Do not
+    // leave it out: stopped without one, the pipeline can report success
+    // (measured on Node 22, for 1 of 100 calls cancelled on the last chunk).
+    this.input?.destroy(new Error('Progress callback threw'));
+  }
 }
 
 /**
@@ -1180,41 +1253,32 @@ export class CryptoManager extends CryptoCore {
   }
 
   /**
-   * Invoke a {@link ProgressCallback} for a single progress event.
+   * Report one event of a synchronous file method, or the last event of an async
+   * one. {@link ProgressWatch} reports the other events of the async methods.
    *
-   * **Throw-propagation policy (Option A — "honest abort"):** if the supplied
-   * callback throws, the error propagates out of the surrounding file
-   * operation and aborts it. The temp file is then cleaned up in the calling
-   * method's `catch` block, leaving `outputPath` untouched, except when the
-   * callback throws in the final event: that one comes after the rename, so the
-   * new output is already in place. The error is never wrapped in a
-   * `CryptoError`: it comes through unchanged so callers can identify their own
-   * throw site. Only a value that cannot be marked (see
-   * {@link tagProgressThrow}), such as a string or a frozen object, arrives as
-   * the `cause` of a plain `Error`.
+   * **A throw aborts.** It leaves this method marked (see
+   * {@link markProgressThrow}) and ends the file operation, whose `catch` block
+   * deletes the temp file. `outputPath` stays as it was, except after the last
+   * event: that one comes after the rename, so the new output is in place. The
+   * caller gets the same value back, never wrapped in a `CryptoError`; only a
+   * primitive, such as a string, arrives as the `cause` of a plain `Error`.
    *
-   * Rationale: a throwing callback is a caller-side bug. Swallowing it would
-   * mask the bug and hand back a "successful" encryption to a caller who
-   * thought they had aborted it. Aborting the operation is the safer default;
-   * callers who want best-effort progress reporting can wrap their own
-   * callback in a try/catch and swallow internally.
+   * Swallowing the throw instead would report success to a caller who meant to
+   * cancel. A caller who wants progress reports that cannot abort anything puts a
+   * try/catch into the callback.
    *
-   * The wrapper deliberately performs no clamping or coercion: `processed`
-   * and `total` are forwarded as-is so the callback sees the same values
-   * any external observer would.
+   * **A rejection is ignored.** Nothing asynchronous runs before a synchronous
+   * method returns, and after the rename there is nothing left to abort.
+   *
+   * `processed` and `total` are forwarded as they are.
    */
   private invokeProgress(
     progress: ProgressCallback | undefined,
     processed: number,
     total: number
   ): void {
-    if (progress === undefined) {
-      return;
-    }
-    try {
-      progress(processed, total);
-    } catch (err) {
-      throw tagProgressThrow(err);
+    if (progress !== undefined) {
+      callProgress(progress, processed, total, () => undefined);
     }
   }
 
@@ -1749,7 +1813,8 @@ export class CryptoManager extends CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. A throw propagates; see
-   *   "Progress reporting" above.
+   *   "Progress reporting" above. Anything else than a function or `undefined`
+   *   is refused with `INVALID_INPUT` / `INVALID_PROGRESS`.
    * @throws CryptoError if encryption fails
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
@@ -1793,9 +1858,12 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
+    assertProgressCallback(progress);
+
     // Set when the temp file is opened, cleared when it has become the output.
     let temp: TempOutput | null = null;
     let key: Buffer | null = null;
+    const watch = new ProgressWatch(progress);
 
     // Assigned from the input handle's own `stat()` below; read again after
     // the handle has been closed for the final progress event.
@@ -1855,7 +1923,8 @@ export class CryptoManager extends CryptoCore {
         // descriptor open, which on Windows blocks the subsequent
         // safeUnlink in the catch block and leaves an orphan tmp file
         // behind.
-        this.invokeProgress(progress, 0, totalBytes);
+        watch.report(0, totalBytes);
+        watch.throwIfCancelled();
 
         const cipher = createGcmCipher(key, iv);
         cipher.setAAD(sealing.aad);
@@ -1948,6 +2017,9 @@ export class CryptoManager extends CryptoCore {
         try {
           await writeChunk(sealing.front);
 
+          // The first event may have been rejected since. Do not start to read.
+          watch.throwIfCancelled();
+
           // Body: stream input -> size guard -> cipher -> output. Guard and
           // cipher are Transforms, so pipeline() handles backpressure and will
           // reject if any stage errors out, leaving the temp file truncated (we
@@ -1967,72 +2039,31 @@ export class CryptoManager extends CryptoCore {
           // future would silently truncate the plaintext.
           const inputStream = openReadStream(fileHandle, { start: 0 });
 
-          // Attach the progress listener BEFORE pipeline() so we never miss a
-          // chunk. We accumulate `chunk.length` from the readable side
-          // (plaintext bytes consumed), because that is what callers expect
-          // ("how much of MY file have you processed").
-          let bytesProcessed = 0;
-          let progressError: unknown = undefined;
-          if (progress !== undefined) {
-            inputStream.on('data', (chunk: Buffer | string) => {
-              // If a previous chunk's callback already threw, skip further
-              // invocations — the input stream is being torn down and we
-              // do not want to dispatch a second event into a callback the
-              // caller has already failed.
-              if (progressError !== undefined) {
-                return;
-              }
-              const len =
-                typeof chunk === 'string'
-                  ? Buffer.byteLength(chunk)
-                  : chunk.length;
-              bytesProcessed += len;
-              // A chunk past the measured size is about to be refused by the
-              // guard, so it is not progress.
-              if (bytesProcessed > totalBytes) {
-                return;
-              }
-              // If the callback throws, capture the error and destroy the
-              // input stream. pipeline() then rejects with the destroy
-              // reason, the cipher and output stream are torn down, and the
-              // outer catch handles temp-file cleanup. We tag the captured
-              // error so the catch block can re-throw it (preserving the
-              // caller's identity) instead of wrapping it as a generic
-              // FILE_ENCRYPTION_FAILED.
-              try {
-                progress(bytesProcessed, totalBytes);
-              } catch (err) {
-                progressError = tagProgressThrow(err);
-                // Only stops the pipeline; the catch below throws
-                // `progressError` instead. `err` can be any value, also one
-                // that cannot be turned into a string, so leave it alone.
-                inputStream.destroy(new Error('Progress callback threw'));
-              }
-            });
-          }
+          // Counted on the readable side (plaintext bytes consumed), because
+          // that is what callers expect ("how much of MY file have you
+          // processed").
+          watch.follow(inputStream, 0, totalBytes);
 
-          try {
-            await pipeline(
-              inputStream,
-              sizeGuard(totalBytes, inputPath),
-              cipher,
-              outputStream,
-              { end: false, signal: undefined }
-            );
-          } catch (pipelineError) {
-            // If the callback threw, surface that: not the placeholder given
-            // to destroy() above, nor an error that came at the same moment.
-            if (progressError !== undefined) {
-              throw progressError;
-            }
-            throw pipelineError;
-          }
+          await pipeline(
+            inputStream,
+            sizeGuard(totalBytes, inputPath),
+            cipher,
+            outputStream,
+            { end: false, signal: undefined }
+          );
+          // The pipeline can succeed although the call was cancelled, if it had
+          // read everything by then.
+          watch.throwIfCancelled();
           assertStreamDrained(cipher);
 
           // Trailing auth tag.
           await writeChunk(cipher.getAuthTag());
 
           await keepExistingMode(temp, outputPath);
+        } catch (error) {
+          // Decided here and not later: a rejection that arrives while the files
+          // are closed below must not replace the failure.
+          throw watch.firstOf(error);
         } finally {
           // Close without rejecting — a close/flush error is captured by
           // onStreamError and re-thrown below. The listener has to stay until
@@ -2048,7 +2079,7 @@ export class CryptoManager extends CryptoCore {
         // already thrown by writeChunk or pipeline, such as a failed fsync
         // (on the success path streamError is null — no-op).
         if (streamError !== null) {
-          throw streamError;
+          throw watch.firstOf(streamError);
         }
       } finally {
         // Unconditional, not conditional on whether a stream was created.
@@ -2076,7 +2107,11 @@ export class CryptoManager extends CryptoCore {
         }
       }
 
-      // Atomically promote the temp file to the final output path.
+      // Atomically promote the temp file to the final output path. The last
+      // chance to honour a cancel: nothing may wait between these two lines. If
+      // the rename fails, that is reported and not a cancel that came meanwhile:
+      // on Windows the copy that replaces it may have damaged the output.
+      watch.throwIfCancelled();
       await this.atomicRename(temp.path, outputPath);
       temp = null;
 
@@ -2101,14 +2136,11 @@ export class CryptoManager extends CryptoCore {
         await this.safeUnlink(temp.path);
       }
 
-      if (error instanceof CryptoError) {
-        throw error;
-      }
-      // Preserve the identity of progress-callback throws so callers can
-      // identify their own throw site (e.g. via `instanceof MyError`). Any
-      // other non-CryptoError is an opaque internal failure and gets
-      // wrapped in `FILE_ENCRYPTION_FAILED` (existing contract).
-      if (isProgressThrow(error)) {
+      // What the progress callback threw goes back to the caller as it is, so
+      // that they recognise it. Asked first: `instanceof` looks at the value,
+      // and it can be one that cannot be looked at. Any other error that is not
+      // a CryptoError is wrapped.
+      if (isProgressThrow(error) || error instanceof CryptoError) {
         throw error;
       }
       throw new CryptoError(
@@ -2171,7 +2203,8 @@ export class CryptoManager extends CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. A throw propagates; see
-   *   "Progress reporting" above.
+   *   "Progress reporting" above. Anything else than a function or `undefined`
+   *   is refused with `INVALID_INPUT` / `INVALID_PROGRESS`.
    * @throws CryptoError if decryption fails. A v3 file that cannot be
    *   authenticated gives `DECRYPTION_FAILED`, whether the password is wrong or
    *   the file was changed.
@@ -2207,9 +2240,12 @@ export class CryptoManager extends CryptoCore {
 
     const finalPassword = this.resolvePassword(password);
 
+    assertProgressCallback(progress);
+
     // Set when the temp file is opened, cleared when it has become the output.
     let temp: TempOutput | null = null;
     let key: Buffer | null = null;
+    const watch = new ProgressWatch(progress);
 
     // All assigned inside the input-handle block below and read after it has
     // been closed (the final progress event and the key/salt/iv/tag scrub).
@@ -2434,7 +2470,8 @@ export class CryptoManager extends CryptoCore {
         // bytes, and the final event reports `(totalSize, totalSize)`.
         const consumedFrontAndTag =
           bodyStart + this.tagLength; /* bytes already read from input */
-        this.invokeProgress(progress, 0, totalSize);
+        watch.report(0, totalSize);
+        watch.throwIfCancelled();
 
         // Stream the body bytes through the decipher into the temp file. We
         // bound the read to [bodyStart, bodyEnd) so the trailing tag is not
@@ -2468,46 +2505,19 @@ export class CryptoManager extends CryptoCore {
               end: bodyEnd - 1, // createReadStream end is INCLUSIVE
             });
 
-            // Attach the progress listener BEFORE pipeline() so we never miss
-            // a chunk. We accumulate ciphertext-body bytes consumed; the
-            // reported `bytesProcessed` is `consumedFrontAndTag + bodyConsumed`
-            // so the value monotonically grows from `consumedFrontAndTag` to
-            // `totalSize` over the streaming portion.
-            let bodyConsumed = 0;
-            let progressError: unknown = undefined;
-            if (progress !== undefined) {
-              inputStream.on('data', (chunk: Buffer | string) => {
-                if (progressError !== undefined) {
-                  return;
-                }
-                const len =
-                  typeof chunk === 'string'
-                    ? Buffer.byteLength(chunk)
-                    : chunk.length;
-                bodyConsumed += len;
-                try {
-                  progress(consumedFrontAndTag + bodyConsumed, totalSize);
-                } catch (err) {
-                  progressError = tagProgressThrow(err);
-                  // As in `encryptFile`: do not inspect `err` here.
-                  inputStream.destroy(new Error('Progress callback threw'));
-                }
-              });
-            }
+            // Counted in bytes of the ciphertext body. What was read before it is
+            // already processed, so the value grows from `consumedFrontAndTag`
+            // to `totalSize`.
+            watch.follow(inputStream, consumedFrontAndTag, totalSize);
 
             const stage =
               format === 'v3' ? committedDecipherStage(decipher) : decipher;
-            try {
-              await pipeline(inputStream, stage, outputStream, {
-                end: false,
-                signal: undefined,
-              });
-            } catch (pipelineError) {
-              if (progressError !== undefined) {
-                throw progressError;
-              }
-              throw pipelineError;
-            }
+            await pipeline(inputStream, stage, outputStream, {
+              end: false,
+              signal: undefined,
+            });
+            // As in `encryptFile`.
+            watch.throwIfCancelled();
             assertStreamDrained(stage);
           } else {
             // Empty plaintext: still need to drive update()/final() to
@@ -2526,6 +2536,9 @@ export class CryptoManager extends CryptoCore {
 
           // The tag has been verified: only now may the permissions widen.
           await keepExistingMode(temp, outputPath);
+        } catch (error) {
+          // As in `encryptFile`.
+          throw watch.firstOf(error);
         } finally {
           // Close without rejecting — a close/flush error is captured by
           // onStreamError and re-thrown below. The listener has to stay until
@@ -2540,7 +2553,7 @@ export class CryptoManager extends CryptoCore {
         // called).
         // On the success path streamError is null — this is a no-op.
         if (streamError !== null) {
-          throw streamError;
+          throw watch.firstOf(streamError);
         }
       } finally {
         // Unconditional, not conditional on whether the body stream was
@@ -2574,7 +2587,9 @@ export class CryptoManager extends CryptoCore {
         }
       }
 
-      // Atomic rename and scrub key material.
+      // Atomic rename and scrub key material. As in `encryptFile`, nothing may
+      // wait between these two lines.
+      watch.throwIfCancelled();
       await this.atomicRename(temp.path, outputPath);
       temp = null;
 
@@ -2598,12 +2613,8 @@ export class CryptoManager extends CryptoCore {
         await this.safeUnlink(temp.path);
       }
 
-      if (error instanceof CryptoError) {
-        throw error;
-      }
-      // Preserve the identity of progress-callback throws (see encryptFile
-      // for rationale).
-      if (isProgressThrow(error)) {
+      // In this order, see `encryptFile`.
+      if (isProgressThrow(error) || error instanceof CryptoError) {
         throw error;
       }
       throw new CryptoError(
@@ -2657,7 +2668,8 @@ export class CryptoManager extends CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. A throw propagates; see
-   *   "Progress reporting" above.
+   *   "Progress reporting" above. Anything else than a function or `undefined`
+   *   is refused with `INVALID_INPUT` / `INVALID_PROGRESS`.
    * @throws CryptoError if encryption fails
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
@@ -2700,6 +2712,8 @@ export class CryptoManager extends CryptoCore {
         'WEAK_PASSWORD'
       );
     }
+
+    assertProgressCallback(progress);
 
     // Set when the temp file exists, cleared when it has become the output.
     let tempPath: string | null = null;
@@ -2876,12 +2890,8 @@ export class CryptoManager extends CryptoCore {
         this.safeUnlinkSync(tempPath);
       }
 
-      if (error instanceof CryptoError) {
-        throw error;
-      }
-      // Preserve the identity of progress-callback throws (see encryptFile
-      // for rationale).
-      if (isProgressThrow(error)) {
+      // In this order, see `encryptFile`.
+      if (isProgressThrow(error) || error instanceof CryptoError) {
         throw error;
       }
       throw new CryptoError(
@@ -2952,7 +2962,8 @@ export class CryptoManager extends CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. A throw propagates; see
-   *   "Progress reporting" above.
+   *   "Progress reporting" above. Anything else than a function or `undefined`
+   *   is refused with `INVALID_INPUT` / `INVALID_PROGRESS`.
    * @throws CryptoError if decryption fails. A v3 file that cannot be
    *   authenticated gives `DECRYPTION_FAILED`, whether the password is wrong or
    *   the file was changed.
@@ -2987,6 +2998,8 @@ export class CryptoManager extends CryptoCore {
     }
 
     const finalPassword = this.resolvePassword(password);
+
+    assertProgressCallback(progress);
 
     // Set when the temp file exists, cleared when it has become the output.
     let tempPath: string | null = null;
@@ -3229,7 +3242,7 @@ export class CryptoManager extends CryptoCore {
         // in the input. `consumedFrontAndTag + bodyConsumed` grows
         // monotonically from `consumedFrontAndTag` (after first chunk) up
         // to `totalSize` (after last chunk). A throwing callback aborts
-        // the loop via `invokeProgress` (which tags + re-throws), and the
+        // the loop via `invokeProgress` (which marks and re-throws), and the
         // outer catch handles fd close + temp-file cleanup.
         this.invokeProgress(
           progress,
@@ -3313,12 +3326,8 @@ export class CryptoManager extends CryptoCore {
         this.safeUnlinkSync(tempPath);
       }
 
-      if (error instanceof CryptoError) {
-        throw error;
-      }
-      // Preserve the identity of progress-callback throws (see encryptFile
-      // for rationale).
-      if (isProgressThrow(error)) {
+      // In this order, see `encryptFile`.
+      if (isProgressThrow(error) || error instanceof CryptoError) {
         throw error;
       }
       throw new CryptoError(

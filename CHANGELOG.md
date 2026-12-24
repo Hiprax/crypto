@@ -8,6 +8,8 @@
   returns `{ keyCommitment, requireKeyCommitment }` as they are in force, so a start-up check can see whether a service
   refuses ciphertexts without a commitment.
 - **New error code `UNKNOWN_OPTION`** (`src/core.ts`), type `INVALID_INPUT`: a constructor option is misspelled, see below.
+- **New error code `INVALID_PROGRESS`** (`src/crypto-manager.ts`), type `INVALID_INPUT`: the `progress` argument of a file
+  method is not a function, see below.
 
 ### Changed
 
@@ -45,8 +47,36 @@
     (`npm install crypto-old@npm:@hiprax/crypto@1.10.0`), and seal it again under a password within the limit.
 - **`secureStringCompare` compares UTF-16 code units instead of UTF-8 bytes** (`src/utils.ts`, `README.md`). Two strings
   that differ only in a lone surrogate were equal and are now different. For well-formed strings the answers are the same.
+- **An async progress callback that rejects cancels `encryptFile` and `decryptFile`** (`src/crypto-manager.ts`,
+  `src/types.ts`, `README.md`), if they see the rejection before the rename; the output is then not written. A later
+  rejection, and every one in `encryptFileSync` and `decryptFileSync`, is ignored. The callback is still not waited for. A
+  file error that comes after the cancel does not replace it. If the callback returns another object with a `then` method,
+  such as a query that starts only when somebody waits for it, that method is now called.
+- **What a progress callback throws arrives unchanged** (`src/crypto-manager.ts`, `src/progress-mark.ts`, `README.md`,
+  `src/__tests__/streaming-cleanup.test.ts`). A frozen error or a function was the `cause` of a new `Error` before; now
+  only a primitive is. The library no longer adds a hidden property to the thrown object.
+- **A `progress` argument that is neither a function nor `undefined` is refused with `INVALID_PROGRESS`** before a file is
+  opened (`src/crypto-manager.ts`, `README.md`). It failed before as well, `null` included, but later and with a plain
+  `TypeError`.
+- **`shouldRetry` may return a promise** (`src/utils.ts`, `src/types.ts`, `README.md`). `retryWithBackoff` now waits for it;
+  before, any promise counted as `true`, also one that resolved to `false`. The declared type is
+  `boolean | Promise<boolean>`, so code that calls the `shouldRetry` of a `RetryConfig` itself has to `await` it.
 - **README "REMOTE TEST EXECUTION GUIDE" names `git` and `tar` as needed by `verify` and `test:coverage` too**
   (`README.md`). It named them for `check:security` only, but the tests that run the release scripts use both on Linux.
+
+### Fixed
+
+- **`retryWithBackoff` no longer repeats a file method that its progress callback cancelled** (`src/utils.ts`,
+  `src/progress-mark.ts`, `README.md`, `src/__tests__/retry-policy.test.ts`). The cancel was overridden, and the call could
+  report success. If a file was encrypted in place and the cancel came in the last progress event, every repeat encrypted
+  the file once more. Such a file is not lost: decrypt it as often as it was encrypted. A `shouldRetry` of your own still
+  decides alone.
+- **An async progress callback that rejects no longer ends the process** (`src/crypto-manager.ts`,
+  `src/__tests__/progress-abort.test.ts`). The rejection was not handled in any of the four file methods, so by default Node
+  stopped, and `decryptFile` could leave its temp file with unverified plaintext behind.
+- **A throwing progress callback no longer ends the process when `Object.prototype` has been polluted** with `get`, `set`,
+  `signal` or `finish` (`src/crypto-manager.ts`, `src/progress-mark.ts`, `src/__tests__/progress-abort.test.ts`). The call
+  fails with an error instead.
 
 ### Security
 

@@ -16,12 +16,10 @@
  *     filled past the highWaterMark) and the producer must wait for the
  *     `'drain'` event before sending the next chunk.
  *
- *  3. `progressError` tagging in encrypt vs decrypt — when a user-supplied
- *     progress callback throws mid-stream, the error must be tagged via
- *     `tagProgressThrow` so the outer catch block re-throws it with
- *     identity preserved (rather than wrapping in `FILE_*_FAILED`). The
- *     tag fires on both the encrypt and decrypt code paths via two
- *     distinct branches.
+ *  3. A progress callback that throws mid-stream, in encrypt and decrypt: the
+ *     error must be marked via `markProgressThrow` so the outer catch block
+ *     re-throws it with identity preserved (rather than wrapping in
+ *     `FILE_*_FAILED`).
  *
  *  4. `decryptFile` zero-body path — when the input ciphertext has a
  *     v1 header + salt + iv + tag but ZERO body bytes (i.e. the
@@ -480,15 +478,15 @@ describe('drain backpressure (Task 18)', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3. progressError tagging — encrypt vs decrypt
+// 3. The identity of what a callback throws — encrypt vs decrypt
 // ---------------------------------------------------------------------------
 
-describe('progressError tagging (Task 18)', () => {
-  // The encrypt and decrypt streaming paths each have their own `data`
-  // event listener that captures the user's throw via `tagProgressThrow`.
-  // Iteration 1 covered a single throw path generally; this fills in
-  // explicit per-direction coverage so a future regression in one but
-  // not the other surfaces. We also verify that the throw IDENTITY is
+describe('the identity of what a callback throws (Task 18)', () => {
+  // Both streaming paths report their chunks from a `data` event listener,
+  // which must not let the user's throw escape into the stream. Iteration 1
+  // covered a single throw path generally; this fills in explicit
+  // per-direction coverage so a future regression in one but not the other
+  // surfaces. We also verify that the throw IDENTITY is
   // preserved (i.e. the outer catch re-throws the user's class, not a
   // CryptoError wrapper).
   //
@@ -546,10 +544,8 @@ describe('progressError tagging (Task 18)', () => {
         TEST_PASSWORD,
         processed => {
           // Skip the initial (0, total) bracket event — we want the
-          // throw to fire from the chunk-level data listener so we
-          // exercise the `progressError = tagProgressThrow(err)` branch
-          // (NOT the early invokeProgress(progress, 0, totalBytes)
-          // branch which goes through invokeProgress's own try/catch).
+          // throw to fire from the chunk-level data listener, inside a
+          // stream event (NOT from the event before the stream exists).
           if (processed === 0) {
             return;
           }
@@ -2283,7 +2279,7 @@ describe('a progress callback that throws an unusual value', () => {
   const AS_IT_IS = 'the value itself';
   const AS_CAUSE = 'the cause of a plain Error';
 
-  /** Each event throws a new value: the library marks the ones it can. */
+  /** Each event throws a new value. */
   const VALUES: [name: string, create: () => unknown, arrivesAs: string][] = [
     ['an ordinary object', (): unknown => ({ reason: 'cancelled' }), AS_IT_IS],
     [
@@ -2313,12 +2309,12 @@ describe('a progress callback that throws an unusual value', () => {
     [
       'a frozen Error',
       (): unknown => Object.freeze(new Error('cancelled')),
-      AS_CAUSE,
+      AS_IT_IS,
     ],
     [
       'a frozen object without a prototype',
       (): unknown => Object.freeze(Object.create(null)),
-      AS_CAUSE,
+      AS_IT_IS,
     ],
     [
       'an object that cannot be inspected',
@@ -2327,9 +2323,9 @@ describe('a progress callback that throws an unusual value', () => {
         revoke();
         return proxy;
       },
-      AS_CAUSE,
+      AS_IT_IS,
     ],
-    ['a function', (): unknown => (): void => undefined, AS_CAUSE],
+    ['a function', (): unknown => (): void => undefined, AS_IT_IS],
     ['a string', (): unknown => 'cancelled', AS_CAUSE],
     ['a symbol', (): unknown => Symbol('cancelled'), AS_CAUSE],
     ['undefined', (): unknown => undefined, AS_CAUSE],
@@ -2392,13 +2388,15 @@ describe('a progress callback that throws an unusual value', () => {
         const value = create();
         writeFileSync(output, 'written earlier');
         let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
-        const caught = await Promise.race([
+        // In an array: a promise resolved with the value itself would look for
+        // a `then` in it, which not every value here allows.
+        const [caught] = await Promise.race([
           run(throwAt, value).then(
-            () => 'returned',
-            (error: unknown) => error
+            (): [unknown] => ['returned'],
+            (error: unknown): [unknown] => [error]
           ),
-          new Promise(resolve => {
-            timer = globalThis.setTimeout(resolve, 10_000, 'never settled');
+          new Promise<[unknown]>(resolve => {
+            timer = globalThis.setTimeout(resolve, 10_000, ['never settled']);
           }),
         ]);
         globalThis.clearTimeout(timer);

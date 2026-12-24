@@ -693,7 +693,8 @@ export class CryptoManager extends CryptoCore {
    * @throws CryptoError if derivation fails
    * @throws CryptoError `INVALID_INPUT` / `PASSWORD_NOT_WELL_FORMED` or
    *   `PASSWORD_TOO_MANY_COMBINING_MARKS` if the password contains a lone
-   *   surrogate or more than 128 combining marks in a row
+   *   surrogate, or more than 128 combining marks or letters that join the one
+   *   before them in a row
    */
   public async deriveKey(
     password: string,

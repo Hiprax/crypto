@@ -228,10 +228,11 @@ export interface CryptoManagerOptions {
    * Setting `defaultPassphrase: ''` is treated as "not set" and is
    * NOT stored.
    *
-   * A passphrase with a lone surrogate (`PASSWORD_NOT_WELL_FORMED`) or more than
-   * 128 combining marks in a row (`PASSWORD_TOO_MANY_COMBINING_MARKS`) is refused
-   * at construction, as every method refuses such a password. The README section
-   * "Passwords that are refused" tells how to open old data sealed under one.
+   * A passphrase with a lone surrogate (`PASSWORD_NOT_WELL_FORMED`), or with more
+   * than 128 combining marks or letters that join the one before them in a row
+   * (`PASSWORD_TOO_MANY_COMBINING_MARKS`), is refused at construction, as every
+   * method refuses such a password. The README section "Passwords that are
+   * refused" names the letters and tells how to open old data sealed under one.
    */
   defaultPassphrase?: string;
   /**
@@ -271,7 +272,8 @@ export interface CryptoManagerOptions {
    * still enforce the strength rules on whatever password they end up using. It
    * also does NOT affect Unicode normalisation: passwords are still
    * NFC-normalised before key derivation regardless of this flag, and one with a
-   * lone surrogate or too many combining marks is still refused.
+   * lone surrogate, or too many combining marks or joining letters in a row, is
+   * still refused.
    */
   skipPasswordValidation?: boolean;
   /**

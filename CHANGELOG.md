@@ -32,18 +32,21 @@
 - **Some passwords, and an `aad` with a lone surrogate, are refused; 1.10.0 accepted them** (`src/core.ts`,
   `src/crypto-manager.ts`, `src/types.ts`, `README.md`). Every method that derives a key, `deriveKey` and `deriveKeySync`
   included, refuses a password with a lone surrogate (half of a UTF-16 pair) with the new code
-  `PASSWORD_NOT_WELL_FORMED`, and one with more than 128 combining marks in a row with the new code
-  `PASSWORD_TOO_MANY_COMBINING_MARKS`, both of type `INVALID_INPUT`, when it encrypts and when it decrypts. The
-  constructor refuses such a `defaultPassphrase` with the same codes, also with `skipPasswordValidation: true`, and an
-  `aad` with a lone surrogate with `INVALID_AAD`. No option turns this off. All other passwords give the same keys as
-  before. Data sealed under such a password by 1.10.0 or older can be recovered:
+  `PASSWORD_NOT_WELL_FORMED`, and one with more than 128 combining marks, or letters that join the one before them, in a
+  row with the new code `PASSWORD_TOO_MANY_COMBINING_MARKS`, both of type `INVALID_INPUT`, when it encrypts and when it
+  decrypts. The letters are the vowels and final consonants of decomposed Hangul, of which a Korean syllable has at most
+  two, and two vowel signs of Kirat Rai. The constructor refuses such a `defaultPassphrase` with the same codes, also with
+  `skipPasswordValidation: true`, and an `aad` with a lone surrogate with `INVALID_AAD`. No option turns this off. All
+  other passwords give the same keys as before. Data sealed under such a password by 1.10.0 or older can be recovered:
   - Lone surrogate: `value.replace(/\p{Surrogate}/gu, '\uFFFD')` gives the same key, or the same `aad`, that 1.10.0 used.
     For a password, use it only to open old data, and seal that again under another one (README "Passwords that are
     refused").
-  - Combining marks: open the data with 1.10.0, installed beside this version under another name
+  - Combining marks or such letters: open the data with 1.10.0, installed beside this version under another name
     (`npm install crypto-old@npm:@hiprax/crypto@1.10.0`), and seal it again under a password within the limit.
 - **`secureStringCompare` compares UTF-16 code units instead of UTF-8 bytes** (`src/utils.ts`, `README.md`). Two strings
   that differ only in a lone surrogate were equal and are now different. For well-formed strings the answers are the same.
+- **README "REMOTE TEST EXECUTION GUIDE" names `git` and `tar` as needed by `verify` and `test:coverage` too**
+  (`README.md`). It named them for `check:security` only, but the tests that run the release scripts use both on Linux.
 
 ### Security
 
@@ -60,12 +63,13 @@
   data stopped opening. Use two managers, as README "Migration: v1.0.0 → v1.1.0" shows. If you followed the old text,
   open that data with a manager that has the option, and encrypt it again with another one that does not. The behaviour does
   not change.
-- **A long run of combining marks in a password can no longer stop the process for seconds** (`src/core.ts`,
-  `src/crypto-manager.ts`, `README.md`, `SECURITY.md`, `src/__tests__/password-gate.test.ts`,
-  `src/__tests__/browser/interop.browser.test.ts`). Unicode normalisation takes quadratic time on such a run and works on
-  the calling thread, before the key derivation. 100 KB of them could block the event loop for seconds, on encryption and
-  on decryption. A password with such a run is now refused before it is normalised. The time a password takes still grows
-  in proportion to its length, so set a maximum length for passwords that come from a request.
+- **A long run of combining marks, or of letters that join the one before them, in a password can no longer stop the
+  process for seconds** (`src/core.ts`, `src/crypto-manager.ts`, `src/types.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/password-gate.test.ts`, `src/__tests__/browser/interop.browser.test.ts`). Unicode normalisation can take
+  quadratic time on such a run and works on the calling thread, before the key derivation. 100 KB of marks could block the
+  event loop for seconds, on encryption and on decryption. A password with such a run is now refused before it is
+  normalised. The time a password takes still grows in proportion to its length, so set a maximum length for passwords that
+  come from a request.
 - **Different passwords no longer open the same data because of ill-formed Unicode** (`src/core.ts`,
   `src/crypto-manager.ts`, `README.md`, `SECURITY.md`, `src/__tests__/password-gate.test.ts`). Encoding turns every lone
   surrogate into U+FFFD, so passwords that differed only there gave the same key, also for a v3 ciphertext, which is

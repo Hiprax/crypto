@@ -4,9 +4,10 @@
  * Passwords are normalised to Unicode NFC before a key is derived from them.
  * That has two weak points, and the gate refuses both before it normalises:
  *
- *  - Normalising a long run of combining marks takes time that grows with the
- *    square of the run, on the calling thread. A password of 100 KB stops the
- *    process for seconds.
+ *  - Normalising a long run of characters that join the one before them can take
+ *    time that grows with the square of the run, on the calling thread. A password
+ *    of 100 KB can stop the process for seconds. Most of these characters are
+ *    combining marks, and some are letters: see `joiningCharacters`.
  *  - A lone surrogate has no UTF-8 form. Every encoder writes U+FFFD for it, so
  *    passwords that differ only there would derive one key.
  *
@@ -108,6 +109,18 @@ const FALLING = ['\u0345', '\u0301', '\u0316', '\u0327', '\u05b0'];
 /** A nonspacing, a spacing and an enclosing mark, and two beyond U+FFFF. */
 const OTHER_MARKS = ['\u034f', '\u0903', '\u20dd', '\u{1d165}', '\u{1e8d0}'];
 
+/**
+ * Letters that join the one before them, though they are no marks: the first and
+ * last vowel and final consonant of Hangul that do.
+ */
+const JOINING_LETTERS = ['\u1161', '\u1175', '\u11a8', '\u11c2'];
+/** The two vowel signs of Kirat Rai that do, letters too. Unicode 16 added them. */
+const VOWEL_SIGNS = ['\u{16d67}', '\u{16d68}'];
+const VOWEL_SIGN = '\u{16d67}';
+/** The Korean syllable `han`, as one character and as the three it stands for. */
+const SYLLABLE = '\ud55c';
+const SYLLABLE_IN_LETTERS = '\u1112\u1161\u11ab';
+
 /** `count` marks: first all of the highest class, then the next ones. */
 function fallingMarks(count: number): string {
   const each = Math.ceil(count / FALLING.length);
@@ -159,6 +172,16 @@ const REFUSED: ReadonlyArray<readonly [string, string, string]> = [
     TOO_MANY_MARKS,
   ],
   [
+    '129 letters that join the one before them',
+    `${PASSWORD}${VOWEL_SIGN.repeat(129)}${PASSWORD}`,
+    TOO_MANY_MARKS,
+  ],
+  [
+    '128 combining marks and a Hangul vowel',
+    `${PASSWORD}${fallingMarks(128)}\u1161`,
+    TOO_MANY_MARKS,
+  ],
+  [
     'a lone surrogate behind 129 combining marks',
     `${PASSWORD}${fallingMarks(129)}\ud800`,
     NOT_WELL_FORMED,
@@ -176,11 +199,65 @@ const ACCEPTED: ReadonlyArray<readonly [string, string]> = [
     '128 combining marks, a letter and 128 more',
     `${PASSWORD}${fallingMarks(128)}x${fallingMarks(128)}`,
   ],
+  [
+    '128 letters that join the one before them',
+    `${PASSWORD}${VOWEL_SIGN.repeat(128)}`,
+  ],
+  [
+    '100 Korean syllables in 300 letters',
+    `${SYLLABLE_IN_LETTERS.repeat(100)}: ${PASSWORD}`,
+  ],
   ['valid surrogate pairs', `\u{1f510}${PASSWORD}\u{1f510}\u{10ffff}`],
   ['decomposed letters', `cafe\u0301, u\u0308ber: ${PASSWORD}`],
   // NFKC would turn these into `fi` and `2`, and old data would not open.
   ['a ligature and a superscript', `\ufb01ve\u00b2: ${PASSWORD}`],
 ];
+
+/** `[label, password]`. The gate must refuse these before it normalises them. */
+const ENDLESS: ReadonlyArray<readonly [string, string]> = [
+  ['50,000 combining marks of falling classes', `a${fallingMarks(50_000)}`],
+  ['50,000 letters that join the one before them', VOWEL_SIGN.repeat(50_000)],
+  [
+    'a Hangul vowel behind every 128 combining marks, 50,000 characters',
+    `a${`${fallingMarks(128)}\u1161`.repeat(388)}`,
+  ],
+];
+
+const isMark = /^\p{M}$/u;
+
+/**
+ * Every character that can join the one before it, asked of the `normalize` of
+ * this runtime: whatever stands behind the first character of a decomposition that
+ * composes again, and whatever decomposes into such a character first. All marks
+ * are added, though many never join, because the gate counts them too. Between two
+ * other characters nothing is sorted or composed, so the time that normalising
+ * takes depends on how many of these stand in a row.
+ */
+function joiningCharacters(): Set<string> {
+  const characters: string[] = [];
+  for (let code = 0; code <= 0x10ffff; code++) {
+    if (code === 0xd800) code = 0xe000;
+    characters.push(String.fromCodePoint(code));
+  }
+  const decompose = (char: string): string[] => [
+    ...realNormalize.call(char, 'NFD'),
+  ];
+  const composing = new Set<string>();
+  for (const char of characters) {
+    const [, ...rest] = decompose(char);
+    if (
+      rest.length > 0 &&
+      realNormalize.call(decompose(char).join(''), 'NFC') === char
+    ) {
+      rest.forEach(part => composing.add(part));
+    }
+  }
+  return new Set(
+    characters.filter(
+      char => isMark.test(char) || composing.has(decompose(char)[0] ?? '')
+    )
+  );
+}
 
 /** What the README tells the owner of data sealed by 1.10.0 or older to do. */
 const recovered = (value: string): string =>
@@ -565,25 +642,20 @@ describe('a password in front of a key derivation', () => {
       }
     );
 
-    // One row for each place where a password is normalised. Without the gate
-    // each call takes seconds, so the whole table would take minutes to fail.
+    // One method for each place where a password is normalised. Without the gate
+    // a call can take seconds, so the whole table would take minutes to fail.
     it.each(
-      NODE_METHODS.filter(({ name }) =>
-        ['encryptBytes', 'deriveKey', 'deriveKeySync'].includes(name)
-      ).map((method): [string, GatedMethod<NodeManager>] => [
-        method.name,
-        method,
-      ])
+      matrix(
+        NODE_METHODS.filter(({ name }) =>
+          ['encryptBytes', 'deriveKey', 'deriveKeySync'].includes(name)
+        ),
+        ENDLESS
+      )
     )(
-      '%s refuses 50,000 combining marks of falling classes without normalising them',
-      async (_name, method) => {
+      '%s refuses %s without normalising them',
+      async (_name, _label, method, password) => {
         expect(
-          await observe(
-            method,
-            nodeManager(),
-            workspace,
-            `a${fallingMarks(50_000)}`
-          )
+          await observe(method, nodeManager(), workspace, password)
         ).toEqual(refusedAtTheGate(TOO_MANY_MARKS));
       },
       300_000
@@ -652,62 +724,122 @@ describe('a password in front of a key derivation', () => {
     );
   });
 
-  it('is refused exactly when it is ill-formed or has more than 128 marks in a row', () => {
-    const cm = nodeManager();
-    const isMark = /^\p{M}$/u;
-    /** The rule once more, one code point at a time. */
-    const expected = (password: string): string => {
-      let run = 0;
-      let longest = 0;
-      for (const char of password) {
-        const code = char.codePointAt(0) ?? 0;
-        if (code >= 0xd800 && code <= 0xdfff) return NOT_WELL_FORMED;
-        run = isMark.test(char) ? run + 1 : 0;
-        longest = Math.max(longest, run);
+  describe('is judged by the characters that join the one before them', () => {
+    let joining: Set<string>;
+    beforeAll(() => {
+      // The gate counts the vowel signs on a runtime that is older than they are.
+      joining = new Set([...joiningCharacters(), ...VOWEL_SIGNS]);
+    });
+    /** What becomes of a password: a key, or the code of the refusal. */
+    const answerTo = (cm: NodeManager, password: string): string => {
+      try {
+        cm.deriveKeySync(password, SALT);
+        return 'derived';
+      } catch (error) {
+        return (error as CryptoError).code;
       }
-      return longest > 128 ? TOO_MANY_MARKS : 'derived';
     };
-    const marks = fc
-      .tuple(
-        fc.constantFrom(...FALLING, ...OTHER_MARKS),
-        fc.constantFrom(1, 63, 64, 65, 127, 128, 129)
-      )
-      .map(([mark, count]) => mark.repeat(count));
-    // Two halves that meet make a valid pair.
-    const half = fc.constantFrom('\ud83d', '\udd10');
-    const other = fc.constantFrom('a', '\u00e9', ' ', '\u200d', '\u{1f510}');
-    const seen = new Set<string>();
 
-    fc.assert(
-      fc.property(
-        fc
-          .array(
-            fc.oneof(
-              { weight: 6, arbitrary: marks },
-              { weight: 4, arbitrary: other },
-              { weight: 1, arbitrary: half }
-            ),
-            { minLength: 1, maxLength: 6 }
+    it('and allows 128 in a row of every one that this runtime knows, not 129', () => {
+      const cm = nodeManager();
+      const hangul = Array.from(
+        { length: 0x11c2 - 0x1161 + 1 },
+        (_, i) => 0x1161 + i
+      ).filter(code => code <= 0x1175 || code >= 0x11a8);
+
+      // The control: the search did find the letters, not only the marks.
+      expect(
+        hangul.filter(code => !joining.has(String.fromCodePoint(code)))
+      ).toEqual([]);
+      expect(hangul).toHaveLength(21 + 27);
+      // A newer Unicode version may add letters: add them to the gate as well.
+      expect(
+        [...joining]
+          .filter(
+            char =>
+              answerTo(cm, `a${char.repeat(128)}a`) !== 'derived' ||
+              answerTo(cm, `a${char.repeat(129)}a`) !== TOO_MANY_MARKS
           )
-          .map(parts => parts.join('')),
-        password => {
-          let answer = 'derived';
-          try {
-            cm.deriveKeySync(password, SALT);
-          } catch (error) {
-            answer = (error as CryptoError).code;
-          }
-          seen.add(answer);
-          expect(answer).toBe(expected(password));
+          .map(char => char.codePointAt(0)?.toString(16))
+      ).toEqual([]);
+    });
+
+    it.each([
+      ['a Hangul first consonant', '\u1112'],
+      ['the character before the Hangul vowels that join', '\u1160'],
+      ['the character behind them', '\u1176'],
+      ['the character before the Hangul final consonants', '\u11a7'],
+      ['the character behind them', '\u11c3'],
+      ['the character before the vowel signs of Kirat Rai', '\u{16d66}'],
+      ['the character behind them', '\u{16d69}'],
+      ['a whole Korean syllable', SYLLABLE],
+    ])('and does not count %s (%j)', (_what, char) => {
+      const cm = nodeManager();
+
+      expect(answerTo(cm, char.repeat(129))).toBe('derived');
+      expect(answerTo(cm, `${char}${fallingMarks(128)}`.repeat(3))).toBe(
+        'derived'
+      );
+      expect(answerTo(cm, `${char}${fallingMarks(129)}`)).toBe(TOO_MANY_MARKS);
+    });
+
+    it('and refused exactly when more than 128 of them are in a row, or when it is ill-formed', () => {
+      const cm = nodeManager();
+      /** The rule once more, one code point at a time. */
+      const expected = (password: string): string => {
+        let run = 0;
+        let longest = 0;
+        for (const char of password) {
+          const code = char.codePointAt(0) ?? 0;
+          if (code >= 0xd800 && code <= 0xdfff) return NOT_WELL_FORMED;
+          run = joining.has(char) ? run + 1 : 0;
+          longest = Math.max(longest, run);
         }
-      ),
-      { numRuns: 500, seed: 0x5f15 }
-    );
-    expect([...seen].sort()).toEqual([
-      NOT_WELL_FORMED,
-      TOO_MANY_MARKS,
-      'derived',
-    ]);
+        return longest > 128 ? TOO_MANY_MARKS : 'derived';
+      };
+      const runs = fc
+        .tuple(
+          fc.constantFrom(
+            ...[FALLING, OTHER_MARKS, JOINING_LETTERS, VOWEL_SIGNS].flat()
+          ),
+          fc.constantFrom(1, 63, 64, 65, 127, 128, 129)
+        )
+        .map(([char, count]) => char.repeat(count));
+      // Two halves that meet make a valid pair.
+      const half = fc.constantFrom('\ud83d', '\udd10');
+      const other = fc.constantFrom(
+        ...['a', '\u00e9', ' ', '\u200d', '\u{1f510}', SYLLABLE],
+        // The neighbours of the letters that are counted.
+        ...['\u1112', '\u1160', '\u1176', '\u11a7', '\u11c3', '\u{16d69}']
+      );
+      const seen = new Set<string>();
+
+      fc.assert(
+        fc.property(
+          fc
+            .array(
+              fc.oneof(
+                { weight: 6, arbitrary: runs },
+                { weight: 4, arbitrary: other },
+                { weight: 1, arbitrary: half }
+              ),
+              { minLength: 1, maxLength: 6 }
+            )
+            .map(parts => parts.join('')),
+          password => {
+            const answer = answerTo(cm, password);
+            seen.add(answer);
+            expect(answer).toBe(expected(password));
+          }
+        ),
+        { numRuns: 500, seed: 0x5f15 }
+      );
+      expect([...seen].sort()).toEqual([
+        NOT_WELL_FORMED,
+        TOO_MANY_MARKS,
+        'derived',
+      ]);
+    });
   });
 
   it.each([

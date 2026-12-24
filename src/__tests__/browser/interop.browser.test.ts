@@ -744,6 +744,14 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
         `${'\u{1d165}'.repeat(129)}${PASSWORD}`,
         'PASSWORD_TOO_MANY_COMBINING_MARKS',
       ],
+      '129 letters that join the one before them': [
+        `${PASSWORD}${'\u{16d67}'.repeat(129)}`,
+        'PASSWORD_TOO_MANY_COMBINING_MARKS',
+      ],
+      '128 combining marks and a Hangul vowel': [
+        `${marks(128)}\u1161${PASSWORD}`,
+        'PASSWORD_TOO_MANY_COMBINING_MARKS',
+      ],
     } as const;
 
     it('refuses an ill-formed password and one with too many marks on all six methods, and at construction', async () => {
@@ -777,9 +785,11 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
       }
     });
 
-    it('accepts 128 marks in a row, a surrogate pair and both spellings of a letter', async () => {
-      const composed = `\u{1f510} caf\u00e9 ${marks(128)} ${PASSWORD}`;
-      const decomposed = composed.replace('\u00e9', 'e\u0301');
+    it('accepts 128 marks in a row, a surrogate pair, and both spellings of a letter and of Korean text', async () => {
+      const composed = `\u{1f510} caf\u00e9 ${marks(128)} ${'\ud55c'.repeat(100)} ${PASSWORD}`;
+      const decomposed = composed
+        .replace('\u00e9', 'e\u0301')
+        .replaceAll('\ud55c', '\u1112\u1161\u11ab');
       expect(decomposed).not.toBe(composed);
 
       const sealed = await cm.encryptText('either spelling', composed);

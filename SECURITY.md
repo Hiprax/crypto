@@ -111,10 +111,11 @@ treated as security incidents:
   blob that causes disproportionate CPU, memory, thread or event-loop
   consumption _before_ authentication is in scope, and is bounded by the
   wire-format caps together with the per-instance `decryptKdfLimits` budget.
-  The same is true of a password: normalising a long run of combining marks takes
-  quadratic time, so a password with more than 128 in a row is refused before that
-  (`PASSWORD_TOO_MANY_COMBINING_MARKS`), and the remaining work grows in proportion
-  to its length.
+  The same is true of a password: normalising a long run of combining marks, or of
+  letters that join the one before them, can take quadratic time, so a password with
+  more than 128 of these in a row is refused before that
+  (`PASSWORD_TOO_MANY_COMBINING_MARKS`; README "Passwords that are refused" names the
+  letters), and the remaining work grows in proportion to its length.
   This is distinct from the large-input exclusion below: the concern is
   amplification relative to input size, not cost proportional to it.
 - **Guessing amplification from the construction.** AES-GCM is not
@@ -526,7 +527,8 @@ needed; a way to do more with it than is described here is welcome.
   option name that is nearly right (`requireKeycommitment`) and ignores any other
   unknown name, among them one with two swapped letters or two typing errors, or
   `aad` with a wrong, missing or extra letter (the default context then stays in
-  force), and an argument that is not an object. `validatePath` refuses every path when
+  force), and an argument that is not an object (`null` throws a plain `TypeError`).
+  `validatePath` refuses every path when
   `allowedRoot` is present and is not a non-empty string. It does not notice a
   misspelled `allowedRoot`, or `undefined` in place of the whole options object, and
   then checks no containment. Write the options directly in the call: TypeScript then
@@ -542,6 +544,12 @@ needed; a way to do more with it than is described here is welcome.
   UTF-16 units of the string as it was passed in, while the key is derived from its
   NFC form, which can be shorter. This does not weaken a key; it only means that the
   number is not a measure of entropy.
+- **The list of letters that count towards the limit of 128 in a password is that of
+  Unicode 17.** Combining marks are counted as the runtime knows them, but the letters
+  that join the one before them are a fixed list. If a later Unicode version adds such
+  a letter, a long run of it can take quadratic time on a runtime that knows it,
+  until a release of this package counts it too. A maximum length for passwords bounds
+  that as well.
 - **`validatePath` with `allowedRoot: '/'`** refuses every path except `/` itself
   on POSIX systems. It fails closed.
 - **Some arguments have no upper limit**, because they are the caller's own:

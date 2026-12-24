@@ -296,14 +296,23 @@ function readOption<T extends object, K extends keyof T>(
 const LONE_SURROGATE = /\p{Surrogate}/u;
 
 /**
- * Matches more than 128 combining marks in a row.
+ * Matches more than 128 characters in a row that join the one before them.
  *
- * It looks for a run only where one starts, so each mark is read once or twice.
- * Without the first group it would try again at every mark, which takes longer on
- * runs of 128 than the normalisation this protects. A lookbehind would say the
- * same, but Safari before 16.4 has none.
+ * Every character in front of which normalising cannot split a string is one of
+ * these: a combining mark (many cost nothing, but counting them all is simple and
+ * safe), or one of 50 letters that compose with the character before them, namely
+ * the Hangul vowels U+1161 to U+1175, the Hangul final consonants U+11A8 to U+11C2,
+ * and the vowel signs U+16D67 and U+16D68 of Kirat Rai. This is the list of Unicode
+ * 17. A test compares it with the `normalize` of the runtime, because a later
+ * version can add letters. Both classes must name the same ones.
+ *
+ * It looks for a run only where one starts, so each character is read once or
+ * twice. Without the first group it would try again at every one, which takes
+ * longer on runs of 128 than the normalisation this protects. A lookbehind would
+ * say the same, but Safari before 16.4 has none.
  */
-const TOO_MANY_COMBINING_MARKS = /(?:^|\P{M})\p{M}{129}/u;
+const TOO_MANY_COMBINING_MARKS =
+  /(?:^|[^\p{M}\u1161-\u1175\u11A8-\u11C2\u{16D67}\u{16D68}])[\p{M}\u1161-\u1175\u11A8-\u11C2\u{16D67}\u{16D68}]{129}/u;
 
 /**
  * Refuse a password that must not reach `normalize('NFC')`. The whole check takes
@@ -311,8 +320,9 @@ const TOO_MANY_COMBINING_MARKS = /(?:^|\P{M})\p{M}{129}/u;
  *
  * - A lone surrogate has no UTF-8 form. Every encoder writes U+FFFD for it, so
  *   passwords that differ only there would derive the same key.
- * - Normalising sorts each run of combining marks, in time that grows with the
- *   square of the run and on the calling thread. 100 KB can take seconds.
+ * - Normalising sorts and composes each run of characters that join the one before
+ *   them, combining marks above all, on the calling thread and in time that can
+ *   grow with the square of the run. 100 KB can take seconds.
  *
  * A module function, because the constructor needs it before `this` is complete
  * and must not call a method that a subclass can replace.
@@ -335,9 +345,10 @@ function assertNormalizable(
   }
   if (TOO_MANY_COMBINING_MARKS.test(password)) {
     throw new CryptoError(
-      `${name} has more than 128 combining marks in a row, which can take very ` +
-        'long to normalise. For data sealed under such a password, see ' +
-        '"Passwords that are refused" in the README.',
+      `${name} has more than 128 characters in a row that join the one before ` +
+        'them, such as combining marks. Normalising them can take very long. For ' +
+        'data sealed under such a password, see "Passwords that are refused" in ' +
+        'the README.',
       CryptoErrorType.INVALID_INPUT,
       'PASSWORD_TOO_MANY_COMBINING_MARKS'
     );
@@ -545,8 +556,9 @@ function holdPassphrase(manager: object, passphrase: string | undefined): void {
  *
  * Non-string input or `null`/`undefined` returns `false`.
  *
- * `true` is an answer about strength only. A password with a lone surrogate or
- * more than 128 combining marks in a row is refused when a key is derived.
+ * `true` is an answer about strength only. A password with a lone surrogate, or
+ * with more than 128 combining marks or letters that join the one before them in a
+ * row, is refused when a key is derived.
  *
  * @param password - The password to validate.
  * @returns `true` iff the password meets either acceptance rule.
@@ -2838,7 +2850,8 @@ export abstract class CryptoCore {
    * @returns the password in NFC
    * @throws CryptoError `INVALID_INPUT` / `PASSWORD_NOT_WELL_FORMED` if it
    *   contains a lone surrogate, or `PASSWORD_TOO_MANY_COMBINING_MARKS` if it has
-   *   more than 128 combining marks in a row. The message never contains it.
+   *   more than 128 combining marks or letters that join the one before them in a
+   *   row. The message never contains it.
    */
   protected normalizePassword(password: string): string {
     assertNormalizable(password, 'Password');
@@ -2860,8 +2873,9 @@ export abstract class CryptoCore {
    * helper so the constructor can validate `defaultPassphrase` before
    * `this` is fully initialised.
    *
-   * `true` is an answer about strength only. A password with a lone surrogate or
-   * more than 128 combining marks in a row is refused when a key is derived.
+   * `true` is an answer about strength only. A password with a lone surrogate, or
+   * with more than 128 combining marks or letters that join the one before them in
+   * a row, is refused when a key is derived.
    *
    * @param password - Password to validate
    * @returns True if password meets either acceptance rule
@@ -3005,7 +3019,9 @@ export abstract class CryptoCore {
    *   surrogate in either comes back as U+FFFD, as in {@link encryptText}
    * @returns the v2 container bytes
    * @throws CryptoError on invalid input (`INVALID_DATA`), a missing/weak
-   *   password (`INVALID_PASSWORD` / `WEAK_PASSWORD`), invalid metadata types
+   *   password (`INVALID_PASSWORD` / `WEAK_PASSWORD`), one that is refused before
+   *   it is normalised (`PASSWORD_NOT_WELL_FORMED` /
+   *   `PASSWORD_TOO_MANY_COMBINING_MARKS`), invalid metadata types
    *   (`INVALID_CONTAINER_META`), oversized metadata/payload
    *   (`CONTAINER_METADATA_TOO_LARGE` / `CONTAINER_DATA_TOO_LARGE`), or an
    *   engine failure (`CONTAINER_ENCRYPTION_FAILED`).

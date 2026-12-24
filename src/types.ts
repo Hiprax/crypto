@@ -275,28 +275,27 @@ export interface CryptoManagerOptions {
    */
   skipPasswordValidation?: boolean;
   /**
-   * **Backward-compat shim for v1 ciphertexts produced by @hiprax/crypto
-   * v1.0.0.** Defaults to `false` (current and recommended behaviour).
+   * **Reads v1 ciphertexts that @hiprax/crypto v1.0.0 wrote.** Defaults to
+   * `false`, which is right for everything else.
    *
-   * Background: v1.0.0 introduced the v1 ciphertext format but did NOT bind
-   * the v1 header bytes to the AES-GCM Additional Authenticated Data
-   * (AAD). v1.1.0 (this release) closes that gap by including the
-   * on-disk header bytes verbatim in the AAD passed to
-   * `cipher.setAAD` / `decipher.setAAD`. The fix changes the AAD value
-   * used for v1 ciphertexts, so v1 ciphertexts produced by v1.0.0 will
-   * NOT decrypt under the new default.
+   * v1.0.0 did not bind the header of a v1 ciphertext to the AES-GCM
+   * authentication tag. Since v1.1.0 the header bytes are part of the Additional
+   * Authenticated Data (AAD), so data written by v1.0.0 does not open by default.
+   * With `true`, the AAD of v1 ciphertexts is `aad` alone, as in v1.0.0.
    *
-   * Set this option to `true` to opt back in to the v1.0.0 AAD format
-   * (just `aad`, no header bytes) so legacy ciphertexts continue to
-   * decrypt. v0 (legacy unversioned) ciphertexts are unaffected by this
-   * option — they always use `aad` only, since they have no header to
-   * bind. This option only affects v1 ciphertexts.
+   * **The option also applies when the manager encrypts.** While it is on, every
+   * v1 ciphertext this manager WRITES has an unauthenticated header too, and a
+   * manager without the option refuses it. The reverse holds as well: a manager
+   * with the option refuses v1 data written without it. No single manager opens
+   * both kinds, so changing the option on an existing manager makes the v1 data it
+   * has written unreadable to it.
    *
-   * Recommendation: leave this `false` for any new code. Use it only as a
-   * temporary migration aid — re-encrypt your data under v1.1.0+ to get
-   * the integrity-bound headers, then turn the flag back off. Documented
-   * regression-test name for callers wiring this in:
-   * `legacyHeaderAad: backward-compat decrypt of v1.0.0 ciphertexts`.
+   * So a migration needs two managers: one with the option that only decrypts,
+   * and one without it that encrypts. The README section "Migration: v1.0.0 →
+   * v1.1.0" shows the code. Do not encrypt with a manager that has it on.
+   *
+   * Only v1 ciphertexts are affected. A v0 ciphertext has no header to bind, and
+   * the header of a v3 ciphertext or a container is always authenticated.
    */
   legacyHeaderAad?: boolean;
   /**

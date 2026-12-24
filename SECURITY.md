@@ -518,7 +518,19 @@ needed; a way to do more with it than is described here is welcome.
 - **`legacyHeaderAad: true` leaves the header of v1 ciphertexts unauthenticated.**
   The reserved header bytes are not checked to be zero, and in this mode nothing
   else covers them: the header can be changed, and sometimes removed, and the
-  ciphertext still opens. The option exists only for data written by v1.0.0.
+  ciphertext still opens. This includes the v1 ciphertexts that a manager with the
+  option writes, and a manager without it refuses those. The option exists only to
+  read data written by v1.0.0. Decrypt with it, and encrypt again with a second
+  manager that does not have it.
+- **Not every mistake in the configuration is noticed.** The constructor refuses an
+  option name that is nearly right (`requireKeycommitment`) and ignores any other
+  unknown name, among them one with two swapped letters or two typing errors, or
+  `aad` with a wrong, missing or extra letter (the default context then stays in
+  force), and an argument that is not an object. `validatePath` refuses every path when
+  `allowedRoot` is present and is not a non-empty string. It does not notice a
+  misspelled `allowedRoot`, or `undefined` in place of the whole options object, and
+  then checks no containment. Write the options directly in the call: TypeScript then
+  reports these mistakes, and the object cannot be missing.
 - **Prototype pollution.** Options that exist only on `Object.prototype` are
   ignored, except in the `overrides` of `deriveKey` if you leave a field out. The
   `meta` object that `decryptContainer` returns is an ordinary object, so while

@@ -2,8 +2,33 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`getCommitmentPolicy()` on both managers** (`src/core.ts`, `README.md`, `src/__tests__/fail-closed-config.test.ts`). It
+  returns `{ keyCommitment, requireKeyCommitment }` as they are in force, so a start-up check can see whether a service
+  refuses ciphertexts without a commitment.
+- **New error code `UNKNOWN_OPTION`** (`src/core.ts`), type `INVALID_INPUT`: a constructor option is misspelled, see below.
+
 ### Changed
 
+- **Configuration that 1.10.0 accepted without effect is refused** (`src/core.ts`, `src/format-core.ts`, `src/utils.ts`,
+  `README.md`). No option turns this off.
+  - `new CryptoManager(options)`: an own key that equals an option name except for upper and lower case, `-` and `_`, or
+    that differs from an option name of five letters or more by one inserted, removed or replaced character, is refused
+    with `UNKNOWN_OPTION`. This also applies when the right name is there as well, for example when `process.env` with a
+    `MEMORY_COST` is spread into the options. All other unknown names are still ignored. A class may keep an option in a
+    field such as `_memoryCost` behind `get memoryCost()`.
+  - `decryptKdfLimits` and `resolveDecryptKdfLimits`: every own key that is not the name of a limit is refused with
+    `INVALID_DECRYPT_KDF_LIMITS`. If a class supplies the limits, only a field such as `_maxWork` behind `get maxWork()` is
+    let through; make any other field private (`#ceiling`).
+  - `assertKdfWithinDecryptLimits`: a table without a number for each of the seven limits, or header parameters of an
+    unknown `kind`, without a number for each cost, or with costs whose product is `NaN` (`Infinity` times `0`), are
+    refused with `INVALID_DECRYPT_KDF_LIMITS`. `Infinity` is still accepted as a ceiling. A `null` or missing argument gave a
+    plain `TypeError` before.
+  - `validatePath`: every path is invalid if `allowedRoot` is present and is not a non-empty string, `undefined` included,
+    or if the options are an array, a function or not an object. `paths.map(validatePath)` passes the index as options and is
+    refused too: write `paths.map(p => validatePath(p))`. As before, no containment is checked if `allowedRoot` is left
+    out, or if the options are left out or `undefined`.
 - **Some passwords, and an `aad` with a lone surrogate, are refused; 1.10.0 accepted them** (`src/core.ts`,
   `src/crypto-manager.ts`, `src/types.ts`, `README.md`). Every method that derives a key, `deriveKey` and `deriveKeySync`
   included, refuses a password with a lone surrogate (half of a UTF-16 pair) with the new code
@@ -22,6 +47,19 @@
 
 ### Security
 
+- **Several mistakes in the configuration that switched a protection off unnoticed are refused** (`src/core.ts`,
+  `src/format-core.ts`, `src/utils.ts`, `README.md`, `SECURITY.md`, `src/__tests__/fail-closed-config.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). `validatePath` with a root from an environment variable that is not set
+  checked no containment. A misspelled option was ignored, so a manager with `requireKeycommitment: true` still opened v1
+  ciphertexts. `assertKdfWithinDecryptLimits` let every header pass a limit that was missing or `NaN`. "Changed" lists what
+  is refused now. `README.md` and `SECURITY.md` name the mistakes that are still not noticed, for example two swapped
+  letters.
+- **The documentation of `legacyHeaderAad` now says that the option also applies when a manager encrypts** (`src/types.ts`,
+  `README.md`, `SECURITY.md`). What such a manager writes as v1 has an unauthenticated header, and a manager without the
+  option refuses it. The old text advised to encrypt the data again and then turn the option off; with one manager, the new
+  data stopped opening. Use two managers, as README "Migration: v1.0.0 → v1.1.0" shows. If you followed the old text,
+  open that data with a manager that has the option, and encrypt it again with another one that does not. The behaviour does
+  not change.
 - **A long run of combining marks in a password can no longer stop the process for seconds** (`src/core.ts`,
   `src/crypto-manager.ts`, `README.md`, `SECURITY.md`, `src/__tests__/password-gate.test.ts`,
   `src/__tests__/browser/interop.browser.test.ts`). Unicode normalisation takes quadratic time on such a run and works on

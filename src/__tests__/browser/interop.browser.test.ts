@@ -40,6 +40,9 @@
  *      a changed commitment is refused, and `requireKeyCommitment` keeps v1 out.
  *  10. The HMAC-SHA-256 of the web engine gives the published values in a real
  *      browser. The engine is not exported, so it is imported from its own file.
+ *  11. A misspelled option, an unknown limit and an incomplete table of limits are
+ *      refused, and `getCommitmentPolicy` shows what is on. The built files are what
+ *      is tested here; `fail-closed-config.test.ts` has all the cases.
  *
  * Unlike the Node suite, this one does NOT gate on Argon2id availability: the
  * browser IS the target runtime, so if hash-wasm cannot derive here that is a
@@ -65,6 +68,7 @@ import {
   base64urlToBytes,
   packHeader,
   parseHeader,
+  assertKdfWithinDecryptLimits,
   FORMAT_VERSION_COMMITTED,
   KDF_ID_ARGON2ID,
   DEFAULT_DECRYPT_KDF_LIMITS,
@@ -784,6 +788,59 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
       await expect(
         cm.decryptText(sealed, composed.replace('\u00e9', 'e'))
       ).rejects.toMatchObject({ code: 'DECRYPTION_FAILED' });
+    });
+  });
+
+  describe('mistakes in the configuration', () => {
+    const codeOf = (call: () => unknown): string => {
+      try {
+        call();
+      } catch (error) {
+        return error instanceof CryptoError ? error.code : String(error);
+      }
+      return 'accepted';
+    };
+
+    it('refuses a misspelled option and an unknown limit, and ignores other names', () => {
+      const made = (options: object): string =>
+        codeOf(() => new CryptoManager(options));
+      expect([
+        made({ keyCommitment: true, requireKeycommitment: true }),
+        made({ strict_encoding: true }),
+        made({ decryptKdfLimits: { maxMemorycost: 1 } }),
+        made({ logger: 'console', aud: 'service' }),
+        made({}),
+      ]).toEqual([
+        'UNKNOWN_OPTION',
+        'UNKNOWN_OPTION',
+        'INVALID_DECRYPT_KDF_LIMITS',
+        'accepted',
+        'accepted',
+      ]);
+    });
+
+    it('refuses an incomplete table of limits, and accepts the one of a manager', () => {
+      const manager = new CryptoManager({ keyCommitment: true });
+      const { params } = parseHeader(
+        packHeader(KDF_ID_ARGON2ID, {
+          kind: 'argon2id',
+          memoryCost: 64,
+          timeCost: 1,
+          parallelism: 1,
+        })
+      );
+      const limits = manager.getDecryptKdfLimits();
+      const partial = { ...limits, maxWork: undefined } as unknown;
+      expect([
+        codeOf(() => assertKdfWithinDecryptLimits(params, limits)),
+        codeOf(() =>
+          assertKdfWithinDecryptLimits(params, partial as typeof limits)
+        ),
+      ]).toEqual(['accepted', 'INVALID_DECRYPT_KDF_LIMITS']);
+      expect(manager.getCommitmentPolicy()).toEqual({
+        keyCommitment: true,
+        requireKeyCommitment: false,
+      });
     });
   });
 

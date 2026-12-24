@@ -28,6 +28,22 @@ function readOption<T extends object, K extends keyof T>(
 }
 
 /**
+ * Does `source` have `key`, as its own property or from any prototype but
+ * `Object.prototype`? {@link readOption} cannot tell a value of `undefined` from
+ * an option nobody set, and here the difference matters.
+ */
+function hasOption(source: object, key: string): boolean {
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    if (Object.hasOwn(holder, key)) {
+      return true;
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return false;
+}
+
+/**
  * A name that Windows gives to a device in every directory, alone or followed by
  * spaces and an extension. `\u00b9`, `\u00b2` and `\u00b3` are the superscript
  * digits, which Windows accepts in place of 1, 2 and 3.
@@ -146,6 +162,10 @@ export interface ValidatePathOptions {
    * rejected. Comparison is segment-aware so e.g. an `allowedRoot` of
    * `/etc/sec` does NOT match an input of `/etc/secret`.
    *
+   * To ask for no containment, leave the option out. If it is present and not a
+   * non-empty string, every path is refused, `undefined` included: a root taken
+   * from an environment variable that is not set must not switch the check off.
+   *
    * NOTE: This is a syntactic / resolved-string check. It does NOT
    * defend against symlink-based escapes — see the JSDoc on
    * {@link ValidationResult} for details.
@@ -182,6 +202,12 @@ export interface ValidatePathOptions {
  *   and catches within-drive cross-traversal that the literal-`..`
  *   check on its own cannot detect (because `path.normalize` collapses
  *   internal `..` cancel-outs to a clean path).
+ * - refuses every path if `options` is anything but an object or `undefined` (an
+ *   array or a function is refused too), or if its `allowedRoot` is present and is
+ *   not a non-empty string. A root that is `undefined`, `null` or `''` counts as
+ *   present, because a caller who names a root wants the check.
+ *   This also applies to `paths.map(validatePath)`, where `map` passes the index
+ *   as `options`: write `paths.map(p => validatePath(p))`.
  *
  * IMPORTANT: This function does NOT touch the filesystem. It cannot
  * detect or prevent traversal via filesystem **symlinks**. Callers
@@ -194,9 +220,8 @@ export interface ValidatePathOptions {
  * name out of a string somebody else chose, use {@link sanitizeFilename}.
  *
  * @param filePath - Path to validate
- * @param options - Optional validation options. If omitted the
- *                  function behaves identically to the legacy
- *                  single-argument call.
+ * @param options - Optional validation options. If omitted or `undefined`,
+ *                  or without an `allowedRoot`, no containment is checked.
  * @returns Validation result
  */
 export function validatePath(
@@ -292,13 +317,29 @@ export function validatePath(
     };
   }
 
+  if (options === undefined) {
+    return { isValid: true };
+  }
+  // A caller who passes something here asks for containment. What cannot be read
+  // is refused: read as "no containment", every path would be valid.
+  if (
+    typeof options !== 'object' ||
+    options === null ||
+    Array.isArray(options)
+  ) {
+    return {
+      isValid: false,
+      error: 'options must be an object such as { allowedRoot }',
+    };
+  }
+
   // If an allowedRoot was supplied, enforce resolved-prefix containment.
   // This catches within-drive cross-traversal (e.g. `C:\Users\..\Windows`
   // starting from an `allowedRoot` of `C:\Users`) which the literal-`..`
   // check on its own cannot detect because `path.normalize` collapses
   // internal `..` cancel-outs to a clean path.
-  const root = readOption(options ?? {}, 'allowedRoot');
-  if (root !== undefined) {
+  const root = readOption(options, 'allowedRoot');
+  if (root !== undefined || hasOption(options, 'allowedRoot')) {
     if (typeof root !== 'string' || root.length === 0) {
       return {
         isValid: false,

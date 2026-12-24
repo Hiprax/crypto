@@ -295,6 +295,29 @@ function readOption<T extends object, K extends keyof T>(
 }
 
 /**
+ * Is `key` the field in which a class keeps the option `name`? One of two
+ * identical private copies; the one in `core.ts` documents the rule.
+ */
+function isFieldBehindGetter(
+  source: object,
+  key: string,
+  name: string
+): boolean {
+  if (key.replaceAll('_', '') !== name || !key.includes(name)) {
+    return false;
+  }
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    const found = Object.getOwnPropertyDescriptor(holder, name);
+    if (found !== undefined) {
+      return Object.hasOwn(found, 'get') && found.get !== undefined;
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return false;
+}
+
+/**
  * Validate a caller-supplied {@link DecryptKdfLimits} and resolve every field
  * to a concrete number.
  *
@@ -328,7 +351,10 @@ function readOption<T extends object, K extends keyof T>(
  * satisfiability (done below).
  *
  * Each field of `limits` is read once, and a value inherited only from
- * `Object.prototype` counts as omitted.
+ * `Object.prototype` counts as omitted. An own key that is not the name of a limit
+ * is refused, because it would limit nothing while its author believes it does.
+ * The one exception is the field behind a getter of a class, `_maxWork` behind
+ * `get maxWork()`.
  *
  * @param limits - the caller's option value, or `undefined`; the only validated
  *   parameter
@@ -337,9 +363,9 @@ function readOption<T extends object, K extends keyof T>(
  * @param own - this instance's own resolved KDF costs (precondition, not
  *   validated)
  * @throws CryptoError `INVALID_INPUT` `'INVALID_DECRYPT_KDF_LIMITS'` for a
- *   non-object, a non-integer, a non-positive ceiling, a negative floor, or a
- *   floor above its own ceiling (an unsatisfiable policy, caught at
- *   construction rather than on first decrypt)
+ *   non-object, an unknown field, a non-integer, a non-positive ceiling, a
+ *   negative floor, or a floor above its own ceiling (an unsatisfiable policy,
+ *   caught at construction rather than on first decrypt)
  * @throws CryptoError `INVALID_INPUT` `'DECRYPT_KDF_LIMIT_TOO_LARGE'` for a
  *   ceiling above the corresponding wire-format cap, which could never bind
  */
@@ -359,6 +385,20 @@ export function resolveDecryptKdfLimits(
         CryptoErrorType.INVALID_INPUT,
         'INVALID_DECRYPT_KDF_LIMITS'
       );
+    }
+    const names = Object.keys(LIMIT_FORMAT_CEILING);
+    for (const key of Object.keys(limits)) {
+      if (
+        !Object.hasOwn(LIMIT_FORMAT_CEILING, key) &&
+        !names.some(name => isFieldBehindGetter(limits, key, name))
+      ) {
+        throw new CryptoError(
+          `decryptKdfLimits has an unknown field ${JSON.stringify(key)}, which ` +
+            `would limit nothing. The fields are: ${names.join(', ')}.`,
+          CryptoErrorType.INVALID_INPUT,
+          'INVALID_DECRYPT_KDF_LIMITS'
+        );
+      }
     }
   }
 
@@ -485,6 +525,41 @@ export function resolveDecryptKdfLimits(
   return resolved;
 }
 
+/** The error for an argument of {@link assertKdfWithinDecryptLimits} it cannot use. */
+function unusableLimitCheck(detail: string): CryptoError {
+  return new CryptoError(
+    `assertKdfWithinDecryptLimits cannot compare its arguments: ${detail}. ` +
+      'Pass the `params` of a parsed header and the complete table that ' +
+      '`getDecryptKdfLimits()` returns.',
+    CryptoErrorType.INVALID_INPUT,
+    'INVALID_DECRYPT_KDF_LIMITS'
+  );
+}
+
+/**
+ * Read `fields` of `source`, each exactly once, and refuse anything but a number.
+ * Every comparison with `undefined` or `NaN` is false, so a limit that is missing
+ * would accept every header. `Infinity` is a number, and means "no ceiling".
+ *
+ * The result has no prototype: an accessor planted on `Object.prototype` would
+ * otherwise take the assignment and answer the read.
+ */
+function readNumbers<K extends string>(
+  source: Readonly<Record<K, number>>,
+  fields: readonly K[],
+  argument: string
+): Readonly<Record<K, number>> {
+  const numbers = Object.create(null) as Record<K, number>;
+  for (const field of fields) {
+    const value: unknown = readOption(source, field);
+    if (typeof value !== 'number' || Number.isNaN(value)) {
+      throw unusableLimitCheck(`${argument}.${field} is not a number`);
+    }
+    numbers[field] = value;
+  }
+  return numbers;
+}
+
 /**
  * Throw unless a header's KDF parameters fall inside `limits`.
  *
@@ -498,10 +573,17 @@ export function resolveDecryptKdfLimits(
  * limit, because five ceilings can refuse the same ciphertext and an operator
  * who raises one only to be stopped by another needs to know which.
  *
- * This is a policy check, not an input validator: `params` is a
- * PRECONDITION of the caller and must already have come from `parseHeader` or
- * the v2 container parser, both of which have applied the wire-format caps and
- * the RFC 9106 floor.
+ * Both arguments must be usable: a table with all seven limits, and `params` of a
+ * known `kind` with a number for each cost. Anything else is refused with
+ * `INVALID_DECRYPT_KDF_LIMITS`, whatever the two code arguments say, because a
+ * comparison with a missing value or `NaN` is always false, so that limit would
+ * refuse nothing. The same goes for costs whose product is `NaN` (`Infinity` times
+ * `0`). Each field is read once, and one that only `Object.prototype` carries
+ * counts as missing.
+ *
+ * It is still a policy check and does not repeat what `parseHeader` and the v2
+ * container parser have done: that a cost is an integer, positive, within the
+ * wire-format caps and above the RFC 9106 floor is not checked here.
  *
  * @param params - KDF parameters decoded from an untrusted header
  * @param limits - the resolved per-instance budget
@@ -511,6 +593,8 @@ export function resolveDecryptKdfLimits(
  * @param belowCode - `CryptoError` code for a header under an opt-in floor;
  *   defaults to `'KDF_COST_BELOW_DECRYPT_MINIMUM'`
  * @throws CryptoError `INVALID_INPUT` when a parameter is outside the budget
+ * @throws CryptoError `INVALID_INPUT` `'INVALID_DECRYPT_KDF_LIMITS'` when an
+ *   argument is unusable, as described above
  */
 export function assertKdfWithinDecryptLimits(
   params: KdfHeaderParams,
@@ -530,39 +614,59 @@ export function assertKdfWithinDecryptLimits(
     );
   };
 
-  if (params.kind === 'argon2id') {
-    const { memoryCost, timeCost, parallelism } = params;
-    if (memoryCost > limits.maxMemoryCost) {
+  for (const [argument, value] of Object.entries({ params, limits })) {
+    if (typeof value !== 'object' || value === null) {
+      throw unusableLimitCheck(`${argument} is not an object`);
+    }
+  }
+  const budget = readNumbers(
+    limits,
+    [...CEILING_FIELDS, ...FLOOR_FIELDS],
+    'limits'
+  );
+  const kind: unknown = readOption(params, 'kind');
+
+  if (kind === 'argon2id') {
+    const { memoryCost, timeCost, parallelism } = readNumbers(
+      params as Argon2idHeaderParams,
+      ['memoryCost', 'timeCost', 'parallelism'],
+      'params'
+    );
+    if (memoryCost > budget.maxMemoryCost) {
       refuse(
-        `memoryCost ${memoryCost} KiB exceeds maxMemoryCost ${limits.maxMemoryCost} KiB`,
+        `memoryCost ${memoryCost} KiB exceeds maxMemoryCost ${budget.maxMemoryCost} KiB`,
         exceedsCode
       );
     }
-    if (timeCost > limits.maxTimeCost) {
+    if (timeCost > budget.maxTimeCost) {
       refuse(
-        `timeCost ${timeCost} exceeds maxTimeCost ${limits.maxTimeCost}`,
+        `timeCost ${timeCost} exceeds maxTimeCost ${budget.maxTimeCost}`,
         exceedsCode
       );
     }
-    if (parallelism > limits.maxParallelism) {
+    if (parallelism > budget.maxParallelism) {
       refuse(
-        `parallelism ${parallelism} exceeds maxParallelism ${limits.maxParallelism}`,
+        `parallelism ${parallelism} exceeds maxParallelism ${budget.maxParallelism}`,
         exceedsCode
       );
     }
     const work = memoryCost * timeCost;
-    if (work > limits.maxWork) {
+    // `Infinity * 0`: each cost is a number, but no limit could stop the product.
+    if (Number.isNaN(work)) {
+      throw unusableLimitCheck('params.memoryCost x params.timeCost is NaN');
+    }
+    if (work > budget.maxWork) {
       refuse(
         `work (memoryCost x timeCost) ${work} KiB-passes exceeds maxWork ` +
-          `${limits.maxWork} KiB-passes`,
+          `${budget.maxWork} KiB-passes`,
         exceedsCode
       );
     }
-    if (limits.minWork > 0 && work < limits.minWork) {
+    if (budget.minWork > 0 && work < budget.minWork) {
       throw new CryptoError(
         `This ciphertext's header asks for LESS key-derivation work than this ` +
           `manager accepts: work (memoryCost x timeCost) ${work} KiB-passes is ` +
-          `below minWork ${limits.minWork} KiB-passes. A deliberately cheap ` +
+          `below minWork ${budget.minWork} KiB-passes. A deliberately cheap ` +
           'ciphertext removes the KDF cost that rate-limits guessing against a ' +
           'held passphrase. Lower `decryptKdfLimits.minWork` if this ciphertext ' +
           'is trusted.',
@@ -573,22 +677,29 @@ export function assertKdfWithinDecryptLimits(
     return;
   }
 
-  const { iterations } = params;
-  if (iterations > limits.maxPbkdf2Iterations) {
+  if (kind !== 'pbkdf2-sha256') {
+    throw unusableLimitCheck('params.kind is not a known key derivation');
+  }
+  const { iterations } = readNumbers(
+    params as Pbkdf2HeaderParams,
+    ['iterations'],
+    'params'
+  );
+  if (iterations > budget.maxPbkdf2Iterations) {
     refuse(
       `PBKDF2 iterations ${iterations} exceeds maxPbkdf2Iterations ` +
-        `${limits.maxPbkdf2Iterations}`,
+        `${budget.maxPbkdf2Iterations}`,
       exceedsCode
     );
   }
   if (
-    limits.minPbkdf2Iterations > 0 &&
-    iterations < limits.minPbkdf2Iterations
+    budget.minPbkdf2Iterations > 0 &&
+    iterations < budget.minPbkdf2Iterations
   ) {
     throw new CryptoError(
       `This ciphertext's header asks for LESS key-derivation work than this ` +
         `manager accepts: PBKDF2 iterations ${iterations} is below ` +
-        `minPbkdf2Iterations ${limits.minPbkdf2Iterations}. Lower ` +
+        `minPbkdf2Iterations ${budget.minPbkdf2Iterations}. Lower ` +
         '`decryptKdfLimits.minPbkdf2Iterations` if this ciphertext is trusted.',
       CryptoErrorType.INVALID_INPUT,
       belowCode

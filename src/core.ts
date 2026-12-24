@@ -344,6 +344,114 @@ function assertNormalizable(
   }
 }
 
+/**
+ * The name of every constructor option. The type makes a missing one, and one
+ * that does not exist, a compile error.
+ */
+const OPTION_NAMES: Readonly<
+  Record<keyof Required<CryptoManagerOptions>, true>
+> = Object.freeze({
+  memoryCost: true,
+  timeCost: true,
+  parallelism: true,
+  aad: true,
+  defaultPassphrase: true,
+  legacyMode: true,
+  pbkdf2Iterations: true,
+  legacyPbkdf2Iterations: true,
+  skipPasswordValidation: true,
+  legacyHeaderAad: true,
+  strictEncoding: true,
+  keyCommitment: true,
+  requireKeyCommitment: true,
+  decryptKdfLimits: true,
+});
+
+/** Option names shorter than this, such as `aad`, have unrelated neighbours. */
+const MIN_LENGTH_FOR_ONE_EDIT = 5;
+
+/** `name` without the differences between `legacyMode` and `LEGACY_MODE`. */
+function foldName(name: string): string {
+  return name.toLowerCase().replace(/[-_]/g, '');
+}
+
+/** Do the two differ by at most one inserted, removed or replaced character? */
+function isWithinOneEdit(a: string, b: string): boolean {
+  if (Math.abs(a.length - b.length) > 1) {
+    return false;
+  }
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) {
+    start++;
+  }
+  // What is left when the common start and the common end are taken away.
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  return endA - start <= 1 && endB - start <= 1;
+}
+
+/**
+ * Is `key` the field in which a class keeps the option `name`? That is the same
+ * name with underscores before or after it, while the option itself comes from a
+ * getter: `_memoryCost` behind `get memoryCost()`. The getter is looked up, not
+ * called, because every option is read once. A plain value under the name does
+ * not count: a typing mistake over inherited defaults must stay one.
+ *
+ * `format-core.ts` holds the same function, for the reason {@link readOption}
+ * gives. Keep the two identical.
+ */
+function isFieldBehindGetter(
+  source: object,
+  key: string,
+  name: string
+): boolean {
+  if (key.replaceAll('_', '') !== name || !key.includes(name)) {
+    return false;
+  }
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    const found = Object.getOwnPropertyDescriptor(holder, name);
+    if (found !== undefined) {
+      return Object.hasOwn(found, 'get') && found.get !== undefined;
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return false;
+}
+
+/**
+ * Refuse an own key that is nearly the name of an option. Nothing else notices
+ * `requireKeycommitment`: the manager would work, without the protection.
+ *
+ * Any other unknown name is ignored, because 1.x callers pass objects that carry
+ * settings of their own. Values are not read, and the message names only the keys.
+ */
+function assertOptionNames(supplied: CryptoManagerOptions): void {
+  for (const key of Object.keys(supplied)) {
+    if (Object.hasOwn(OPTION_NAMES, key)) {
+      continue;
+    }
+    const folded = foldName(key);
+    const meant = Object.keys(OPTION_NAMES).find(
+      name =>
+        folded === foldName(name) ||
+        (name.length >= MIN_LENGTH_FOR_ONE_EDIT && isWithinOneEdit(key, name))
+    );
+    if (meant !== undefined && !isFieldBehindGetter(supplied, key, meant)) {
+      throw new CryptoError(
+        `Unknown option ${JSON.stringify(key)}. Did you mean "${meant}"? An ` +
+          'option under a wrong name would have no effect.',
+        CryptoErrorType.INVALID_INPUT,
+        'UNKNOWN_OPTION'
+      );
+    }
+  }
+}
+
 /** Every constructor option, always present as an OWN key. */
 type ManagerOptionsSnapshot = {
   readonly [K in keyof Required<CryptoManagerOptions>]:
@@ -991,7 +1099,8 @@ export abstract class CryptoCore {
   protected readonly legacyPbkdf2Iterations: number;
   /**
    * When true, AES-GCM AAD for v1 ciphertexts uses just `this.aad` (the
-   * v1.0.0 behaviour). Default false — the AAD includes the on-disk v1
+   * v1.0.0 behaviour), when this manager encrypts as well as when it
+   * decrypts. Default false — the AAD includes the on-disk v1
    * header bytes, so any tampering with the header (including the
    * reserved-byte regions) flips the GCM tag and decryption fails.
    */
@@ -1027,7 +1136,8 @@ export abstract class CryptoCore {
   /**
    * @param suppliedOptions - user-supplied manager options (validated here).
    *   Read once into a snapshot; a value inherited only from
-   *   `Object.prototype` is ignored.
+   *   `Object.prototype` is ignored. An own key that nearly matches the name of
+   *   an option is refused with `UNKNOWN_OPTION`.
    * @param engine - the runtime cryptographic engine.
    * @param defaultProfile - the runtime's default Argon2id cost profile,
    *   used when the corresponding `options` field is omitted (Node injects
@@ -1048,7 +1158,8 @@ export abstract class CryptoCore {
       decryptKdfLimits: ResolvedDecryptKdfLimits;
     }
   ) {
-    // The only read of the caller's object. Everything below uses the snapshot.
+    assertOptionNames(suppliedOptions);
+    // The only read of the caller's values. Everything below uses the snapshot.
     const options = snapshotOptions(suppliedOptions);
 
     this.engine = engine;
@@ -1308,7 +1419,8 @@ export abstract class CryptoCore {
     // Callers needing to decrypt legacy v1.0.0 ciphertexts can opt back in
     // to the bound-aad-only format via `legacyHeaderAad: true`. Note this
     // affects v1 ciphertexts only — v0 ciphertexts always use `this.aad`
-    // alone (they have no header to bind).
+    // alone (they have no header to bind) — and that it affects the v1
+    // ciphertexts this manager writes, not only those it reads.
     this.legacyHeaderAad = options.legacyHeaderAad === true;
 
     // Refused rather than read as "off": a caller who passes `'true'` asked for
@@ -1520,6 +1632,23 @@ export abstract class CryptoCore {
    */
   public getDecryptKdfLimits(): ResolvedDecryptKdfLimits {
     return { ...this.decryptKdfLimits };
+  }
+
+  /**
+   * Get the two key-commitment options in force on this instance, for example to
+   * check at start-up that a service refuses ciphertexts without a commitment.
+   *
+   * Returns a new object each time, so changing it does not change the manager.
+   * Containers and the low-level `decryptData` apply neither option.
+   */
+  public getCommitmentPolicy(): {
+    keyCommitment: boolean;
+    requireKeyCommitment: boolean;
+  } {
+    return {
+      keyCommitment: this.keyCommitment,
+      requireKeyCommitment: this.requireKeyCommitment,
+    };
   }
 
   /**

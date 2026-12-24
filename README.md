@@ -362,15 +362,25 @@ const crypto = new CryptoManager(options?: CryptoManagerOptions);
 - `legacyPbkdf2Iterations` (number): PBKDF2 iteration count assumed when decrypting **legacy v0** sync ciphertexts (those produced before the versioned ciphertext format and which carry no embedded iteration count). Default: 100000 — the value baked into every v0 sync ciphertext produced by versions of this library prior to 0.11.0. Override only if you have legacy data that was produced with a non-default iteration count. Has no effect on v1 and v3 ciphertexts.
 - `skipPasswordValidation` (boolean): When `true`, the constructor skips strength validation of `defaultPassphrase` only (default: `false`). This does **not** disable encryption-time password validation, and does **not** disable Unicode NFC normalisation or the refusal of [certain passwords](#passwords-that-are-refused) — use it solely to construct a manager for decrypting legacy data whose password predates the current strength rules. See [Password Requirements](#password-requirements).
 - `decryptKdfLimits` (object): Ceilings — and optional floors — on the KDF cost this manager will honour from a **ciphertext's own header** when decrypting. A ciphertext carries the Argon2id/PBKDF2 parameters that produced it, and those bytes are not authenticated until after a key has been derived, so they control how much work an attacker can make you do before you can reject their input. Defaults to a generous but bounded budget (Node: `maxMemoryCost: 2 ** 19` = 512 MiB, `maxTimeCost: 10`, `maxParallelism: 16`, `maxWork: 2 ** 22` KiB-passes, `maxPbkdf2Iterations: 2_000_000`; the browser build is tighter still at `2 ** 18` / `2 ** 20`). Each omitted ceiling widens to _this instance's own_ cost, so a manager can always decrypt its own output, unless you set a ceiling below that cost or a floor above it. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext).
-- `legacyHeaderAad` (boolean): Backward-compat shim for v1 ciphertexts produced by **v1.0.0** (default: `false`). When `true`, v1 ciphertext AAD reverts to the v1.0.0 format (just `aad`, header bytes not bound) so v1.0.0-produced ciphertexts still decrypt; the default `false` binds the header bytes into the AAD. Affects v1 ciphertexts only (v0 always uses `aad` alone). Leave `false` for new code; use only as a temporary migration aid. See [Migration: v1.0.0 → v1.1.0](#migration-v100--v110).
+- `legacyHeaderAad` (boolean): Backward-compat shim for v1 ciphertexts produced by **v1.0.0** (default: `false`). When `true`, v1 ciphertext AAD reverts to the v1.0.0 format (just `aad`, header bytes not bound) so v1.0.0-produced ciphertexts still decrypt; the default `false` binds the header bytes into the AAD. Affects v1 ciphertexts only (v0 always uses `aad` alone). **It also applies when the manager encrypts:** what it writes as v1 has an unauthenticated header too, and a manager without the option refuses it. The reverse holds as well: a manager with the option refuses v1 data written without it. So migrate with two managers, one with the option that only decrypts and one without it that encrypts. See [Migration: v1.0.0 → v1.1.0](#migration-v100--v110).
 - `strictEncoding` (boolean): When `true`, `decryptText` and `decryptTextSync` accept only the exact string that encrypting produced, and refuse any other form of it with `INVALID_BASE64URL` before deriving a key (default: `false`). Set it if your application recognises a ciphertext by its string, for example in a list of used tokens. See [One ciphertext, many strings](#one-ciphertext-many-strings).
 - `keyCommitment` (boolean): When `true`, the text, bytes and file methods, async and synchronous, write the key-committing format v3 instead of v1 (default: `false`). Such a ciphertext is 32 bytes longer and opens under one password only. Containers are not affected. See [Key-committing format (v3)](#key-committing-format-v3).
 - `requireKeyCommitment` (boolean): When `true`, the methods that decrypt text, bytes and files, async and synchronous, open only v3 and refuse everything else before deriving a key, normally with `KEY_COMMITMENT_REQUIRED` (default: `false`). Needs `keyCommitment: true`. **`decryptContainer` and the low-level `decryptData` do not apply it.** See [Key-committing format (v3)](#key-committing-format-v3).
 
 **The constructor checks the options, so a misconfiguration fails at construction rather than at first use.** Each rejection is a `CryptoError` with a specific `code`. Two options are not checked: `legacyHeaderAad` and `skipPasswordValidation` are on only if they are exactly `true`, and any other value, such as the string `'true'`, counts as off. An empty `defaultPassphrase` counts as not set, for example one from an empty environment variable, and with `skipPasswordValidation: true` neither the strength nor the type of the passphrase is checked. In these two cases you notice an empty value, or one that is not a string, only when a call needs it, with `INVALID_PASSWORD`. Pass an object or nothing: `new CryptoManager(null)` throws a plain `TypeError`.
 
+**A misspelled option name is refused with `UNKNOWN_OPTION`**, because the option would have no effect and nothing else would say so: a manager made with `{ keyCommitment: true, requireKeycommitment: true }` would still open v1 ciphertexts. Two kinds of mistake are noticed in the object's own keys:
+
+- another spelling of an option name, with other upper and lower case, `-` or `_`: `strictencoding`, `LEGACY_MODE`;
+- one character inserted, removed or replaced in an option name of five letters or more: `memoryCosts`.
+
+This also holds if the right name is there as well, for example when you spread `process.env` with a `MEMORY_COST` into the options. The message names the key and the option, never the value. Only one such key is let through: the field in which a class keeps an option behind a getter, named like the option with underscores before or after it (`_memoryCost` behind `get memoryCost()`).
+
+**Every other unknown name is ignored**, so the object may carry settings of your own. That also means some mistakes stay unnoticed: two swapped letters, two typing errors in one name, any wrong, missing or extra letter in the short name `aad` (with `aadd` the default context stays in force, and nothing separates your applications), or an argument that is not an object, such as `new CryptoManager('strict')`. TypeScript reports all of these if you write the options directly in the call. At start-up you can compare `getParameters()` (the Argon2id costs), `getLegacyMode()`, `getDecryptKdfLimits()`, `getCommitmentPolicy()` and `hasDefaultPassphrase()` with what you meant. The other six options have no such method: `aad`, `strictEncoding`, `legacyHeaderAad`, `skipPasswordValidation`, `pbkdf2Iterations` and `legacyPbkdf2Iterations`.
+
 | Rejected value                                                                                                                                                                                                                                                                                                 | `code`                                                                    | `type`             |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------ |
+| an own key that is nearly the name of an option (see above)                                                                                                                                                                                                                                                    | `UNKNOWN_OPTION`                                                          | `INVALID_INPUT`    |
 | `memoryCost` not a positive integer / above `2 ** 22` / below `8 * parallelism`                                                                                                                                                                                                                                | `INVALID_MEMORY_COST` / `MEMORY_COST_TOO_LARGE` / `MEMORY_COST_TOO_SMALL` | `INVALID_INPUT`    |
 | `timeCost` not a positive integer / above `100`                                                                                                                                                                                                                                                                | `INVALID_TIME_COST` / `TIME_COST_TOO_LARGE`                               | `INVALID_INPUT`    |
 | `parallelism` not a positive integer / above `64`                                                                                                                                                                                                                                                              | `INVALID_PARALLELISM` / `PARALLELISM_TOO_LARGE`                           | `INVALID_INPUT`    |
@@ -383,6 +393,7 @@ const crypto = new CryptoManager(options?: CryptoManagerOptions);
 | `requireKeyCommitment: true` without `keyCommitment: true`                                                                                                                                                                                                                                                     | `INVALID_KEY_COMMITMENT_OPTIONS`                                          | `INVALID_INPUT`    |
 | `defaultPassphrase` not empty and too weak, or not a string (unless `skipPasswordValidation: true`)                                                                                                                                                                                                            | `WEAK_PASSWORD`                                                           | `INVALID_PASSWORD` |
 | `defaultPassphrase` with a lone surrogate / with more than 128 combining marks in a row, also with `skipPasswordValidation: true`                                                                                                                                                                              | `PASSWORD_NOT_WELL_FORMED` / `PASSWORD_TOO_MANY_COMBINING_MARKS`          | `INVALID_INPUT`    |
+| a field in `decryptKdfLimits` that is not the name of a limit                                                                                                                                                                                                                                                  | `INVALID_DECRYPT_KDF_LIMITS`                                              | `INVALID_INPUT`    |
 | `decryptKdfLimits` not a plain object / a ceiling that is not a positive integer / a floor that is negative / a floor above the largest value its ceilings can actually reach (`min(maxWork, maxMemoryCost × maxTimeCost)`, so an unsatisfiable policy is caught at construction rather than on first decrypt) | `INVALID_DECRYPT_KDF_LIMITS`                                              | `INVALID_INPUT`    |
 | any `decryptKdfLimits` field — ceiling **or** floor — above the corresponding wire-format cap (no header could carry such a value, so the limit could never bind)                                                                                                                                              | `DECRYPT_KDF_LIMIT_TOO_LARGE`                                             | `INVALID_INPUT`    |
 
@@ -731,6 +742,16 @@ const mode = crypto.getLegacyMode();
 // Returns: 'auto' | 'strict' | 'reject'
 ```
 
+##### `getCommitmentPolicy(): { keyCommitment: boolean; requireKeyCommitment: boolean }`
+
+Returns whether the two [key-commitment](#key-committing-format-v3) options are on. Use it to check at start-up that a service which decrypts input from strangers refuses ciphertexts without a commitment. The object is a copy, so changing it does not change the manager. Containers and the low-level `decryptData` apply neither option, whatever it says.
+
+```typescript
+if (!crypto.getCommitmentPolicy().requireKeyCommitment) {
+  throw new Error('this manager would open v1 ciphertexts');
+}
+```
+
 ##### `inspectHeader(input: string | Uint8Array): ParsedHeader | null`
 
 Parses the header of a v1 or v3 ciphertext **without decrypting**. Returns a `ParsedHeader` (`{ version, kdfId, params, headerLen }`), whose `version` is `1` or `3`, or `null` when the input lacks the magic bytes (i.e. a legacy v0 ciphertext). Accepts either a base64url string (text-format output) or a `Uint8Array` (file contents — a Node `Buffer` is a `Uint8Array`, so `Buffer` inputs keep working). String inputs are validated as well-formed base64url **before** decoding and throw `CryptoError` with code `INVALID_BASE64URL` on malformed input — so an invalid string fails fast instead of being mistaken for a v0 ciphertext; byte inputs are read as-is. An empty string, or an argument that is neither a string nor a `Uint8Array`, throws code `INVALID_INPUT` instead. A buffer that begins with the magic but is otherwise malformed throws a specific parser `CryptoError` (e.g. `TRUNCATED_HEADER`, `UNSUPPORTED_KDF`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`). See the worked example under [Ciphertext Format (v1)](#ciphertext-format-v1).
@@ -830,6 +851,13 @@ const pathValidation = validatePath('path/to/output.txt');
 // symlink-based escapes ("Input Validation" below shows how to add that).
 // On POSIX, `allowedRoot: '/'` does not mean "anywhere": it refuses every path
 // except `/` itself. Leave `allowedRoot` out if every path is allowed.
+// If it is there and is not a non-empty string, every path is refused, so a root
+// from an environment variable that is not set (`process.env.UPLOAD_DIR`) does not
+// switch the check off. The same goes for options that are an array or not an
+// object, `null` included. That covers `paths.map(validatePath)`, where `map`
+// passes the index as options: write `paths.map(p => validatePath(p))`.
+// `undefined` in place of the options counts as no options, so no containment is
+// checked.
 const inProject = validatePath('/home/user/project/data/file.txt', {
   allowedRoot: '/home/user/project',
 });
@@ -1051,7 +1079,7 @@ node -e "import('@hiprax/crypto').then(m => console.log(Object.keys(m).sort().jo
 
 ## 🌐 Isomorphic API & Browser Support
 
-`@hiprax/crypto` runs the **same code, over the same wire format, in Node and the browser.** The in-memory async API — `encryptBytes` / `decryptBytes` / `encryptText` / `decryptText` / `encryptContainer` / `decryptContainer` / `inspectHeader` / `validatePassword` / `getParameters` / `getSecurityLevel` — lives in a runtime-agnostic core and is available in both builds. The runtime-specific primitives (CSPRNG, Argon2id, AES-256-GCM, SHA-256) are the only thing that differs: Node uses `node:crypto` plus one of its [three Argon2id providers](#argon2-providers-native-node-built-in-wasm), the browser uses Web Crypto (SubtleCrypto) + WebAssembly Argon2id (`hash-wasm`). There is **exactly one ciphertext format** — a blob produced in one runtime decrypts in the other.
+`@hiprax/crypto` runs the **same code, over the same wire format, in Node and the browser.** The in-memory async API — `encryptBytes` / `decryptBytes` / `encryptText` / `decryptText` / `encryptContainer` / `decryptContainer` / `inspectHeader` / `validatePassword` / `getParameters` / `getSecurityLevel` / `getCommitmentPolicy` — lives in a runtime-agnostic core and is available in both builds. The runtime-specific primitives (CSPRNG, Argon2id, AES-256-GCM, SHA-256) are the only thing that differs: Node uses `node:crypto` plus one of its [three Argon2id providers](#argon2-providers-native-node-built-in-wasm), the browser uses Web Crypto (SubtleCrypto) + WebAssembly Argon2id (`hash-wasm`). There is **exactly one ciphertext format** — a blob produced in one runtime decrypts in the other.
 
 ### Isomorphic in-memory API
 
@@ -1413,7 +1441,8 @@ const v101Ciphertext = await cmNew.encryptText(plaintext, password);
 
 // Option B: keep using legacyHeaderAad: true at decrypt time.
 // Note this opts back in to the v1.0.0 vulnerability where reserved
-// bytes are silently mutable. Recommend Option A.
+// bytes are silently mutable. Recommend Option A. Never encrypt with this manager:
+// what it writes has the same flaw, and a manager without the option refuses it.
 const cmCompat = new CryptoManager({ legacyHeaderAad: true });
 const plaintext = await cmCompat.decryptText(v100Ciphertext, password);
 ```
@@ -1587,6 +1616,7 @@ await cm.decryptText(v1Ciphertext, 'MyP@ssw0rd123!'); // throws KEY_COMMITMENT_R
 - **`keyCommitment` alone does not protect a service.** It decides what you write. An attacker can still send v1, and a manager without `requireKeyCommitment` opens it. A service that decrypts input from strangers needs both.
 - **Both options cover every method for text, bytes and files, async and synchronous.** They do not cover [containers](#-container-mode-v2-envelope), which have a format of their own, or the low-level `encryptData` / `decryptData`. Do not pass untrusted input to `decryptContainer` or `decryptData` in the belief that `requireKeyCommitment` covers it.
 - **Every manager of this version opens v3**, with or without the options. Version 1.9.1 and older ones cannot. In the default `'auto'` mode they report `DECRYPTION_FAILED`, and their file methods `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED`; in `'strict'` and `'reject'` modes all of them report `UNSUPPORTED_VERSION`. Upgrade every reader before you turn `keyCommitment` on.
+- **Check that it is on.** `getCommitmentPolicy()` returns both options as the manager applies them.
 - **Before you turn `requireKeyCommitment` on**, open the v0 and v1 data you still hold with a manager without it, and encrypt it again.
 - **A wrong password and data changed behind the header give the same error**, with the code `DECRYPTION_FAILED` and no `cause`. This holds for files too, where v1 gives `FILE_DECRYPTION_FAILED` or `SYNC_FILE_DECRYPTION_FAILED`; an error in reading or writing a v3 file keeps its own code and `cause`. A changed header or a shortened ciphertext can give another code, whatever the password. The time can differ, more so for a large ciphertext, because after a wrong password nothing is decrypted. A `progress` callback can also tell the two apart: `decryptFile` and `decryptFileSync` never call it for a v3 file after a wrong password, but do call it when only the ciphertext or the tag was changed.
 - **In the synchronous methods some passwords are the same key**, in every format. PBKDF2 uses HMAC, which pads a short password with zero bytes and hashes one longer than 64 bytes. So a password with a NUL character added at the end opens what the password itself opens, up to 64 bytes in all. This gives an attacker no further guesses worth having.
@@ -1742,8 +1772,12 @@ not have to set the option: the defaults below are already applied.
 with `memoryCost: 2 ** 21` carries a `maxMemoryCost` of `2 ** 21`, so **a manager
 can always decrypt its own output**, unless you set a ceiling below its own cost
 or a floor above it. A ceiling you set explicitly is used exactly as given and
-never widened. Read the effective budget with `getDecryptKdfLimits()`; the exported
-`DEFAULT_DECRYPT_KDF_LIMITS` is the default _table_, not your instance's budget.
+never widened. A field that is not in the table above is refused with
+`INVALID_DECRYPT_KDF_LIMITS`, since a misspelled limit would limit nothing. Only the
+field in which a class keeps a limit behind a getter is let through (`_maxWork`
+behind `get maxWork()`). Read the effective budget with `getDecryptKdfLimits()`;
+the exported `DEFAULT_DECRYPT_KDF_LIMITS` is the default _table_, not your
+instance's budget.
 
 **Why `maxWork` exists alongside the per-axis caps.** Argon2id's cost is
 approximately `memoryCost × timeCost`, so capping only each axis bounds the
@@ -1878,6 +1912,13 @@ if (version === FORMAT_VERSION || version === FORMAT_VERSION_COMMITTED) {
   // Legacy v0, a version no method decrypts, or not ours at all.
 }
 ```
+
+`assertKdfWithinDecryptLimits` needs both arguments complete: the `params` of a
+parsed header, and a table with all seven limits, as `getDecryptKdfLimits()`
+returns it. If a value is missing or not a number, `NaN` included, or if `kind` is
+unknown, it throws `INVALID_DECRYPT_KDF_LIMITS`: a comparison with a missing value or
+`NaN` is always false, so that limit would refuse nothing. `Infinity` is accepted as
+a ceiling.
 
 If you do not need to triage, just call the decrypt method: it applies the budget
 itself, before deriving anything.
@@ -2244,6 +2285,7 @@ async function decryptInside(
 - **Use a directory that no other user can write to** (mode `0700`), and decrypt into it. Someone else who can write there can put a link in place between the check and the call, and on Windows a link that is already at the target can be followed.
 - **The directory of the target must exist.** `realpath` fails if it does not, so the call never creates one in the wrong place.
 - **`validatePath` is strict about characters.** It refuses `<>:"|?*` on every platform, although POSIX allows them in a name. It accepts invisible and bidirectional characters, because they change only how a path looks, not where it leads.
+- **A root that cannot be used refuses every path.** That covers `undefined`, `null`, `''` and anything else that is not a non-empty string, as well as options that are an array, a function or not an object. Two easy mistakes are not noticed, and then no containment is checked at all: a misspelled name, as in `{ allowdRoot: root }`, and `undefined` in place of the whole object, such as a `config.pathOptions` that nobody set. So write the object in the call, `validatePath(path, { allowedRoot: root })`: TypeScript then reports a misspelled name, and the object is always there.
 - **If you only need a file name**, not a path, pass it through `sanitizeFilename` and join it to your directory, as for [the file name in a container](#the-sender-chooses-the-file-name-and-the-mime-type).
 
 ## 🔮 Post-Quantum Security
@@ -2653,14 +2695,14 @@ try {
 - `MEMORY_ERROR`: Memory-related errors
 - `VALIDATION_ERROR`: Validation failures
 
-**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **93** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
+**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **94** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
 
 Two consequences worth knowing when writing handlers:
 
 - **A code is not pinned to one type.** `INVALID_HEADER_PARAM` is `INVALID_INPUT` when `packHeader` rejects an out-of-width value and `DECRYPTION_FAILED` when `parseHeader` rejects a non-positive parameter; `UNSUPPORTED_KDF` and `UNSUPPORTED_VERSION` split the same way. Matching on `code` alone is correct in both.
 - **A key-derivation failure is re-typed on decrypt paths.** `KEY_DERIVATION_FAILED` / `SYNC_KEY_DERIVATION_FAILED` carry `ENCRYPTION_FAILED` when raised by a direct `deriveKey` / `deriveKeySync` call (a derivation is neither direction), and are re-typed to `DECRYPTION_FAILED` when they surface inside a decrypt. The `code` is preserved either way.
 
-Notable codes beyond the format/parser codes above: `UNSUPPORTED_IN_BROWSER` (type `INVALID_INPUT`) — a Node-only method was called on the [browser build](#-isomorphic-api--browser-support); `ARGON2_NOT_AVAILABLE` (type `MEMORY_ERROR`) — no Argon2id provider is available (in Node, run on 24.7.0+ for the built-in, or install native build tools or `hash-wasm` — see [Argon2 providers](#argon2-providers-native-node-built-in-wasm); in the browser, install `hash-wasm`); `DATA_TOO_LARGE_FOR_GCM` (type `INVALID_INPUT`) — see below; `PASSWORD_NOT_WELL_FORMED` and `PASSWORD_TOO_MANY_COMBINING_MARKS` (type `INVALID_INPUT`) — see [Passwords that are refused](#passwords-that-are-refused); `INPUT_FILE_NOT_FOUND`, `INPUT_FILE_NOT_REGULAR` and `INPUT_FILE_CHANGED` (type `FILE_ERROR`) — a file method cannot use its input, see [Input files](#input-files); and the [container-mode codes](#container-error-codes) such as `CONTAINER_INTEGRITY_FAILED`.
+Notable codes beyond the format/parser codes above: `UNSUPPORTED_IN_BROWSER` (type `INVALID_INPUT`) — a Node-only method was called on the [browser build](#-isomorphic-api--browser-support); `ARGON2_NOT_AVAILABLE` (type `MEMORY_ERROR`) — no Argon2id provider is available (in Node, run on 24.7.0+ for the built-in, or install native build tools or `hash-wasm` — see [Argon2 providers](#argon2-providers-native-node-built-in-wasm); in the browser, install `hash-wasm`); `DATA_TOO_LARGE_FOR_GCM` (type `INVALID_INPUT`) — see below; `PASSWORD_NOT_WELL_FORMED` and `PASSWORD_TOO_MANY_COMBINING_MARKS` (type `INVALID_INPUT`) — see [Passwords that are refused](#passwords-that-are-refused); `UNKNOWN_OPTION` (type `INVALID_INPUT`) — an option name is misspelled, see [Constructor](#constructor); `INPUT_FILE_NOT_FOUND`, `INPUT_FILE_NOT_REGULAR` and `INPUT_FILE_CHANGED` (type `FILE_ERROR`) — a file method cannot use its input, see [Input files](#input-files); and the [container-mode codes](#container-error-codes) such as `CONTAINER_INTEGRITY_FAILED`.
 
 ### The original error (`cause`)
 

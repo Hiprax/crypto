@@ -201,7 +201,7 @@ just through the normal channel:
   can be in that state silently; `getArgon2Provider()` reports which provider
   answered so a service can refuse to start on the blocking one.
 - **Vulnerabilities in transitive dev dependencies.** Issues in `jest`,
-  `eslint`, `rimraf`, `typescript` etc. that only affect the development
+  `eslint`, `typescript` etc. that only affect the development
   toolchain and not the published package are tracked through GitHub Issues
   and `npm audit`. If a transitive dep ends up shipped in `dist/`, it
   becomes in scope.
@@ -577,6 +577,14 @@ never runs beside the identity that can publish.
 - **Provenance is mandatory.** `npm publish` runs with `--provenance` and fails
   if the attestation cannot be produced. You can check the registry signatures
   and attestations of what you installed with `npm audit signatures`.
+- **The second build installs five packages and no other.** `rebuild-check`
+  takes only what compiling needs from `package-lock.json`: `typescript`,
+  `@types/node`, `undici-types`, `argon2` and `hash-wasm`, each with its version
+  and hash. It checks that `node_modules` holds nothing else and calls the
+  compiler by its path. Any other package in the lockfile can still alter the
+  first build, for example by claiming the command `tsc` or `node`, but not the
+  second one. If that changes the tarball, the comparison fails. This is new
+  after version 1.10.0.
 - **Every action in this workflow is pinned to a commit SHA**, and only first-party `actions/*`
   are used. The CI and CodeQL workflows are pinned in the same way. The one stored
   secret they use, the Codecov upload token, is held by a job that installs no
@@ -586,9 +594,12 @@ never runs beside the identity that can publish.
 
 **What this does not cover.** The Codecov action in CI downloads its
 command-line tool on every run and checks its signature; the pin does not cover
-that tool. The TypeScript compiler runs in both builds, so a
-compromised `typescript` would alter both in the same way and the comparison
-would not notice. GitHub's runners, GitHub's own actions and the npm registry
+that tool. The comparison of the two builds cannot notice what is the same in
+both: a compromise of one of the five packages named above, of npm or Node.js,
+of GitHub's runner image or of a pinned action, or a harmful change in the
+tagged source itself, its lockfile included. Nor does it show that the tests
+really passed, only that the tarball is what the source gives. GitHub's runners,
+GitHub's own actions and the npm registry
 are trusted. The browser tests in CI take Chromium from the GitHub Actions cache
 if it is there, and do not verify that copy again; that job can only read the
 repository, and no release job uses the cache. The steps below

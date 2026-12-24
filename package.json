@@ -34,7 +34,7 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "clean": "rimraf dist",
+    "clean": "node -e \"fs.rmSync('dist', { recursive: true, force: true, maxRetries: 10 })\"",
     "prebuild": "npm run clean",
     "test": "cross-env NODE_OPTIONS=--experimental-vm-modules jest",
     "test:coverage": "cross-env NODE_OPTIONS=--experimental-vm-modules jest --coverage",
@@ -99,7 +99,6 @@
     "playwright": "^1.65.2",
     "prettier": "^3.10.3",
     "publint": "^0.3.24",
-    "rimraf": "^6.1.3",
     "tinybench": "^6.2.0",
     "ts-jest": "^29.4.12",
     "ts-node": "^10.9.2",

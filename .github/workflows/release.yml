@@ -131,9 +131,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Detects a tarball that was altered inside `build` by an install script or
-  # by code that ran during the tests. The compiler is the one dependency that
-  # runs in both jobs, so a compromised `typescript` is not detected here.
+  # Detects a tarball that was altered inside `build`: by an install script, by
+  # code that ran during the tests, or by a package that claims the command
+  # `tsc` or `node`. Not detected, because it is the same in both jobs: a
+  # compromise of one of the five packages installed below, of npm or Node.js,
+  # of the runner image or of a pinned action, and whatever is in the tagged
+  # source itself, its lockfile included.
   rebuild-check:
     name: Rebuild and compare
     needs: build
@@ -154,11 +157,73 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
-      # `--no` makes npx fail rather than download a package called `tsc`.
+      # Every installed package can claim the command `tsc` or `node`: npm puts
+      # `node_modules/.bin` in front of the PATH. Such a package would alter this
+      # build in the same way as the other one. And with npm 10 a package can
+      # change another one while they are installed, in spite of
+      # `--ignore-scripts`. So npm gets a lockfile with only the five packages
+      # that compiling needs, and never downloads any other. For each one the
+      # step keeps only the version, the hash and the address, and the address
+      # must be the package's own place in the npm registry.
+      - name: Reduce the lockfile to what the compiler needs
+        run: |
+          mkdir "$RUNNER_TEMP/install"
+          node -e '
+            const { packages } = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            const root = { name: "compiler", version: "0.0.0", dependencies: {} };
+            const kept = { "": root };
+            for (const name of ["typescript", "undici-types", "argon2", "hash-wasm", "@types/node"]) {
+              const { version, resolved, integrity } = packages["node_modules/" + name] ?? {};
+              const archive = name.split("/").pop() + "-" + version + ".tgz";
+              const address = "https://registry.npmjs.org/" + name + "/-/" + archive;
+              if (!integrity || !/^[\w.+-]+$/.test(version) || resolved !== address) {
+                console.log("::error::package-lock.json must take " + name + " from its own place in the npm registry.");
+                process.exit(1);
+              }
+              root.dependencies[name] = version;
+              kept["node_modules/" + name] = { version, resolved, integrity };
+            }
+            process.chdir(process.argv[1]);
+            fs.writeFileSync("package.json", JSON.stringify(root));
+            fs.writeFileSync("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: kept }));
+          ' "$RUNNER_TEMP/install"
+
+      # The five are moved out of the tree npm installed, nothing else may be in
+      # `node_modules`, and the compiler is called by its path. `.bin/tsc` is for
+      # the npm of Node 22, which runs the `prepare` script while it packs, in
+      # spite of `--ignore-scripts`.
       - name: Rebuild the tarball without install scripts
         run: |
-          npm ci --ignore-scripts
-          npx --no -- tsc
+          npm ci --ignore-scripts --prefix "$RUNNER_TEMP/install"
+          mkdir -p node_modules/@types node_modules/.bin
+          for name in typescript undici-types argon2 hash-wasm @types/node; do
+            mv "$RUNNER_TEMP/install/node_modules/$name" "node_modules/$name"
+          done
+          ln -s ../typescript/bin/tsc node_modules/.bin/tsc
+          # What lies directly in these three directories, and every
+          # `node_modules` further down, each with its type.
+          expected="$(printf '%s\n' \
+            'd node_modules/.bin' \
+            'd node_modules/@types' \
+            'd node_modules/@types/node' \
+            'd node_modules/argon2' \
+            'd node_modules/hash-wasm' \
+            'd node_modules/typescript' \
+            'd node_modules/undici-types' \
+            'l node_modules/.bin/tsc')"
+          found="$(
+            {
+              find node_modules -mindepth 1 -maxdepth 1 -printf '%y %p\n'
+              find node_modules/.bin node_modules/@types -mindepth 1 -maxdepth 1 -printf '%y %p\n'
+              find node_modules -mindepth 2 -name node_modules -printf '%y %p\n'
+            } | LC_ALL=C sort
+          )"
+          if [ "$found" != "$expected" ]; then
+            echo "::error::node_modules must hold the five packages that compiling needs, and nothing else. Found:"
+            echo "$found"
+            exit 1
+          fi
+          node node_modules/typescript/bin/tsc
           mkdir rebuilt
           npm pack --ignore-scripts --pack-destination rebuilt
 

@@ -42,6 +42,13 @@
   declarations are the same. Code that reads the property on purpose still gets it: `README.md` names the exceptions. A
   copy made with a spread or `Object.assign` no longer carries the passphrase, and assigning another one to a sealed or
   frozen manager now always throws a `TypeError`.
+- **The rebuild that every release is compared with no longer installs the whole development toolchain**
+  (`.github/workflows/release.yml`, `package.json`, `package-lock.json`, `SECURITY.md`, `README.md`,
+  `src/__tests__/workflow-hardening.test.ts`). A development package that claimed the command `tsc` or `node` could have
+  altered both builds in the same way, and the comparison would still have passed. The rebuild now installs only the
+  five packages that compiling needs, checks that nothing else is there and calls the compiler by its path. Version
+  1.10.0 rebuilt in this way is identical to the published package. `npm run clean` no longer needs `rimraf`, which is removed from the
+  development dependencies. `SECURITY.md` "Release integrity" lists what the comparison still cannot notice.
 
 ## [1.10.0] - 2026-12-22
 

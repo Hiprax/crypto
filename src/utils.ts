@@ -864,6 +864,31 @@ const TRANSIENT_ERROR_CODES: ReadonlySet<unknown> = new Set([
 ]);
 
 /**
+ * Codes of the file methods that say a second call would do harm: the output may
+ * be half written, or it is complete and only the temp file is left.
+ */
+const NEVER_RETRY_CODES: ReadonlySet<unknown> = new Set([
+  'OUTPUT_COPY_INCOMPLETE',
+  'TEMP_FILE_NOT_REMOVED',
+]);
+
+/**
+ * Whether `error` carries one of the {@link NEVER_RETRY_CODES}. Such an error is
+ * marked as well (see `progress-mark.ts`), but one from a second copy of this
+ * package is unknown to the marks of this copy, and is no instance of its
+ * `CryptoError` either. Any error can get here, also one that cannot be read.
+ */
+function hasNeverRetryCode(error: Error): boolean {
+  try {
+    return NEVER_RETRY_CODES.has(
+      readOption(error as Error & { code?: unknown }, 'code')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Default retry policy used by {@link retryWithBackoff} when the
  * caller does not supply an explicit `shouldRetry` predicate.
  *
@@ -876,9 +901,10 @@ const TRANSIENT_ERROR_CODES: ReadonlySet<unknown> = new Set([
  * could use.
  *
  * An error that is not a `CryptoError` says nothing about its reason, usually
- * comes from the caller's own code, and is retried. The exception, what a
- * progress callback threw, is decided in {@link retryWithBackoff}, because this
- * function does not get to see a thrown value that is not an `Error`.
+ * comes from the caller's own code, and is retried. There are two exceptions: the
+ * codes of {@link hasNeverRetryCode}, and what a progress callback threw. That is
+ * decided in {@link retryWithBackoff}, because this function does not get to see
+ * a thrown value that is not an `Error`.
  *
  * Only the direct cause counts. `cause` and `code` are read like options, so a
  * polluted `Object.prototype` cannot make every failure look transient.
@@ -888,6 +914,9 @@ const TRANSIENT_ERROR_CODES: ReadonlySet<unknown> = new Set([
  *          `false` if `retryWithBackoff` should give up immediately.
  */
 function defaultShouldRetry(error: Error): boolean {
+  if (hasNeverRetryCode(error)) {
+    return false;
+  }
   if (!(error instanceof CryptoError)) {
     return true;
   }
@@ -977,6 +1006,9 @@ function toError(thrown: unknown): Error {
  * `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT`, and
  * `ARGON2_NOT_AVAILABLE`. Every other one, such as a wrong password, damaged
  * data, a refused setting or a full disk, is re-thrown at once.
+ *
+ * Never repeated by default, whatever the `cause`: `OUTPUT_COPY_INCOMPLETE` and
+ * `TEMP_FILE_NOT_REMOVED`, because the output may already have been written to.
  *
  * **A cancelled call is not repeated.** If the progress callback of a file method
  * cancelled it, the loop ends, and what the file method failed with is re-thrown

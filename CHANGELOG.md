@@ -12,6 +12,12 @@
   method is not a function, see below.
 - **New error code `OUTPUT_FILE_NOT_REGULAR`** (`src/crypto-manager.ts`), type `FILE_ERROR`: there is a named pipe, a socket
   or a device at the output path of a file method, see below.
+- **`leftoverPath` on `CryptoError`** (`src/types.ts`, `src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/output-cleanup.test.ts`): the path of a temp file that is still there after a file method failed, because it
+  could not be deleted or, with `OUTPUT_COPY_INCOMPLETE`, was kept on purpose; see below. It is not enumerable, so
+  `JSON.stringify` leaves it out, and it is absent if nothing was left.
+- **New error codes `OUTPUT_COPY_INCOMPLETE` and `TEMP_FILE_NOT_REMOVED`** (`src/crypto-manager.ts`), type `FILE_ERROR`, only
+  on Windows: see below. By default `retryWithBackoff` repeats neither (`src/utils.ts`).
 
 ### Changed
 
@@ -72,6 +78,19 @@
 
 ### Fixed
 
+- **On Windows, a copy that fails halfway no longer costs the only complete version of the data** (`src/crypto-manager.ts`,
+  `README.md`, `SECURITY.md`, `src/__tests__/output-cleanup.test.ts`). If the output cannot be replaced by a rename, the file
+  methods copy the data. When that copy failed after it had changed the output, for example on a full disk, the temp file
+  was deleted all the same, and for a file encrypted or decrypted in place nothing complete was left. The temp file is now
+  kept, and the call fails with `OUTPUT_COPY_INCOMPLETE`, which names it. If the output is seen to be
+  unchanged, everything is as before.
+- **On Windows, a file method no longer reports success while its temp file is still there** (`src/crypto-manager.ts`,
+  `README.md`, `SECURITY.md`, `src/__tests__/output-cleanup.test.ts`). If the temp file could not be deleted after a complete
+  copy, nothing was said, and after decrypting it held the plaintext. The methods now try twice and empty the file if
+  possible. If it is still there, they fail with `TEMP_FILE_NOT_REMOVED`, whose message says that the output is complete.
+- **An output name of 235 to 255 bytes works** (`src/crypto-manager.ts`, `README.md`,
+  `src/__tests__/output-cleanup.test.ts`). The name of the temp file was longer than most file systems allow, so all four
+  file methods failed, with `ENAMETOOLONG` as the cause. It now takes over only as much of the output name as fits.
 - **The file methods work again under Node's permission model** (`src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
   `src/__tests__/output-target.test.ts`). In 1.10.0 all four failed with `ERR_ACCESS_DENIED` when Node was started with
   `--permission`, whatever was granted, because Node refuses `fsync` and `fchmod` there. The temp file is now opened with
@@ -91,6 +110,15 @@
 
 ### Security
 
+- **README and SECURITY.md no longer advise to delete every temp file that a killed process left** (`README.md`,
+  `SECURITY.md`). On Windows it can be the only complete version of the data, if the process was killed while the temp file
+  was being copied to the output.
+- **A temp file that cannot be deleted no longer stays behind in silence with decrypted data in it**
+  (`src/crypto-manager.ts`, `src/types.ts`, `README.md`, `SECURITY.md`, `src/__tests__/output-cleanup.test.ts`). If a file
+  method failed and the folder had lost its write permission meanwhile, the temp file stayed as it was, unverified
+  plaintext included, and nothing said so. It is now emptied if possible, and the error names it in `leftoverPath`; code and
+  message do not change. A v3 file that fails to authenticate and what a progress callback threw are left without the
+  path. The file is emptied only if device and inode are those of the file that the call created.
 - **A file that is decrypted in place no longer gets the permissions of the encrypted file** (`src/crypto-manager.ts`,
   `README.md`, `SECURITY.md`, `src/__tests__/output-target.test.ts`). If the output path was the input itself, also through a
   hard link, the decrypted file took over the permissions of the ciphertext, often `0644`, so other users of the machine

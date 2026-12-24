@@ -491,12 +491,28 @@ This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
   tag is checked when decrypting, the temp file is flushed to the disk, and then
   it is renamed. The directory is not flushed, so after a power failure either the
   old or the new file can be there.
+- **A temp file that cannot be deleted is not passed over in silence.** It is
+  emptied if possible, and the error names it in `leftoverPath`. Before it is
+  emptied, it is opened again without following a symbolic link, and its device and
+  inode are compared with those of the file the call created, so that no other file
+  is emptied. Deleting goes by the name only, which is one more reason why the
+  directory has to be yours. Two kinds of error do not name the file: a v3 file that
+  fails to authenticate, because that would tell that the password was right, and
+  what the caller's own `progress` callback threw.
 - **Windows differs.** It has no such permission bits, so access depends on the
-  folder. If the rename fails there, the data is copied to `outputPath` instead. A
-  crash or a full disk during that copy can leave the output incomplete, and the
-  copy follows a symbolic link at `outputPath`.
+  folder. If the rename fails there, the data is copied to `outputPath` instead. The
+  copy follows a symbolic link at `outputPath`. If the process is killed during the
+  copy, the output can be incomplete or missing, and the temp file is the only
+  complete version.
+  The copy is not flushed to the disk, so a power failure soon after it can damage
+  the output when the temp file is already gone. If the copy itself fails after it has
+  changed the output, the temp file is the only complete version of the data and is
+  kept (`OUTPUT_COPY_INCOMPLETE`). When decrypting, it holds authenticated plaintext.
+  If the copy is complete and the temp file cannot be deleted, the call fails with
+  `TEMP_FILE_NOT_REMOVED`.
 - **The directory has to be yours.** Someone else who can write to it can replace
-  files in it, also between two steps of a call.
+  files in it, also between two steps of a call. Nobody else may be able to rename a
+  directory above it either, because they could put another in its place.
 - **Node's permission model** (`--permission`) allows neither `fsync` nor a change of
   permissions on an open file. The temp file is then written with `O_SYNC` (not on
   Windows) and has its final permissions from the start: `0600` for every decrypted
@@ -513,12 +529,22 @@ This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
 These are known and documented. A report that only repeats one of them is not
 needed; a way to do more with it than is described here is welcome.
 
-- **A killed process can leave a temp file** (`<output>.<random>.tmp`) next to the
-  output. After a decrypt it holds plaintext that may not have been
-  authenticated. On POSIX systems it is `0600` until then; once authenticated, it
-  can already have the permissions of the file it was about to replace. Delete it,
-  and do not use it. Keeping unauthenticated data off the disk needs a format that
-  authenticates a file in parts, which this library does not have.
+- **A killed process can leave a temp file** (`<output>.<random>.tmp`, with a very
+  long output name shortened) next to the output. After a decrypt it holds plaintext
+  that may not have been authenticated. On POSIX systems it is `0600` until then;
+  once authenticated, it can already have the permissions of the file it was about to
+  replace. Delete it, and do not use it. The exception is Windows: if the process was
+  killed while it copied the temp file to the output, the output is incomplete or
+  missing and the temp file is the only complete version, so keep it until you have a
+  complete output. If the output was the input itself, or a link to it, look at the
+  output first. Only if it holds neither the old data nor the complete new data is
+  the temp file your data. Never move it over an output that is intact: if the
+  process was killed before the copy, the temp file is the incomplete one.
+  A call that fails deletes its temp file, except with `OUTPUT_COPY_INCOMPLETE` (see
+  above). If deleting is impossible, it empties the file, but not if the file has been
+  moved, may not be written to, or is on a file system without inode numbers. Keeping
+  unauthenticated data off the disk needs a format that authenticates a file in
+  parts, which this library does not have.
 - **Error messages are for logs.** `message` can contain input and output paths,
   the configured KDF budget, the text of system errors and, with
   `ARGON2_NOT_AVAILABLE`, what went wrong with each Argon2id provider. `cause` can

@@ -463,9 +463,11 @@ export interface RetryConfig {
    * the `code` `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or
    * `ETIMEDOUT`, or when its own `code` is `ARGON2_NOT_AVAILABLE`; every
    * error that is not a `CryptoError` is retried, except after a cancel by
-   * a progress callback. A predicate replaces that policy completely:
-   * `() => true` retries everything, a wrong password and a cancelled call
-   * included.
+   * a progress callback. Never retried, whatever the `cause`, is an error with
+   * the code `OUTPUT_COPY_INCOMPLETE` or `TEMP_FILE_NOT_REMOVED`, because the
+   * output may already have been written to. A predicate replaces that policy
+   * completely: `() => true` retries everything, a wrong password, a cancelled
+   * call and these two codes included.
    *
    * It may return a promise, which is waited for. If the predicate itself throws
    * or rejects, that error ends the loop and goes to the caller.
@@ -607,6 +609,22 @@ export enum CryptoErrorType {
 export class CryptoError extends Error {
   public readonly type: CryptoErrorType;
   public readonly code: string;
+
+  /**
+   * Set by the file methods of the Node build if their temporary file is left
+   * behind: its path, relative if the output path was. Usually it could not be
+   * deleted, or somebody has moved it away from there, and it has been emptied if
+   * that was possible. But with the code `OUTPUT_COPY_INCOMPLETE` it was kept on
+   * purpose and is the only complete copy of the data, so do not delete it before
+   * you have used it.
+   *
+   * Absent in every other case, and never set on a v3 authentication failure or
+   * on what your own progress callback threw. Not enumerable, so `JSON.stringify`
+   * leaves it out. README "Output files" has the details.
+   */
+  // `declare`, because a real field would put an enumerable `undefined` on every
+  // error.
+  declare public readonly leftoverPath?: string;
 
   constructor(
     message: string,

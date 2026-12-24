@@ -937,8 +937,6 @@ interface EncryptMethod {
   /** Options of the manager, besides the costs. */
   readonly options?: object;
   readonly run: (cm: NodeManager) => Promise<unknown>;
-  /** Inputs of `update()`, by position, that belong to the caller. */
-  readonly callerInputs: readonly number[];
   readonly inputCount: number;
 }
 
@@ -947,14 +945,12 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
     name: 'encryptText',
     provider: 'native',
     run: cm => cm.encryptText(PLAINTEXT, PASSWORD),
-    callerInputs: [],
     inputCount: 1,
   },
   {
     name: 'encryptBytes',
     provider: 'native',
     run: cm => cm.encryptBytes(PLAINTEXT_BYTES, PASSWORD),
-    callerInputs: [0],
     inputCount: 1,
   },
   {
@@ -962,7 +958,6 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
     provider: 'native',
     options: V3,
     run: cm => cm.encryptText(PLAINTEXT, PASSWORD),
-    callerInputs: [],
     inputCount: 1,
   },
   {
@@ -970,7 +965,6 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
     provider: 'native',
     options: V3,
     run: cm => cm.encryptBytes(PLAINTEXT_BYTES, PASSWORD),
-    callerInputs: [0],
     inputCount: 1,
   },
   {
@@ -978,15 +972,13 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
     provider: 'native',
     run: cm =>
       cm.encryptContainer(PLAINTEXT_BYTES, PASSWORD, { filename: FILENAME }),
-    // The data key, the metadata block, then the caller's payload.
-    callerInputs: [2],
+    // The data key, the metadata block, then the payload.
     inputCount: 3,
   },
   {
     name: 'encryptTextSync',
     provider: null,
     run: async cm => cm.encryptTextSync(PLAINTEXT, PASSWORD),
-    callerInputs: [],
     inputCount: 1,
   },
   {
@@ -994,7 +986,6 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
     provider: null,
     options: V3,
     run: async cm => cm.encryptTextSync(PLAINTEXT, PASSWORD),
-    callerInputs: [],
     inputCount: 1,
   },
   {
@@ -1002,7 +993,6 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
     provider: null,
     run: async cm =>
       cm.encryptFileSync(newFile(FILE_BYTES), newPath(), PASSWORD),
-    callerInputs: [],
     inputCount: 2,
   },
   {
@@ -1011,7 +1001,6 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
     options: V3,
     run: async cm =>
       cm.encryptFileSync(newFile(FILE_BYTES), newPath(), PASSWORD),
-    callerInputs: [],
     inputCount: 2,
   },
 ];
@@ -1019,7 +1008,7 @@ const ENCRYPT_METHODS: readonly EncryptMethod[] = [
 describe('an encrypt that returns', () => {
   it.each(ENCRYPT_METHODS)(
     '$name leaves no key and no copy of the plaintext behind',
-    async ({ provider, options, run, callerInputs, inputCount }) => {
+    async ({ provider, options, run, inputCount }) => {
       const cm = newManager(options);
       installSpies();
 
@@ -1029,13 +1018,13 @@ describe('an encrypt that returns', () => {
 
       expect(kdfOutputs).toHaveLength(1);
       expect(inputs).toHaveLength(inputCount);
-      expect(notZero(kdfOutputs, keys)).toEqual([]);
-      expect(
-        notZero(inputs.filter((_seen, i) => !callerInputs.includes(i)))
-      ).toEqual([]);
-      expect(
-        changed(inputs.filter((_seen, i) => callerInputs.includes(i)))
-      ).toEqual([]);
+      for (const seen of inputs) {
+        expect(isZero(seen.held)).toBe(false);
+      }
+      expect(notZero(kdfOutputs, keys, inputs)).toEqual([]);
+      // Nothing the caller owns is given to a cipher, so nothing of it is cleared.
+      expect(inputs.map(seen => seen.buffer)).not.toContain(PLAINTEXT_BYTES);
+      expect(PLAINTEXT_BYTES.toString('utf8')).toBe(PLAINTEXT);
     }
   );
 });
@@ -1081,10 +1070,13 @@ describe('an encryptContainer that fails after the key derivation', () => {
         call > 1 ? true : undefined
       );
 
-      expect(notZero(kdfOutputs, keys, inputs.slice(0, 2))).toEqual([]);
-      // The payload belongs to the caller.
-      expect(payload?.buffer).toBe(call > 2 ? PLAINTEXT_BYTES : undefined);
-      expect(PLAINTEXT_BYTES.equals(Buffer.from(PLAINTEXT, 'utf8'))).toBe(true);
+      // The payload is a copy too: the caller's own array is not touched.
+      expect(payload?.held.toString('utf8')).toBe(
+        call > 2 ? PLAINTEXT : undefined
+      );
+      expect(payload?.buffer).not.toBe(PLAINTEXT_BYTES);
+      expect(notZero(kdfOutputs, keys, inputs)).toEqual([]);
+      expect(PLAINTEXT_BYTES.toString('utf8')).toBe(PLAINTEXT);
     }
   );
 });

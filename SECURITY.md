@@ -764,6 +764,17 @@ callers can make informed decisions:
   Part of it is on the JavaScript heap: both packages copy the password into
   byte arrays that they do not clear, and `hash-wasm` leaves working data
   there from which the derived key can be computed.
+- **The password in the memory that small Buffers share (Node, asynchronous
+  methods).** The library hands the password to the Argon2id provider as a
+  string, and all three providers (the `argon2` package, Node's own
+  `crypto.argon2` and `hash-wasm`) encode it with Node's `Buffer`. The `argon2`
+  package would copy bytes in the same way. A short password then lies in a
+  block of memory that Node shares between small Buffers, until that whole block
+  is released. Code that holds any Buffer from the block can
+  read all of it through `.buffer`, and `postMessage` or `structuredClone` of
+  such a Buffer sends it along. The synchronous methods are not affected: they
+  hand PBKDF2 bytes that they clear. README "Memory Security" says how to pass a
+  small Buffer on.
 
 Reports about additional retention paths (e.g. compiler-emitted register
 spills, OS-level swap leaking sensitive pages to disk, debugger

@@ -727,6 +727,9 @@ export function isValidBase64(str: string): boolean {
     // Check if it's valid base64
     const decoded = Buffer.from(str, 'base64');
     const reEncoded = decoded.toString('base64');
+    // `str` may be an encoded key, and `Buffer.from` puts a short one into memory
+    // that Node shares between small Buffers.
+    decoded.fill(0);
     return str === reEncoded;
   } catch {
     return false;

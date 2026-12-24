@@ -43,6 +43,9 @@
  *  11. A misspelled option, an unknown limit and an incomplete table of limits are
  *      refused, and `getCommitmentPolicy` shows what is on. The built files are what
  *      is tested here; `fail-closed-config.test.ts` has all the cases.
+ *  12. What is sealed is the data as it was at the call, also when the page changes
+ *      or transfers the array while the key is derived. An array that was transferred
+ *      before the call is refused. `buffer-ownership.test.ts` has all the cases.
  *
  * Unlike the Node suite, this one does NOT gate on Argon2id availability: the
  * browser IS the target runtime, so if hash-wasm cannot derive here that is a
@@ -724,6 +727,139 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
       const opened = await holding.decryptContainer(container);
       expect(bytesEqual(opened.data, bytes)).toBe(true);
     });
+  });
+
+  describe('an array that the page changes or transfers', () => {
+    const ORIGINAL = 'the data as it was at the call';
+    const text = (bytes: Uint8Array): string => utf8Decode(bytes);
+    const transfer = (bytes: Uint8Array): void => {
+      globalThis.structuredClone(bytes, {
+        transfer: [bytes.buffer as ArrayBuffer],
+      });
+    };
+    const manager = new CryptoManager({ ...LOW_COST });
+    const committing = new CryptoManager({ ...LOW_COST, keyCommitment: true });
+    /** Seal the array and return what opening the result gives. */
+    const METHODS: Record<string, (bytes: Uint8Array) => Promise<string>> = {
+      encryptBytes: async bytes =>
+        text(
+          await manager.decryptBytes(
+            await manager.encryptBytes(bytes, PASSWORD),
+            PASSWORD
+          )
+        ),
+      'encryptBytes, v3': async bytes =>
+        text(
+          await committing.decryptBytes(
+            await committing.encryptBytes(bytes, PASSWORD),
+            PASSWORD
+          )
+        ),
+      encryptContainer: async bytes => {
+        const { data, meta } = await manager.decryptContainer(
+          await manager.encryptContainer(bytes, PASSWORD),
+          PASSWORD
+        );
+        expect(meta.size).toBe(ORIGINAL.length);
+        return text(data);
+      },
+    };
+
+    it.each(Object.entries(METHODS))(
+      '%s seals the data as it was at the call',
+      async (_name, sealAndOpen) => {
+        const overwritten = utf8Encode(ORIGINAL);
+        const first = sealAndOpen(overwritten);
+        overwritten.fill(0x58);
+        expect(await first).toBe(ORIGINAL);
+        // The page's array is left as the page made it.
+        expect(overwritten.every(byte => byte === 0x58)).toBe(true);
+
+        const transferred = utf8Encode(ORIGINAL);
+        const second = sealAndOpen(transferred);
+        transfer(transferred);
+        expect(transferred.length).toBe(0);
+        expect(await second).toBe(ORIGINAL);
+      }
+    );
+
+    /** `bytes` in the two kinds of memory that Web Crypto itself refuses. */
+    const inSpecialMemory = (bytes: Uint8Array): Uint8Array[] => {
+      // Pages that are not cross-origin isolated have no `SharedArrayBuffer`
+      // constructor, but they do have shared WebAssembly memory.
+      const { buffer: shared } = new globalThis.WebAssembly.Memory({
+        initial: 1,
+        maximum: 1,
+        shared: true,
+      });
+      const resizable = Reflect.construct(ArrayBuffer, [
+        bytes.length,
+        { maxByteLength: bytes.length + 1 },
+      ]) as ArrayBuffer;
+      return [shared, resizable].map(memory => {
+        const view = new Uint8Array(memory, 0, bytes.length);
+        view.set(bytes);
+        return view;
+      });
+    };
+
+    it.each(Object.entries(METHODS))(
+      '%s seals shared and resizable memory',
+      async (_name, sealAndOpen) => {
+        for (const bytes of inSpecialMemory(utf8Encode(ORIGINAL))) {
+          expect(await sealAndOpen(bytes)).toBe(ORIGINAL);
+        }
+      }
+    );
+
+    it('a ciphertext in shared or resizable memory is refused, as the README says', async () => {
+      const data = utf8Encode(ORIGINAL);
+      const opens: Array<
+        [Uint8Array, (sealed: Uint8Array) => Promise<unknown>]
+      > = [
+        [
+          await manager.encryptBytes(data, PASSWORD),
+          (sealed): Promise<unknown> => manager.decryptBytes(sealed, PASSWORD),
+        ],
+        [
+          await committing.encryptBytes(data, PASSWORD),
+          (sealed): Promise<unknown> =>
+            committing.decryptBytes(sealed, PASSWORD),
+        ],
+        [
+          await manager.encryptContainer(data, PASSWORD),
+          (sealed): Promise<unknown> =>
+            manager.decryptContainer(sealed, PASSWORD),
+        ],
+      ];
+      for (const [sealed, open] of opens) {
+        // The control: in ordinary memory it opens.
+        await open(sealed);
+        for (const bytes of inSpecialMemory(sealed)) {
+          await expect(open(bytes)).rejects.toMatchObject({
+            code: 'DECRYPTION_FAILED',
+          });
+        }
+      }
+    });
+
+    it.each(Object.entries(METHODS))(
+      '%s refuses an array that was transferred before the call',
+      async (_name, sealAndOpen) => {
+        const gone = utf8Encode(ORIGINAL);
+        transfer(gone);
+        const outcome = await sealAndOpen(gone).then(
+          opened => `resolved with "${opened}"`,
+          (error: unknown) => error
+        );
+        expect(outcome).toBeInstanceOf(CryptoError);
+        expect(outcome).toMatchObject({
+          type: CryptoErrorType.INVALID_INPUT,
+          code: 'INVALID_DATA',
+        });
+        expect((outcome as CryptoError).cause).toBeInstanceOf(TypeError);
+      }
+    );
   });
 
   describe('the gate in front of the key derivation', () => {

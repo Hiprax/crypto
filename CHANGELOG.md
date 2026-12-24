@@ -21,6 +21,10 @@
 
 ### Changed
 
+- **`encryptBytes` and `encryptContainer` refuse an array whose memory was transferred away** (`src/core.ts`, `README.md`,
+  `src/__tests__/buffer-ownership.test.ts`), for example with `postMessage`, or that no longer fits its resized buffer. Such
+  an array has the length 0, and both methods sealed it as an empty message and reported success. They now fail with
+  `INVALID_DATA` before any key derivation.
 - **A named pipe, a socket or a device at the output path is refused** (`src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
   `src/__tests__/output-target.test.ts`). If they could write to the folder, all four file methods replaced it by a regular
   file and reported success, and the program at the other end went on waiting. They now fail with `OUTPUT_FILE_NOT_REGULAR`
@@ -78,6 +82,10 @@
 
 ### Fixed
 
+- **In the browser, `encryptBytes` and `encryptContainer` accept a view of a `SharedArrayBuffer` or of a resizable
+  `ArrayBuffer`** (`src/core.ts`, `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/browser/interop.browser.test.ts`).
+  They failed with `ENCRYPTION_FAILED` and `CONTAINER_ENCRYPTION_FAILED`, because Web Crypto refuses such memory; now it is
+  given a copy. Decrypting such a view still fails (`README.md`).
 - **On Windows, a copy that fails halfway no longer costs the only complete version of the data** (`src/crypto-manager.ts`,
   `README.md`, `SECURITY.md`, `src/__tests__/output-cleanup.test.ts`). If the output cannot be replaced by a rename, the file
   methods copy the data. When that copy failed after it had changed the output, for example on a full disk, the temp file
@@ -110,6 +118,29 @@
 
 ### Security
 
+- **`encryptBytes` and `encryptContainer` seal the data as it was at the call** (`src/core.ts`, `README.md`,
+  `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/secret-hygiene.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). They read the array again after the key derivation. An application that
+  reused or transferred its buffer before the promise had settled got a ciphertext of other data, without an error. Both now
+  copy the data before they return the promise and clear the copy at the end, so a call needs that much more memory.
+- **`encryptContainer` clears the encoded file name and MIME type also when it refuses one of them, and checks the size of the
+  data after it has read the metadata** (`src/core.ts`, `src/__tests__/buffer-ownership.test.ts`). A getter in the metadata object could
+  make the data larger than the limit after the check.
+- **Keys and other Buffers that the library returns in Node no longer share memory with anything** (`src/engine.node.ts`,
+  `src/crypto-manager.ts`, `src/format.ts`, `README.md`, `src/__tests__/buffer-ownership.test.ts`). The key from `deriveKey`,
+  a short ciphertext from `encryptData`, the result of `packHeader` and `MAGIC_BYTES` lay in the block of memory that Node
+  shares between small Buffers. Passing one to a worker sent the whole block along, with whatever keys and passwords were in it.
+- **The synchronous methods no longer leave the password in that block** (`src/engine.node.ts`, `src/crypto-manager.ts`,
+  `README.md`, `SECURITY.md`, `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/password-resolution.test.ts`,
+  `src/__tests__/password-gate.test.ts`). They now hand PBKDF2 bytes that they clear afterwards; the keys are the same. The
+  asynchronous methods still leave it there: they hand it to the Argon2id provider as a string, and each of the three
+  providers encodes it in that block. README "Memory Security" says how to pass a small Buffer on safely.
+- **`isValidBase64` clears the bytes it decodes** (`src/utils.ts`, `README.md`, `src/__tests__/buffer-ownership.test.ts`).
+  They were left in that block too, for example when an encoded key was checked.
+- **`secureClear` clears a `Uint8Array` from another realm**, such as an iframe or a `vm` context (`src/core.ts`,
+  `README.md`, `src/__tests__/buffer-ownership.test.ts`). It ignored such an array without saying so. An array that cannot
+  reach its data any more (transferred, or outside its resized buffer) and a `Proxy` of an array are now ignored. The first
+  gave a `TypeError` before, and so did most uses of the second.
 - **README and SECURITY.md no longer advise to delete every temp file that a killed process left** (`README.md`,
   `SECURITY.md`). On Windows it can be the only complete version of the data, if the process was killed while the temp file
   was being copied to the output.

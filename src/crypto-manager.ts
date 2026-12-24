@@ -64,6 +64,8 @@ import {
   loadArgon2,
   nodeEngine,
   openGcm,
+  sealGcm,
+  withPasswordBytes,
 } from './engine.node.js';
 import type { Argon2Hasher, Argon2Provider } from './engine.node.js';
 import {
@@ -1297,18 +1299,17 @@ export class CryptoManager extends CryptoCore {
       // instance-configured iteration count, which defaults to 600,000
       // (OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256).
       const effectiveIterations = iterations ?? this.pbkdf2Iterations;
-      // `crypto.pbkdf2Sync` encodes the string as UTF-8 and hashes those bytes,
-      // so it needs the normalised form as much as Argon2id does.
-      const normalizedPassword = this.normalizePassword(password);
-      const key = crypto.pbkdf2Sync(
-        normalizedPassword,
-        salt,
-        effectiveIterations,
-        this.keyLength,
-        'sha256'
+      // PBKDF2 hashes the bytes it is given, so it needs the normalised form as
+      // much as Argon2id does.
+      return withPasswordBytes(this.normalizePassword(password), bytes =>
+        crypto.pbkdf2Sync(
+          bytes,
+          salt,
+          effectiveIterations,
+          this.keyLength,
+          'sha256'
+        )
       );
-
-      return key;
     } catch (error) {
       // A refused password, as in `deriveKey`.
       if (error instanceof CryptoError) {
@@ -1434,9 +1435,7 @@ export class CryptoManager extends CryptoCore {
       const cipher = createGcmCipher(key, iv);
       cipher.setAAD(aadOverride ?? this.aad);
 
-      let encrypted = cipher.update(data);
-      encrypted = Buffer.concat([encrypted, cipher.final()]);
-
+      const encrypted = sealGcm(cipher, data);
       const tag = cipher.getAuthTag();
 
       return { encrypted, tag };

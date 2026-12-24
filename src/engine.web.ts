@@ -261,11 +261,14 @@ function importHmacKey(
  *
  * The engine contract hands us `Uint8Array` (`Uint8Array<ArrayBufferLike>`,
  * which also admits a `SharedArrayBuffer` backing), but `subtle`'s typed
- * parameters exclude `SharedArrayBuffer`. Every buffer reaching this engine
- * originates from the pure codec / format layer or the core's `randomBytes`
- * and is backed by a plain `ArrayBuffer`, never a `SharedArrayBuffer`, so the
- * narrowing is sound. This is a purely compile-time adjustment for the TS 5.7+
- * generic TypedArray types — it emits nothing and copies nothing.
+ * parameters exclude `SharedArrayBuffer`. When encrypting, every buffer that
+ * reaches this engine is backed by a plain `ArrayBuffer`: the core copies the
+ * caller's plaintext and makes the rest itself. When decrypting, some of them,
+ * such as the IV, are views of the caller's ciphertext. If that lies in a
+ * `SharedArrayBuffer` or a resizable `ArrayBuffer`, Web Crypto refuses it with a
+ * `TypeError`, which the core reports as `DECRYPTION_FAILED`.
+ * This is a purely compile-time adjustment for the TS 5.7+ generic TypedArray
+ * types — it emits nothing and copies nothing.
  */
 function asBufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   return bytes as Uint8Array<ArrayBuffer>;

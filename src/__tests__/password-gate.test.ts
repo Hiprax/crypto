@@ -553,7 +553,13 @@ beforeEach(() => {
   jest
     .spyOn(nodeCrypto, 'pbkdf2Sync')
     .mockImplementation((password, salt, iterations, keylen, digest) => {
-      derivations.push({ kdf: 'pbkdf2', password });
+      // The library hands over bytes and zeroes them right after the call, so
+      // their text is taken here. `fatal`: other bytes than UTF-8 fail the test.
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+      derivations.push({
+        kdf: 'pbkdf2',
+        password: text.decode(password as Uint8Array),
+      });
       return realPbkdf2Sync(password, salt, iterations, keylen, digest);
     });
   jest.spyOn(String.prototype, 'normalize').mockImplementation(function (

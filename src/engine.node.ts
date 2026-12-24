@@ -15,8 +15,15 @@
  *  2. **`nodeEngine`** — the concrete {@link CryptoEngine} backed by
  *     `node:crypto` (AES-256-GCM, SHA-256, HMAC, CSPRNG) and the Argon2id loader.
  *  3. **The AES-256-GCM helpers** — {@link createGcmCipher},
- *     {@link createGcmDecipher} and {@link openGcm}, which `crypto-manager.ts`
- *     uses too.
+ *     {@link createGcmDecipher}, {@link sealGcm} and {@link openGcm}, which
+ *     `crypto-manager.ts` uses too, as it does {@link withPasswordBytes}.
+ *
+ * **Never return a value, or leave a key, a password or a plaintext, in memory
+ * from `Buffer.from` (of an array or a string), `Buffer.concat` or
+ * `Buffer.allocUnsafe`.** Node cuts small results of these out of one block that
+ * all code in the process shares. Whoever holds any Buffer from that block can
+ * read the rest through `.buffer`, and `structuredClone` or `postMessage` of it
+ * sends the whole block along. `Buffer.alloc` and `new Uint8Array` do not use it.
  *
  * The `argon2`/`hash-wasm` imports stay lazy (dynamic `import()` inside the
  * loader functions) so constructing a manager or using only the sync PBKDF2
@@ -32,6 +39,8 @@ import type {
   CipherGCMTypes,
   DecipherGCM,
 } from 'node:crypto';
+import { isPromise } from 'node:util/types';
+import { utf8Encode } from './codec.js';
 import { CryptoError, CryptoErrorType } from './types.js';
 import type { CryptoEngine } from './engine.js';
 
@@ -312,15 +321,63 @@ export async function getArgon2Provider(): Promise<Argon2Provider> {
   return hasher.provider;
 }
 
+/** `parts` one after another, in memory that nothing else uses. */
+function joinOwned(...parts: Uint8Array[]): Buffer {
+  const joined = Buffer.alloc(
+    parts.reduce((length, part) => length + part.length, 0)
+  );
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  return joined;
+}
+
 /**
  * Copy a derived key out of the buffer a provider returned, then zero that
  * buffer. The callers clear only the copy they are given, so without this the
  * key would stay readable in the provider's own output.
  */
 function takeKey(provided: Uint8Array): Buffer {
-  const key = Buffer.from(provided);
+  const key = joinOwned(provided);
   provided.fill(0);
   return key;
+}
+
+/**
+ * Hand a password to `derive` as its UTF-8 bytes and zero them when `derive` has
+ * returned or thrown or, if it returns a promise, when that has settled.
+ *
+ * Node encodes a password it is given as a string with `Buffer.from`, which
+ * leaves it in the shared block (see the top of this file). The bytes are the
+ * same, so the key is too.
+ *
+ * Only PBKDF2 gets its password this way. The Argon2 adapters below pass the
+ * string on, and each of the three providers then encodes it in the shared block
+ * and leaves it there (README "Memory Security").
+ */
+export function withPasswordBytes<T>(
+  password: string,
+  derive: (bytes: Uint8Array) => T
+): T {
+  const bytes = utf8Encode(password);
+  const clear = (): void => {
+    bytes.fill(0);
+  };
+  let settlesLater = false;
+  try {
+    const result = derive(bytes);
+    if (isPromise(result)) {
+      settlesLater = true;
+      return result.finally(clear) as T;
+    }
+    return result;
+  } finally {
+    if (!settlesLater) {
+      clear();
+    }
+  }
 }
 
 /**
@@ -765,14 +822,26 @@ export function createGcmDecipher(
 }
 
 /**
+ * Encrypt `plaintext` and return the ciphertext in memory of its own.
+ *
+ * In GCM `final()` returns no bytes, and the `update()` buffer itself, which
+ * shares its memory with nothing, is returned without a copy. Should it ever
+ * return some, the two parts are joined.
+ */
+export function sealGcm(cipher: CipherGCM, plaintext: Uint8Array): Buffer {
+  const body = cipher.update(plaintext);
+  const rest = cipher.final();
+  return rest.length === 0 ? body : joinOwned(body, rest);
+}
+
+/**
  * Decrypt `ciphertext` and verify the tag already set on `decipher`, leaving
  * the plaintext in the returned buffer only.
  *
  * `update()` hands out plaintext before the tag has been checked, so when
- * `final()` rejects it, that buffer is zeroed before the error leaves here. In
- * GCM `final()` returns no bytes, and the `update()` buffer itself is returned
- * without a copy. Should it ever return some, the two parts are joined and then
- * zeroed.
+ * `final()` rejects it, that buffer is zeroed before the error leaves here. As in
+ * {@link sealGcm} it is otherwise returned without a copy, or, should `final()`
+ * ever return bytes, joined with them; then both parts are zeroed.
  */
 export function openGcm(decipher: DecipherGCM, ciphertext: Uint8Array): Buffer {
   const body = decipher.update(ciphertext);
@@ -786,7 +855,7 @@ export function openGcm(decipher: DecipherGCM, ciphertext: Uint8Array): Buffer {
   if (rest.length === 0) {
     return body;
   }
-  const plaintext = Buffer.concat([body, rest]);
+  const plaintext = joinOwned(body, rest);
   body.fill(0);
   rest.fill(0);
   return plaintext;
@@ -804,7 +873,7 @@ async function nodeAeadEncrypt(
 ): Promise<{ ciphertext: Uint8Array; tag: Uint8Array }> {
   const cipher = createGcmCipher(key, iv);
   cipher.setAAD(aad);
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const ciphertext = sealGcm(cipher, plaintext);
   const tag = cipher.getAuthTag();
   return { ciphertext, tag };
 }

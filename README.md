@@ -436,6 +436,8 @@ const decrypted = await crypto.decryptText(encrypted);
 
 **Isomorphic** in-memory encryption — the same method (and the same output bytes) runs in Node and the browser. Encrypts raw bytes with Argon2id key derivation, producing a v1 ciphertext in the text byte layout `[header:22][salt:32][iv:12][tag:16][ciphertext]`, or a [v3](#key-committing-format-v3) one with `keyCommitment`. `encryptText` is a thin base64url wrapper over this method, so both write the same bytes. The empty `Uint8Array` is accepted and produces a valid authenticated ciphertext; the caller's `data` buffer is never mutated or scrubbed. See [Isomorphic API & Browser Support](#-isomorphic-api--browser-support).
 
+The data is copied before the method returns its promise, so what is sealed is the data as it was at the call, and you may reuse or transfer the buffer at once. The copy needs as much memory again as the data and is cleared when the call ends. An array whose `ArrayBuffer` has already been transferred away, for example with `postMessage`, or that no longer fits its resized buffer, is refused with `INVALID_DATA`. `encryptContainer` does the same. `encryptText` holds two copies of the encoded text.
+
 ```typescript
 const bytes = new TextEncoder().encode('Hello World');
 const ct = await crypto.encryptBytes(bytes, 'MySecureP@ssw0rd123!');
@@ -445,6 +447,8 @@ const ct = await crypto.encryptBytes(bytes, 'MySecureP@ssw0rd123!');
 ##### `decryptBytes(data: Uint8Array, password?: string): Promise<Uint8Array>`
 
 **Isomorphic** counterpart of `encryptBytes`. Decrypts v1 or [v3](#key-committing-format-v3) (Argon2id) or legacy v0 ciphertext bytes, mirroring `decryptText`'s byte path exactly (header parse, embedded-parameter override, header-bound AAD, and the `legacyMode` v0 fallback). A wrong password and a change behind the header give the same generic code, `DECRYPTION_FAILED`. A changed header or a shortened ciphertext can give a more specific one, whatever the password.
+
+The ciphertext is not copied, and it is read again after the key derivation. Leave the buffer alone until the promise has settled. In the browser its memory must not be a `SharedArrayBuffer` or a resizable `ArrayBuffer`: Web Crypto refuses both, and the call fails with `DECRYPTION_FAILED`, so pass a copy. Both also apply to `decryptContainer`.
 
 ```typescript
 const back = await crypto.decryptBytes(ct, 'MySecureP@ssw0rd123!');
@@ -708,6 +712,8 @@ Low-level AES-256-GCM encryption. Returns `{ encrypted: Buffer, tag: Buffer }`. 
 
 `aadOverride` replaces the instance's configured `aad` for this one call. It is how the high-level v1 paths bind the on-disk header bytes into the auth tag. If you pass it, you must pass the byte-identical value to `decryptData`, or authentication fails.
 
+`encryptData` and `decryptData` do not copy: they read the buffers you pass, while the call runs. A buffer whose memory has been transferred away has the length 0, so `encryptData` encrypts it as an empty message, without an error. `encryptBytes` refuses it.
+
 > **Security:** the caller is responsible for ensuring each `(key, iv)` pair is used at most once. See [AES-GCM (key, IV) reuse](#aes-gcm-key-iv-reuse--security-boundary-for-the-low-level-api) for the full explanation and recommended pattern. Prefer `encryptText` / `encryptFile` for any code that does not have a specific reason to manage IVs by hand.
 
 Throws `CryptoError(INVALID_INPUT, 'DATA_TOO_LARGE_FOR_GCM')` if `data` exceeds the AES-GCM per-invocation bound — see [The AES-GCM per-invocation size limit](#the-aes-gcm-per-invocation-size-limit).
@@ -730,7 +736,7 @@ const decrypted = crypto.decryptData(encrypted, key, iv, tag);
 
 ##### `secureClear(buffer: Uint8Array): void`
 
-Securely zeroes a buffer to remove sensitive data from memory. The parameter is `Uint8Array` (every Node `Buffer` is a `Uint8Array`, so existing `Buffer` call sites are unaffected); a plain `Uint8Array` — e.g. browser key material — is actually scrubbed rather than silently skipped. Best-effort only: it cannot reach immutable V8 strings or GC-managed copies (see [Threat Model](#-threat-model)).
+Securely zeroes a buffer to remove sensitive data from memory. The parameter is `Uint8Array` (every Node `Buffer` is a `Uint8Array`, so existing `Buffer` call sites are unaffected); a plain `Uint8Array` — e.g. browser key material — is actually scrubbed rather than silently skipped, and so is one from another realm, such as an iframe or a `vm` context. Anything else is ignored, a `Proxy` of an array included. So is an array that cannot reach its data any more, because its memory was transferred to another owner or its buffer was made smaller: clear the data there. Best-effort only: it cannot reach immutable V8 strings or GC-managed copies (see [Threat Model](#-threat-model)).
 
 ```typescript
 crypto.secureClear(key);
@@ -1184,7 +1190,7 @@ async function decryptToBlob(
 }
 ```
 
-Browser large-file handling is **in-memory** (read the file, `encryptBytes`/`decryptBytes`, hand back a `Blob`): there is no browser streaming, because Web Crypto AES-GCM is one-shot. Peak memory is proportional to the payload size — a documented limit, not a bug.
+Browser large-file handling is **in-memory** (read the file, `encryptBytes`/`decryptBytes`, hand back a `Blob`): there is no browser streaming, because Web Crypto AES-GCM is one-shot. Peak memory is proportional to the payload size, and encrypting holds a copy of the data as well — a documented limit, not a bug.
 
 ### Browser Argon2id profile (32 MiB default) and the 128 MiB-decrypt caveat
 
@@ -1264,7 +1270,7 @@ writeFileSync(
 const blob = new Blob([await cm.encryptContainer(bytes, pw, { filename })]);
 ```
 
-> The container is memory-bounded (the whole payload is held in memory to hash and encrypt it); it is intended for small-to-medium payloads. For arbitrarily large files in Node, prefer the streaming `encryptFile` / `decryptFile` methods.
+> The container is memory-bounded (the whole payload, and a copy of it while it is sealed, is held in memory to hash and encrypt it); it is intended for small-to-medium payloads. For arbitrarily large files in Node, prefer the streaming `encryptFile` / `decryptFile` methods.
 
 ### The sender chooses the file name and the MIME type
 
@@ -2271,7 +2277,8 @@ Zero-filled after use, whether the call returns or throws, once the input has be
 
 - **Keys**: every key a method derives for itself, including the buffer the Argon2id provider delivered it in, the encryption key that v3 makes from it, and a container's key-encryption and data keys
 - **Plaintext**: the library's own copies in the text, bytes and container methods, in `decryptData` and in the synchronous file methods. That includes what the decipher releases before the tag has been checked, and a container's metadata block, SHA-256 digest, file name and MIME type
-- **Compared strings**: the two copies that `secureStringCompare` makes
+- **Strings given to two helpers**: the two copies that `secureStringCompare` makes, and the bytes that `isValidBase64` decodes
+- **Password bytes in the synchronous methods**: the encoded copy that PBKDF2 is given. The asynchronous methods differ, see below
 - **Ciphertext**: the decoded input of `decryptText` and `decryptTextSync`, and the 64 KiB read buffer of `decryptFileSync`. Ciphertext, salts, IVs and tags are not secret, and other copies of them may remain
 
 Left for you to clear, for example with `secureClear`:
@@ -2283,6 +2290,14 @@ Out of the library's reach:
 - **The file data that `encryptFile` and `decryptFile` stream.** Node owns those chunks. The derived key is still cleared
 - **Whatever the code underneath keeps for itself**: Node's `crypto` and OpenSSL, the `argon2` and `hash-wasm` packages, and Web Crypto with its opaque `CryptoKey`. This is not only native or WebAssembly memory. Both packages also copy the password into ordinary JavaScript byte arrays that they do not clear, and `hash-wasm` leaves working data there from which the derived key can be computed
 - **JavaScript strings**: passwords, decrypted text, a configured `defaultPassphrase`
+
+**In Node, the asynchronous methods leave the password in memory that other Buffers share.** The library hands it to the Argon2id provider as a string, and all three providers (the `argon2` package, Node's own `crypto.argon2` and `hash-wasm`) then write a short one into the block described next. The `argon2` package would do so with bytes as well. The password stays there until Node releases the whole block, which it cannot do while any Buffer from it is in use. The synchronous methods do not leave it there.
+
+**Small Buffers share memory in Node.** `Buffer.from('x')` and a small `Buffer.concat` are cut out of one block, 8 KiB in Node 22 and 64 KiB in Node 24 and 26. Any code that gets such a Buffer can read the whole block through its `.buffer`, and `postMessage` or `structuredClone` sends the whole block along. The keys, ciphertexts and plaintexts that the methods of this library return have memory of their own, so they carry nothing else. A small Buffer of your own can carry a password. Copy it before you hand it to a worker or to code you do not trust:
+
+```typescript
+worker.postMessage(new Uint8Array(small)); // a copy that carries its own bytes only
+```
 
 This is best-effort hygiene, not a forensic wipe. See [Threat Model](#-threat-model) for the boundary.
 
@@ -2853,7 +2868,7 @@ A cryptography library is only as useful as its honesty about what it does and d
 - **Side-channel attacks beyond constant-time comparison.** The library compares secret values in constant time ([Cryptographic Security](#cryptographic-security) lists them), and authentication tags are compared inside OpenSSL or Web Crypto, as part of the decryption. The library does NOT defend against cache-timing, power-analysis, electromagnetic-emanation, or microarchitectural side channels in the underlying AES-256-GCM, Argon2id, or PBKDF2 implementations (which run in OpenSSL via Node.js's `crypto` module and, for Argon2id, in whichever of the three providers resolves — the `argon2` native addon, Node's own `crypto.argon2`, or the `hash-wasm` WebAssembly build). Hardened deployments must rely on the host's mitigations (microcode, hypervisor isolation, etc.).
 - **Low password entropy against a future quantum adversary.** The primitives themselves are quantum-resistant — the library contains no public-key cryptography for Shor's algorithm to break, and AES-256, Argon2id, PBKDF2-HMAC-SHA256, and HMAC-SHA-256 retain ≥128-bit effective strength under Grover's algorithm per NIST, NSA CNSA 2.0, and BSI guidance (see [Post-Quantum Security](#-post-quantum-security) for the full posture and sources). What no cipher can fix is a weak password: Grover halves the effective entropy of the password search space, so a "harvest now, decrypt later" adversary with future quantum capability attacks the password, not AES-256. If that adversary is in your threat model, use the async (Argon2id) path with a high-entropy passphrase (e.g. 8-10 random diceware words, ≈103-129 bits). The deliberate absence of a Kyber/Dilithium hybrid mode is not a gap: those standards replace key exchange and signatures, and this library performs neither.
 - **OS CSPRNG compromise.** All randomness (salt, IV, container DEK, temp-file suffix) is sourced from `crypto.randomBytes`/`crypto.randomUUID` in Node and `crypto.getRandomValues` in the browser, all of which delegate to the host's CSPRNG (`getrandom(2)` on Linux, `BCryptGenRandom` on Windows, `SecRandomCopyBytes` on macOS). If the OS RNG is backdoored, virtualised onto a deterministic shim, or seeded with insufficient entropy at boot, the library inherits that compromise — IVs may collide, salts may be predictable, and the IND-CPA guarantee degrades. Detecting OS-level RNG compromise is outside the library's scope.
-- **String-copy memory leaks via V8.** `secureClear` zeroes the underlying `ArrayBuffer` slab of a Buffer, but V8 may have already created internal string copies of password or plaintext data for hashing, interning, or deoptimisation paths. Those copies are unreachable to `Buffer.fill(0)` and live until garbage collection. Treat `secureClear` as defence-in-depth, not as a forensic-grade wipe. The same caveat applies — more directly, by deliberate retention rather than incidental V8 behaviour — to `CryptoManager` instances configured with `defaultPassphrase`: the library stores the passphrase as a regular V8 string for the manager's lifetime and cannot scrub it. For sensitive workloads, pass the password explicitly to each `encrypt*` / `decrypt*` call instead of configuring `defaultPassphrase`. See [Password Requirements](#password-requirements) for the full retention discussion.
+- **String-copy memory leaks via V8.** `secureClear` zeroes the bytes of a Buffer, but V8 may have already created internal string copies of password or plaintext data for hashing, interning, or deoptimisation paths. Those copies are unreachable to `Buffer.fill(0)` and live until garbage collection. Treat `secureClear` as defence-in-depth, not as a forensic-grade wipe. The same caveat applies — more directly, by deliberate retention rather than incidental V8 behaviour — to `CryptoManager` instances configured with `defaultPassphrase`: the library stores the passphrase as a regular V8 string for the manager's lifetime and cannot scrub it. For sensitive workloads, pass the password explicitly to each `encrypt*` / `decrypt*` call instead of configuring `defaultPassphrase`. See [Password Requirements](#password-requirements) for the full retention discussion.
 - **Symlink-based path traversal.** The file methods follow symbolic links. One at `outputPath` itself is replaced, except on Windows if the rename fails: the copy made then follows it. `validatePath` is a syntactic check; it does not call `fs.realpath` and does not prevent a path like `/safe/dir/symlinkToEtc` from escaping via the symlink. Callers that need symlink-safe path validation must perform their own `realpath`-based check, as in [Input Validation](#input-validation), or operate inside a chroot/sandbox.
 - **Length leaks in comparison.** `secureStringCompare` only protects against bytewise timing differences within an equal-length compare. The lengths of the inputs are leaked via the early-return-on-length-mismatch path. For comparing values where length itself is sensitive, hash both sides first. `sha256` counts a lone surrogate as U+FFFD, so strings that differ only there are then equal; refuse them beforehand if that matters.
 - **Denial of service via legitimate-input resource exhaustion.** A caller that asks the library to encrypt a 50 GiB file will see 50 GiB read, about as much written, and the CPU time for it, while the memory use stays bounded — that is a workload property, not a vulnerability. Argon2id at the default `memoryCost: 2^17` allocates 128 MiB per derivation; an attacker who can trigger many concurrent derivations against a single host can DoS it. Rate-limiting and resource sandboxing are caller responsibilities. Note: DoS _via maliciously-crafted ciphertext headers_ — a ~100-byte ciphertext asking the parser to honour an expensive `memoryCost`/`timeCost`/`iterations` — is **in scope**, and is bounded in two layers: `KDF_PARAMS_OUT_OF_BOUNDS` for anything past the wire-format caps, and `KDF_COST_EXCEEDS_DECRYPT_LIMITS` for anything past this instance's `decryptKdfLimits` budget. Both fire before any KDF work runs. Note that the wire-format caps are _inclusive_: `memoryCost = 4 GiB` is exactly the largest value they accept, which is why the second layer exists. See "What this library defends against" above.

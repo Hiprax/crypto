@@ -531,6 +531,55 @@ function holdPassphrase(manager: object, passphrase: string | undefined): void {
   );
 }
 
+/** What every typed array of this realm inherits from. It has no name of its own. */
+const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(
+  Uint8Array.prototype
+) as object;
+
+/**
+ * Whether `value` is a `Uint8Array` (or a `Buffer`), of this realm or another one,
+ * such as an iframe. The built-in getter that is called here reads the kind from
+ * the array itself, so another realm, a subclass or a changed `Symbol.toStringTag`
+ * does not mislead it. For a value that is no typed array it gives `undefined`.
+ */
+function isUint8Array(value: unknown): value is Uint8Array {
+  return (
+    Reflect.get(TYPED_ARRAY_PROTOTYPE, Symbol.toStringTag, value) ===
+    'Uint8Array'
+  );
+}
+
+/**
+ * Copy the caller's plaintext. Call it after all checks and before the first
+ * `await`: the caller's code runs while a key is derived and may reuse or transfer
+ * the array meanwhile, and then something else would be sealed without an error.
+ * The caller of this function clears the copy.
+ *
+ * It must stay `new Uint8Array(data)`, which throws for an array whose memory is
+ * gone. Such an array reports the length 0, and `Buffer.from` makes an empty buffer
+ * of it, which would be sealed as an empty message. `data.slice()` of a `Buffer` is
+ * no copy, so clearing it would wipe the caller's data.
+ *
+ * @throws CryptoError `INVALID_INPUT` / `INVALID_DATA` if the memory is gone. An
+ *   error of another kind, a lack of memory, is passed on.
+ */
+function takePlaintext(data: Uint8Array): Uint8Array {
+  try {
+    return new Uint8Array(data);
+  } catch (error) {
+    // By name, because `instanceof` depends on the realm the error is from.
+    if ((error as Error).name !== 'TypeError') {
+      throw error;
+    }
+    throw new CryptoError(
+      'Data cannot be read: its ArrayBuffer was transferred to another owner or made smaller',
+      CryptoErrorType.INVALID_INPUT,
+      'INVALID_DATA',
+      { cause: error }
+    );
+  }
+}
+
 /**
  * Pure (static) password-strength validator. Does NOT depend on any
  * `CryptoCore` instance state — it is a deterministic function of the
@@ -2146,13 +2195,17 @@ export abstract class CryptoCore {
    * both runtimes share one wire format and one code path.
    *
    * @param data - plaintext bytes (the empty `Uint8Array` is accepted and
-   *   produces a valid authenticated ciphertext; only non-`Uint8Array`
-   *   inputs are rejected). The caller's buffer is NOT mutated or scrubbed.
+   *   produces a valid authenticated ciphertext; an input that is not a
+   *   `Uint8Array`, or whose memory is gone, is rejected). They are
+   *   copied before this method returns its promise, so the caller may reuse the
+   *   buffer at once. It is NOT mutated or scrubbed; the copy is.
    * @param password - encryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @returns the ciphertext bytes
-   * @throws CryptoError on invalid input, weak password, or an engine failure
+   * @throws CryptoError on invalid input, weak password, or an engine failure.
+   *   An array whose memory was transferred away, or that no longer fits its
+   *   resized buffer, gives `INVALID_DATA`, before any key derivation
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if
    *   `data.length` exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1). Checked before any key derivation; no opt-out.
@@ -2185,8 +2238,13 @@ export abstract class CryptoCore {
       );
     }
 
+    let plaintext: Uint8Array | null = null;
     let key: Uint8Array | null = null;
     try {
+      // `deriveKeyBytes` checks this too, but a refused password needs no copy.
+      assertNormalizable(finalPassword, 'Password');
+      plaintext = takePlaintext(data);
+
       // Generate salt and IV.
       const salt = this.engine.randomBytes(this.saltLength);
       const iv = this.engine.randomBytes(this.ivLength);
@@ -2199,7 +2257,13 @@ export abstract class CryptoCore {
           KDF_ID_ARGON2ID,
           FORMAT_VERSION_COMMITTED
         );
-        const sealed = await this.sealCommitted(key, header, salt, iv, data);
+        const sealed = await this.sealCommitted(
+          key,
+          header,
+          salt,
+          iv,
+          plaintext
+        );
         this.secureClear(key);
         return sealed;
       }
@@ -2215,16 +2279,14 @@ export abstract class CryptoCore {
       const { ciphertext, tag } = await this.engine.aeadEncrypt(
         key,
         iv,
-        data,
+        plaintext,
         this.aadForV1(header)
       );
 
       // Combine: header + salt + iv + tag + ciphertext (TEXT layout).
       const combined = concatBytes(header, salt, iv, tag, ciphertext);
 
-      // Scrub the derived key now that the ciphertext is assembled. `data`
-      // (the caller's plaintext) is deliberately NOT scrubbed — the caller
-      // owns that buffer.
+      // Scrub the derived key now that the ciphertext is assembled.
       this.secureClear(key);
 
       return combined;
@@ -2241,6 +2303,11 @@ export abstract class CryptoCore {
         'ENCRYPTION_FAILED',
         { cause: error }
       );
+    } finally {
+      // Our copy only: `data` belongs to the caller.
+      if (plaintext !== null) {
+        this.secureClear(plaintext);
+      }
     }
   }
 
@@ -2254,7 +2321,13 @@ export abstract class CryptoCore {
    * commitment before anything is decrypted. With `requireKeyCommitment`, only v3
    * is accepted.
    *
-   * @param data - the ciphertext bytes. NOT mutated or scrubbed.
+   * @param data - the ciphertext bytes. NOT mutated or scrubbed. Unlike the
+   *   plaintext of {@link encryptBytes} they are not copied, and they are read
+   *   again after the key derivation, so leave them alone until the promise has
+   *   settled. A change in the meantime can make the call fail or, if a whole
+   *   other ciphertext was written there, return the content of that one. In the
+   *   browser they must not lie in a `SharedArrayBuffer` or a resizable
+   *   `ArrayBuffer`: Web Crypto refuses both (`DECRYPTION_FAILED`).
    * @param password - decryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
@@ -2785,16 +2858,21 @@ export abstract class CryptoCore {
    * Use this method as defence in depth, not as a guarantee that secret
    * material has been forensically scrubbed from the process.
    *
-   * The parameter is widened from `Buffer` to `Uint8Array` (backward
-   * compatible — every `Buffer` IS a `Uint8Array`) and the guard is
-   * `instanceof Uint8Array` (NOT `Buffer.isBuffer`) so a plain `Uint8Array`
-   * — e.g. browser key material — is actually scrubbed rather than silently
-   * skipped.
+   * Every `Uint8Array` is cleared: a `Buffer`, a plain one, and one that was
+   * made in another realm (an iframe, a `vm` context), for which `instanceof` is
+   * false. Anything else is ignored, a `Proxy` of an array included. So is an
+   * array that cannot reach its data any more, because its memory was transferred
+   * to another owner or its buffer was made smaller: clear the data there.
    *
    * @param buffer - byte array to clear
    */
   public secureClear(buffer: Uint8Array): void {
-    if (buffer && buffer instanceof Uint8Array) {
+    // An array that cannot reach its data any more has the length 0, and `fill`
+    // throws for it. The built-in getter again: `length` can be overridden.
+    if (
+      isUint8Array(buffer) &&
+      Reflect.get(TYPED_ARRAY_PROTOTYPE, 'length', buffer) !== 0
+    ) {
       buffer.fill(0);
     }
   }
@@ -2844,7 +2922,9 @@ export abstract class CryptoCore {
    * input method composed them: a precomposed `é` (U+00E9), or `e` with a
    * combining acute accent. It is the form most input methods produce and the
    * W3C recommends for text. Two kinds of password are refused before that, on
-   * decryption too: see {@link assertNormalizable}.
+   * decryption too: see {@link assertNormalizable}. `encryptBytes` and
+   * `encryptContainer` make that check on the password as it was given before they
+   * copy the data, so an override cannot make them accept one that is refused.
    *
    * @param password - a non-empty string, see {@link resolvePassword}
    * @returns the password in NFC
@@ -2974,6 +3054,8 @@ export abstract class CryptoCore {
     }
     const bytes = utf8Encode(value);
     if (bytes.length > MAX_META_STRING_BYTES) {
+      // The caller of this method never gets to see them.
+      this.secureClear(bytes);
       throw new CryptoError(
         `Container metadata ${field} is too large ` +
           `(max ${MAX_META_STRING_BYTES} UTF-8 bytes, got ${bytes.length})`,
@@ -3011,14 +3093,16 @@ export abstract class CryptoCore {
    * in the browser, wrap the result in a `Blob`.
    *
    * @param data - plaintext bytes to seal (the empty array is accepted; the
-   *   caller's buffer is not mutated or scrubbed)
+   *   caller's buffer is not mutated or scrubbed). Copied before this method
+   *   returns its promise, as in {@link encryptBytes}
    * @param password - password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @param meta - optional `{ filename?, mime? }`; stored confidentially. A lone
    *   surrogate in either comes back as U+FFFD, as in {@link encryptText}
    * @returns the v2 container bytes
-   * @throws CryptoError on invalid input (`INVALID_DATA`), a missing/weak
+   * @throws CryptoError on invalid input (`INVALID_DATA`, also for an array
+   *   whose memory is gone, as in {@link encryptBytes}), a missing/weak
    *   password (`INVALID_PASSWORD` / `WEAK_PASSWORD`), one that is refused before
    *   it is normalised (`PASSWORD_NOT_WELL_FORMED` /
    *   `PASSWORD_TOO_MANY_COMBINING_MARKS`), invalid metadata types
@@ -3047,6 +3131,13 @@ export abstract class CryptoCore {
         'WEAK_PASSWORD'
       );
     }
+
+    // Read before the size is checked: a getter runs the caller's code, which could
+    // make the array larger. No getter of the metadata runs from here to the copy.
+    const metaInput = meta ?? {};
+    const filename = readOption(metaInput, 'filename');
+    const mime = readOption(metaInput, 'mime');
+
     // No separate AES-GCM size guard is needed here: the container's own
     // MAX_CONTAINER_DATA_SIZE (0xffffffff, 4 GiB — the width of the u32 size
     // field in the metadata block) sits far below the NIST SP 800-38D
@@ -3060,22 +3151,22 @@ export abstract class CryptoCore {
       );
     }
 
-    // Validate + encode the optional metadata strings up front (before any
-    // key derivation), so bad metadata fails fast.
-    const metaInput = meta ?? {};
-    const filenameBytes = this.encodeContainerMetaField(
-      readOption(metaInput, 'filename'),
-      'filename'
-    );
-    const mimeBytes = this.encodeContainerMetaField(
-      readOption(metaInput, 'mime'),
-      'mime'
-    );
-
+    let filenameBytes: Uint8Array | undefined;
+    let mimeBytes: Uint8Array | undefined;
+    let plaintext: Uint8Array | null = null;
     let kek: Uint8Array | null = null;
     let dek: Uint8Array | null = null;
     let metaPlain: Uint8Array | null = null;
     try {
+      // Validate + encode the optional metadata strings up front (before any
+      // key derivation), so bad metadata fails fast.
+      filenameBytes = this.encodeContainerMetaField(filename, 'filename');
+      mimeBytes = this.encodeContainerMetaField(mime, 'mime');
+
+      // `deriveKeyBytes` checks this too, but a refused password needs no copy.
+      assertNormalizable(finalPassword, 'Password');
+      plaintext = takePlaintext(data);
+
       const salt = this.engine.randomBytes(CONTAINER_SALT_LENGTH);
       // KEK from the password (Argon2id, instance params).
       kek = await this.deriveKeyBytes(finalPassword, salt);
@@ -3103,9 +3194,9 @@ export abstract class CryptoCore {
 
       // 2) Encrypt the metadata block (filename/mime/size + plaintext SHA-256)
       //    under the DEK. Everything here is confidential.
-      const sha256 = await this.engine.sha256(data);
+      const sha256 = await this.engine.sha256(plaintext);
       metaPlain = serializeV2Meta({
-        size: data.length,
+        size: plaintext.length,
         sha256,
         filename: filenameBytes,
         mime: mimeBytes,
@@ -3125,7 +3216,12 @@ export abstract class CryptoCore {
 
       // 3) Encrypt the payload under the DEK.
       const dataIv = this.engine.randomBytes(CONTAINER_IV_LENGTH);
-      const encData = await this.engine.aeadEncrypt(dek, dataIv, data, aad);
+      const encData = await this.engine.aeadEncrypt(
+        dek,
+        dataIv,
+        plaintext,
+        aad
+      );
 
       const container = concatBytes(
         header,
@@ -3142,8 +3238,7 @@ export abstract class CryptoCore {
         encData.tag
       );
 
-      // Scrub the secret key material and the cleartext metadata block. The
-      // caller's `data` is left untouched (caller owns it).
+      // Scrub the secret key material and the cleartext metadata block.
       this.secureClear(kek);
       this.secureClear(dek);
       this.secureClear(metaPlain);
@@ -3168,6 +3263,10 @@ export abstract class CryptoCore {
         { cause: error }
       );
     } finally {
+      // Our copy only: `data` belongs to the caller.
+      if (plaintext !== null) {
+        this.secureClear(plaintext);
+      }
       // The encoded copies of the caller's metadata strings.
       if (filenameBytes !== undefined) {
         this.secureClear(filenameBytes);
@@ -3204,7 +3303,8 @@ export abstract class CryptoCore {
    * than 0x02) is rejected by the pure header parse before any key derivation
    * runs, so `decryptContainer` never accepts a non-container.
    *
-   * @param container - the v2 container bytes
+   * @param container - the v2 container bytes. Not copied and read again after
+   *   the key derivation, as in {@link decryptBytes}
    * @param password - password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)

@@ -100,7 +100,14 @@ if ((await getArgon2Provider()) === 'wasm') {
 
 The three providers derive bit-identical keys, so this never affects whether a ciphertext round-trips. It affects **availability**: `hash-wasm` blocks the calling thread, so an endpoint that decrypts untrusted input on it can be stalled for seconds by a single small ciphertext, which is exactly what the async paths are supposed to prevent.
 
-You will land on `hash-wasm` when the native addon is absent or unloadable and `hash-wasm` is not. Prebuilt binaries cover `linux-x64`/`arm64`/`arm` (glibc **and** musl, so Alpine is fine), `darwin-arm64`, `freebsd-x64`/`arm64` and `win32-x64`. The gaps worth knowing: **Intel macOS (`darwin-x64`)** and `win32-arm64` have no prebuild and need a working C++ toolchain; so do `s390x`/`ppc64le`. A glibc older than the prebuild's build host fails to load. Bundlers and serverless packagers that cannot ship a `.node` binary will also fall through. None of these fails your install, because the dependency is optional.
+You will land on `hash-wasm` when the native addon is absent or unloadable, the runtime has no built-in `crypto.argon2` (Node below 24.7.0), and `hash-wasm` is installed. Prebuilt binaries cover `linux-x64`/`arm64`/`arm` (glibc **and** musl, so Alpine is fine), `darwin-arm64`, `freebsd-x64`/`arm64` and `win32-x64`. The gaps worth knowing: **Intel macOS (`darwin-x64`)** and `win32-arm64` have no prebuild and need a working C++ toolchain; so do `s390x`/`ppc64le`. A glibc older than the prebuild's build host fails to load. Bundlers and serverless packagers that cannot ship a `.node` binary will also fall through. None of these fails your install, because the dependency is optional.
+
+**A short failure with one of a few known errors does not land you there.** Whichever provider loads first answers until the process ends, so the library tries the native package twice more, after 25 ms and after another 100 ms, before it goes on to the next provider. It does so if the first error has the code `EMFILE`, `ENFILE`, `EAGAIN`, `EBUSY`, `EINTR` or `ETIMEDOUT`, or begins with `No native build was found`. Where there really is no binary for your platform, this costs those 125 ms once per process, or on every call if no other provider loads either. It does not help if:
+
+- the failure lasts longer than that, or has another reason: the next provider then answers until you restart the process;
+- Node runs out of file descriptors just while it opens a `package.json` or links the binary. It then reports a missing package (Node 22), an invalid `package.json` (Node 24 and 26) or `ERR_DLOPEN_FAILED`, which look like lasting errors.
+
+So check `getArgon2Provider()` at start-up, as above, if the provider matters to you.
 
 Three remedies, in the order worth trying:
 
@@ -117,7 +124,7 @@ To recover from an "all three unavailable" error, do any of the following — th
 3. Install `hash-wasm` explicitly: `npm install hash-wasm` (no build tools needed; transparent fallback once installed), **or**
 4. Use the synchronous methods (`encryptTextSync`, `decryptTextSync`, `encryptFileSync`, `decryptFileSync`, `deriveKeySync`) which use PBKDF2-HMAC-SHA256 and have no Argon2id provider dependency at all. Note that PBKDF2 is materially weaker than Argon2id against GPU/ASIC adversaries — prefer (1), (2) or (3) for new ciphertexts.
 
-Note: a successful first load is cached for the lifetime of the process (subsequent async calls reuse the same provider). A failed first load is NOT cached — the next caller retries the whole chain from scratch, so transient failures (e.g. a temporary FS permission glitch on Windows during a build-tool install) can recover within the same process.
+Note: the provider that loads first is kept for the lifetime of the process, also if it is a slower one that answered because the native package failed (see [above](#which-provider-answered-and-why-it-matters)). If **all three** fail, nothing is kept: the next call goes through the whole chain again. A package that you install or make readable meanwhile is then found within the same process. One that threw an error while Node ran its code is not run again by Node, except that the native package gets its two further tries on every call, if its error is one of those listed above.
 
 ### Browser build
 
@@ -665,7 +672,7 @@ const random = crypto.generateSecureRandom(32);
 
 ##### `deriveKey(password: string, salt: Buffer, overrides?: { memoryCost: number; timeCost: number; parallelism: number }): Promise<Buffer>`
 
-Derives an encryption key from a password using Argon2id. The salt must be a 32-byte `Buffer` (`INVALID_SALT` otherwise). `overrides` replaces this instance's Argon2id parameters for a single call — it is how the decrypt paths honour the parameters embedded in a v1 or v3 header rather than the constructor's defaults; omit it for normal use.
+Derives an encryption key from a password using Argon2id. The salt must be a 32-byte `Buffer` (`INVALID_SALT` otherwise). `overrides` replaces this instance's Argon2id parameters for a single call — it is how the decrypt paths honour the parameters embedded in a v1 or v3 header rather than the constructor's defaults; omit it for normal use. The method copies the salt and reads `overrides` before it returns the promise, so you may change both right after the call.
 
 > [!WARNING]
 > **`overrides` is not bounded by `decryptKdfLimits`.** This is a low-level primitive, so its cost parameters are yours rather than a ciphertext's and are deliberately unpoliced. Passing header-derived parameters straight through, as the second example below does, re-creates the pre-1.8.0 amplification in your own code. That example is safe only because the ciphertext is your own; on untrusted input call `assertKdfWithinDecryptLimits(header.params, cm.getDecryptKdfLimits())` first, or use the high-level decrypt methods, which do it for you. See [The low-level primitives are outside this policy](#the-low-level-primitives-are-outside-this-policy).
@@ -1861,6 +1868,23 @@ product budget — yet asks for roughly 25,600 OS thread create/joins.
   does not fail an install, so this can be true of your deployment without
   anything saying so. Assert it at boot with
   [`getArgon2Provider()`](#which-provider-answered-and-why-it-matters).
+- **`hash-wasm` works on one derivation at a time, and that is not a limit on
+  requests.** Each derivation needs its full memory, so the library starts the
+  next one when the one before has ended. Twelve decrypts started together at
+  512 MiB, the most this budget accepts, took 6.1 GiB without this queue and take
+  0.6 GiB with it on Node 22 and 24. What it does not do:
+  - It does not free the event loop, which does not turn between derivations that
+    are waiting: twelve decrypts at 128 MiB blocked it for about 6 seconds in one
+    piece.
+  - It does not limit how many calls wait, and each of them keeps what it works
+    on: the encrypt methods their copy of the data, the decrypt methods the
+    ciphertext, the file methods an open file.
+  - **It does not lower the peak on Node 26**, where the memory of a finished
+    derivation stays until some garbage collection: twelve still take 6.1 GiB, one
+    after another as well as together. `hash-wasm` answers there only if there is
+    neither the native addon nor `crypto.argon2`.
+  - Every worker thread has a queue of its own, and so has every installed copy of
+    this package.
 - **On the other two providers, the async paths share a small pool.** The native
   addon and the built-in both run on the libuv threadpool, which defaults to
   **four** slots, so four concurrent derivations starve every other async `fs`,
@@ -1893,7 +1917,10 @@ product budget — yet asks for roughly 25,600 OS thread create/joins.
   ```
 - **In the browser, Argon2id blocks the UI thread.** `hash-wasm` computes
   synchronously and enforces no memory ceiling of its own, which is why the
-  browser default budget is tighter. Consider tightening it further and running
+  browser default budget is tighter. Here, too, one derivation runs at a time, but
+  Chromium frees the memory of a finished one only at a later garbage collection:
+  24 at 128 MiB took 1.7 GiB one after another, and 3.1 GiB together. Consider
+  tightening the budget further and running
   decryption in a Web Worker. This is the receiver-side answer to the
   [128 MiB-decrypt caveat](#browser-argon2id-profile-32-mib-default-and-the-128-mib-decrypt-caveat)
   above: rather than trusting whoever produced the ciphertext, cap what you will

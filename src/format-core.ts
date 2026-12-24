@@ -196,12 +196,15 @@ export const MAX_GCM_PLAINTEXT_BYTES = 2 ** 36 - 32;
  *
  * First, `512 MiB` is a bound on ONE invocation, not on the process. The native
  * addon and the runtime's built-in both derive on the libuv threadpool, which
- * defaults to four slots, so the process worst case is four concurrent
+ * defaults to four slots, so their worst case is four concurrent
  * derivations: **2 GiB** at the default pool size, and proportionally more if
  * `UV_THREADPOOL_SIZE` is raised (8 GiB at 16). Widening the pool buys
  * event-loop responsiveness at the cost of peak memory, so under attack it
- * makes the amplification worse rather than better. Bounding concurrency
- * belongs to the application.
+ * makes the amplification worse rather than better. `hash-wasm` works on one
+ * derivation at a time in each engine, but a finished one can keep its memory
+ * until a garbage collection (measured on Node 26 and in Chromium), and the calls
+ * that wait keep their data or an open file. Bounding concurrency belongs to the
+ * application.
  *
  * Second, the reason the browser is singled out above is `hash-wasm`'s
  * synchronous execution, and **that property travels with the provider, not

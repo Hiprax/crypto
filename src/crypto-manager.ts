@@ -1167,7 +1167,8 @@ export class CryptoManager extends CryptoCore {
    * ```
    *
    * @param password - User password
-   * @param salt - Random salt
+   * @param salt - Random salt. The method copies it before it returns the promise,
+   *   and reads `overrides` as early, so both may be changed right after the call
    * @param overrides - Optional overrides for Argon2 parameters (used when
    *   decrypting v1 and v3 ciphertexts that embed parameters that differ from this
    *   CryptoManager's configured defaults). Unpoliced; see the security note.
@@ -1204,6 +1205,15 @@ export class CryptoManager extends CryptoCore {
       // provider cannot hide why it was refused.
       const normalizedPassword = this.normalizePassword(password);
 
+      // Also before the first `await`: the caller's code runs while the provider
+      // loads and, on `hash-wasm`, while the call waits for its turn. Whatever it
+      // does to its salt or its `overrides` then must not change the key.
+      const ownSalt = Buffer.from(salt);
+      const memoryCost = overrides?.memoryCost ?? this.argon2Options.memoryCost;
+      const timeCost = overrides?.timeCost ?? this.argon2Options.timeCost;
+      const parallelism =
+        overrides?.parallelism ?? this.argon2Options.parallelism;
+
       // Lazy-load an Argon2id hasher on first use. The loader tries the
       // native `argon2` module first, then the runtime's own `crypto.argon2`
       // (Node >= 24.7.0, no install required), then the pure-WASM `hash-wasm`
@@ -1216,17 +1226,12 @@ export class CryptoManager extends CryptoCore {
       // *Sync PBKDF2 methods). The catch below passes it on unchanged.
       const hasher: Argon2Hasher = await loadArgon2();
 
-      const memoryCost = overrides?.memoryCost ?? this.argon2Options.memoryCost;
-      const timeCost = overrides?.timeCost ?? this.argon2Options.timeCost;
-      const parallelism =
-        overrides?.parallelism ?? this.argon2Options.parallelism;
-
       const key = await hasher.hash(normalizedPassword, {
         memoryCost,
         timeCost,
         parallelism,
         hashLength: this.argon2Options.hashLength,
-        salt,
+        salt: ownSalt,
       });
 
       // Ensure we get exactly the key length we need

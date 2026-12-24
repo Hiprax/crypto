@@ -2324,10 +2324,11 @@ export abstract class CryptoCore {
    * @param data - the ciphertext bytes. NOT mutated or scrubbed. Unlike the
    *   plaintext of {@link encryptBytes} they are not copied, and they are read
    *   again after the key derivation, so leave them alone until the promise has
-   *   settled. A change in the meantime can make the call fail or, if a whole
-   *   other ciphertext was written there, return the content of that one. In the
-   *   browser they must not lie in a `SharedArrayBuffer` or a resizable
-   *   `ArrayBuffer`: Web Crypto refuses both (`DECRYPTION_FAILED`).
+   *   settled. A change in the meantime can make the call fail. If a whole other
+   *   ciphertext is written there during the key derivation, it does fail: the key
+   *   belongs to the first one. In the browser they must not lie in a
+   *   `SharedArrayBuffer` or a resizable `ArrayBuffer`: Web Crypto refuses both
+   *   (`DECRYPTION_FAILED`).
    * @param password - decryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)

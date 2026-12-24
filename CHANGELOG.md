@@ -82,6 +82,14 @@
 
 ### Fixed
 
+- **A native `argon2` package that fails to load for a moment no longer leaves the process on a slower provider**
+  (`src/engine.node.ts`, `README.md`, `src/__tests__/argon2-transient-load.test.ts`). The provider that loads first answers
+  until the process ends. So one missing file descriptor at the first derivation meant, on Node 22, `hash-wasm` until a
+  restart, and `hash-wasm` blocks the event loop. The package is now tried again after 25 ms and after another 100 ms, if
+  the first error is `EMFILE`, `ENFILE`, `EAGAIN`, `EBUSY`, `EINTR`, `ETIMEDOUT` or `No native build was found`. On a platform
+  without a binary this costs 125 ms once per process, or on every call if no other provider loads either. A failure that
+  lasts longer, or that Node reports with another error, still leads to the next provider: README "Which provider answered,
+  and why it matters" has the details, and corrects what it said about recovery.
 - **In the browser, `encryptBytes` and `encryptContainer` accept a view of a `SharedArrayBuffer` or of a resizable
   `ArrayBuffer`** (`src/core.ts`, `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/browser/interop.browser.test.ts`).
   They failed with `ENCRYPTION_FAILED` and `CONTAINER_ENCRYPTION_FAILED`, because Web Crypto refuses such memory; now it is
@@ -118,6 +126,17 @@
 
 ### Security
 
+- **`hash-wasm` derives one key at a time** (`src/engine.node.ts`, `src/engine.web.ts`, `src/format-core.ts`, `README.md`,
+  `SECURITY.md`, `src/__tests__/argon2-queue.test.ts`), in Node and in the browser. Derivations that were started together
+  each held their full memory: twelve small ciphertexts at the highest memory cost that the default limits accept (512 MiB)
+  took 6.1 GiB, and now take 0.6 GiB on Node 22 and 24. On Node 26 the peak is as high as before, because the memory of a finished derivation
+  stays there until a garbage collection. A failed derivation does not hold up the ones behind it. The queue does not limit
+  how many calls wait: README "What this does not buy you". The native `argon2` package and Node's built-in are not affected.
+- **`deriveKey` uses the salt and the cost it was called with** (`src/crypto-manager.ts`, `README.md`,
+  `src/__tests__/argon2-queue.test.ts`). It read both only after it had waited for the Argon2id provider. A caller that
+  reused the salt buffer or the `overrides` object right after the call got another key, without an error. For the same
+  reason `decryptBytes` and `decryptContainer` now fail if the caller writes a whole other ciphertext over the given one
+  while they work; they could return the content of the other one (`src/engine.node.ts`, `src/engine.web.ts`).
 - **`encryptBytes` and `encryptContainer` seal the data as it was at the call** (`src/core.ts`, `README.md`,
   `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/secret-hygiene.test.ts`,
   `src/__tests__/browser/interop.browser.test.ts`). They read the array again after the key derivation. An application that

@@ -195,7 +195,8 @@ just through the normal channel:
   threadpool when the resolved provider is the native addon or the runtime's
   built-in, so concurrency control and rate limiting are yours; and when the
   resolved provider is `hash-wasm` the async paths do not use that pool at all
-  but derive on the calling thread, blocking the event loop for the duration
+  but derive on the calling thread, one key after another, blocking the event loop
+  for the duration
   (measured 694 ms at the 128 MiB default and 6,309 ms at the Node decrypt
   budget's ceiling, with zero timer ticks in both). Since both Argon2id packages
   are optional and a failed native build does not fail an install, a deployment
@@ -455,8 +456,15 @@ please call that out explicitly in the report.
   `maxWork: 2 ** 20`, while `maxTimeCost`, `maxParallelism` and
   `maxPbkdf2Iterations` are identical to Node's. It is tighter because its only
   Argon2id provider blocks the calling thread and enforces no memory ceiling of
-  its own. Note that the Node ceilings bound ONE invocation: with the four-slot
-  libuv threadpool the process worst case is four concurrent derivations. Each omitted ceiling widens to the instance's own configured cost, so
+  its own. Note that the ceilings bound ONE derivation. How many are at work at the
+  same time depends on the provider: the native addon and Node's built-in run on
+  the libuv threadpool, so at most four by default, and `hash-wasm` runs one at a
+  time, in Node and in the browser (since v1.11.0; each worker thread and each
+  installed copy of the package counts for itself). Neither limits how many calls
+  are waiting, and each of those keeps its data in memory or, in the file methods, a
+  file open, so a limit on requests is yours to set. Nor does one at a time always mean the memory of one: on Node 26,
+  and for a while in Chromium, a finished `hash-wasm` derivation keeps its memory
+  until a garbage collection. Each omitted ceiling widens to the instance's own configured cost, so
   a manager can always decrypt its own output, unless you set a ceiling below that
   cost or a floor above it. The optional `minWork` / `minPbkdf2Iterations` floors default to off.
 

@@ -897,11 +897,11 @@ function hasNeverRetryCode(error: Error): boolean {
  *
  * A `CryptoError` is retried only on evidence that the same call can succeed
  * later: its `cause` is one of the {@link TRANSIENT_ERROR_CODES}, or no Argon2id
- * provider could be loaded (the loader tries again on the next call, and
- * trying is cheap). Every other `CryptoError`, whatever its type, is taken to
- * have a fixed reason. Repeating it repeats the cost, and a wrong password costs
- * a full key derivation each time, which an attacker who controls the input
- * could use.
+ * provider could be loaded (the loader tries again on the next call, which costs
+ * little: at most about an eighth of a second of waiting). Every other
+ * `CryptoError`, whatever its type, is taken to have a fixed reason. Repeating it
+ * repeats the cost, and a wrong password costs a full key derivation each time,
+ * which an attacker who controls the input could use.
  *
  * An error that is not a `CryptoError` says nothing about its reason, usually
  * comes from the caller's own code, and is retried. There are two exceptions: the

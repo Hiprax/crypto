@@ -658,9 +658,11 @@ callers can make informed decisions:
   documented in the README "Threat Model" under "String-copy memory
   leaks via V8".
 - **`defaultPassphrase` retention.** The `defaultPassphrase` constructor
-  option is stored on the `CryptoManager` instance as a regular V8
-  string field. This is a deliberate design trade-off (convenience over
-  scrubability) and the library cannot zero it. The passphrase remains
+  option is held by the `CryptoManager` instance as a regular V8
+  string. This is a deliberate design trade-off (convenience over
+  scrubability) and the library cannot zero it. By default, printing,
+  serialising or copying the manager does not show it; README "Password
+  Requirements" names the exceptions. The passphrase remains
   resident for the full lifetime of the manager instance, plus any
   unbounded GC tail for V8-internal copies. For sensitive workloads,
   prefer passing the password explicitly to each encrypt/decrypt call

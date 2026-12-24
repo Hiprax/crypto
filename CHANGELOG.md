@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Security
+
+- **A manager no longer shows its `defaultPassphrase` when it is printed, serialised or copied** (`src/core.ts`,
+  `src/types.ts`, `README.md`, `SECURITY.md`, `src/__tests__/held-passphrase.test.ts`). The passphrase was an ordinary
+  property, so `console.log(manager)`, `JSON.stringify(manager)`, an error report or a spread copy contained it in clear
+  text. If a manager that holds one may have been logged, treat that passphrase as exposed and replace it. Calls without
+  a password, subclasses that read `this.defaultPassphrase` and a `Proxy` around a manager work as before, and the type
+  declarations are the same. Code that reads the property on purpose still gets it: `README.md` names the exceptions. A
+  copy made with a spread or `Object.assign` no longer carries the passphrase, and assigning another one to a sealed or
+  frozen manager now always throws a `TypeError`.
+
 ## [1.10.0] - 2026-12-22
 
 ### Added

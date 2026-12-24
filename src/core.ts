@@ -325,6 +325,38 @@ function snapshotOptions(
 }
 
 /**
+ * Give `manager` its own `defaultPassphrase` property, `undefined` when it holds
+ * none. The passphrase lives in a closure behind a non-enumerable accessor, so
+ * printing, serialising or copying a manager does not show it, while subclasses
+ * and a `Proxy` around the manager still read it as a plain property.
+ *
+ * - The property is always defined. Without an own one, a `defaultPassphrase`
+ *   planted on `Object.prototype` would be used as the passphrase.
+ * - The descriptor has no prototype, because an inherited `value` or `writable`
+ *   beside a getter makes `defineProperty` throw.
+ * - It is configurable, because the setter defines it again and because a
+ *   subclass may declare a field of this name.
+ * - The setter defines the property again on the object that was written to, as
+ *   a write to a plain property does. A shared variable would let a write to a
+ *   frozen manager, or to an object that inherits from this one, change the
+ *   passphrase held here.
+ */
+function holdPassphrase(manager: object, passphrase: string | undefined): void {
+  Object.defineProperty(
+    manager,
+    'defaultPassphrase',
+    Object.assign(Object.create(null) as PropertyDescriptor, {
+      enumerable: false,
+      configurable: true,
+      get: (): string | undefined => passphrase,
+      set(this: object, next: string | undefined): void {
+        holdPassphrase(this, next);
+      },
+    })
+  );
+}
+
+/**
  * Pure (static) password-strength validator. Does NOT depend on any
  * `CryptoCore` instance state — it is a deterministic function of the
  * password string alone. Extracted to module scope so that the
@@ -879,6 +911,12 @@ export abstract class CryptoCore {
    * immutable and GC-managed, so the library cannot scrub this value with
    * `secureClear` (which only zero-fills byte-array allocations).
    *
+   * **Not shown by default:** the property is a non-enumerable accessor, so
+   * printing, serialising or copying the manager leaves it out. Reading it
+   * returns it, and so does `util.inspect` with both `showHidden` and
+   * `getters`. A field of this name declared by a subclass can replace the
+   * accessor, and is then printed like any other field.
+   *
    * **Lifetime:** the passphrase stays resident in process memory for the
    * full lifetime of this instance, plus an unbounded GC tail for any
    * internal V8 string copies created along the way. Long-lived managers
@@ -888,7 +926,7 @@ export abstract class CryptoCore {
    * password explicitly to each encrypt/decrypt call rather than relying
    * on `defaultPassphrase`.
    */
-  protected readonly defaultPassphrase?: string;
+  declare protected readonly defaultPassphrase?: string;
   protected readonly legacyMode: LegacyMode;
   protected readonly pbkdf2Iterations: number;
   protected readonly legacyPbkdf2Iterations: number;
@@ -1112,6 +1150,7 @@ export abstract class CryptoCore {
     // Callers who need to decrypt legacy data encrypted under a weak
     // password can opt out via `skipPasswordValidation: true`. This flag
     // does NOT bypass NFC normalisation in the KDF paths.
+    let heldPassphrase: string | undefined;
     if (
       options.defaultPassphrase !== undefined &&
       options.defaultPassphrase !== ''
@@ -1130,8 +1169,9 @@ export abstract class CryptoCore {
           'WEAK_PASSWORD'
         );
       }
-      this.defaultPassphrase = options.defaultPassphrase;
+      heldPassphrase = options.defaultPassphrase;
     }
+    holdPassphrase(this, heldPassphrase);
 
     // Argon2id parameters. `type` is hardcoded to the numeric Argon2id
     // identifier (`2`) rather than read from a runtime engine module so that

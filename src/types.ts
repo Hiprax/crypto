@@ -213,7 +213,9 @@ export interface CryptoManagerOptions {
    *
    * The threat-model implication is documented in the README "Threat Model"
    * section under "Memory hygiene for buffer-resident secrets" and in
-   * SECURITY.md. For long-lived processes that handle sensitive data,
+   * SECURITY.md. By default, printing, serialising or copying the manager does
+   * not show the passphrase; the README "Password Requirements" section names
+   * the exceptions. For long-lived processes that handle sensitive data,
    * **prefer passing the password explicitly to each encrypt/decrypt call**
    * rather than configuring a `defaultPassphrase` — that keeps the
    * password's V8-string lifetime bounded by the call frame rather than

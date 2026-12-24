@@ -26,7 +26,7 @@
  *     normalises the password to Unicode NFC before calling
  *     {@link CryptoEngine.deriveArgon2id}; the engine hashes the exact string
  *     it is handed. This mirrors the existing `deriveKey`/`deriveKeySync`
- *     behaviour (which normalise once, at the call site) and keeps
+ *     behaviour (all of them use the core's `normalizePassword`) and keeps
  *     normalisation from being duplicated — or, worse, diverging — across the
  *     Node and Web engines.
  */

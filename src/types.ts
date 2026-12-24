@@ -187,7 +187,11 @@ export interface CryptoManagerOptions {
   timeCost?: number;
   /** Argon2 parallelism (default: 1) */
   parallelism?: number;
-  /** Custom AAD (Additional Authenticated Data) */
+  /**
+   * Custom AAD (Additional Authenticated Data). A lone surrogate in it is
+   * refused with `INVALID_AAD`: it would be encoded as U+FFFD, and two different
+   * contexts would be the same one.
+   */
   aad?: string;
   /**
    * Default passphrase to use when the `password` argument of an
@@ -223,6 +227,11 @@ export interface CryptoManagerOptions {
    *
    * Setting `defaultPassphrase: ''` is treated as "not set" and is
    * NOT stored.
+   *
+   * A passphrase with a lone surrogate (`PASSWORD_NOT_WELL_FORMED`) or more than
+   * 128 combining marks in a row (`PASSWORD_TOO_MANY_COMBINING_MARKS`) is refused
+   * at construction, as every method refuses such a password. The README section
+   * "Passwords that are refused" tells how to open old data sealed under one.
    */
   defaultPassphrase?: string;
   /**
@@ -261,7 +270,8 @@ export interface CryptoManagerOptions {
    * `encryptBytes`, `encryptContainer`, `encryptFile` and the sync siblings
    * still enforce the strength rules on whatever password they end up using. It
    * also does NOT affect Unicode normalisation: passwords are still
-   * NFC-normalised before key derivation regardless of this flag.
+   * NFC-normalised before key derivation regardless of this flag, and one with a
+   * lone surrogate or too many combining marks is still refused.
    */
   skipPasswordValidation?: boolean;
   /**
@@ -499,9 +509,10 @@ export interface ContainerMetadataInput {
  * cross-checked against the decrypted payload during the integrity verify).
  *
  * Whoever sealed the container chose `filename` and `mime`, and both are returned
- * unchanged. Authenticated means that nobody altered them since, not that they are
- * safe to use: `filename` can be `../../x`, `CON` or hold control characters. Pass
- * a value through `sanitizeFilename` (Node build) before it names a file.
+ * as they were sealed (a lone surrogate was sealed as U+FFFD). Authenticated means
+ * that nobody altered them since, not that they are safe to use: `filename` can be
+ * `../../x`, `CON` or hold control characters. Pass a value through
+ * `sanitizeFilename` (Node build) before it names a file.
  */
 export interface ContainerMetadata {
   /** Filename as the producer wrote it, if any. Not safe to use as a path. */

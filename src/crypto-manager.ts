@@ -691,6 +691,9 @@ export class CryptoManager extends CryptoCore {
    *   CryptoManager's configured defaults). Unpoliced; see the security note.
    * @returns Derived key
    * @throws CryptoError if derivation fails
+   * @throws CryptoError `INVALID_INPUT` / `PASSWORD_NOT_WELL_FORMED` or
+   *   `PASSWORD_TOO_MANY_COMBINING_MARKS` if the password contains a lone
+   *   surrogate or more than 128 combining marks in a row
    */
   public async deriveKey(
     password: string,
@@ -713,36 +716,27 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Lazy-load an Argon2id hasher on first use. The loader tries the
-    // native `argon2` module first, then the runtime's own `crypto.argon2`
-    // (Node >= 24.7.0, no install required), then the pure-WASM `hash-wasm`
-    // module; all three are RFC 9106 Argon2id implementations and produce
-    // bit-identical raw output for the same parameters, so which one answers
-    // never changes ciphertext compatibility. If ALL THREE fail (no build
-    // tools, a Node older than 24.7.0, AND no hash-wasm installed), this
-    // throws CryptoError with code `ARGON2_NOT_AVAILABLE` and an actionable
-    // message naming every fix path (build tools / a newer Node / hash-wasm /
-    // *Sync PBKDF2 methods).
-    // We do NOT wrap this in the try/catch below because we want the
-    // load failure to bubble up with its own specific error code, not
-    // get rewritten as `KEY_DERIVATION_FAILED`.
-    const hasher: Argon2Hasher = await loadArgon2();
-
     try {
+      // First, so that a password that is refused loads nothing, and a missing
+      // provider cannot hide why it was refused.
+      const normalizedPassword = this.normalizePassword(password);
+
+      // Lazy-load an Argon2id hasher on first use. The loader tries the
+      // native `argon2` module first, then the runtime's own `crypto.argon2`
+      // (Node >= 24.7.0, no install required), then the pure-WASM `hash-wasm`
+      // module; all three are RFC 9106 Argon2id implementations and produce
+      // bit-identical raw output for the same parameters, so which one answers
+      // never changes ciphertext compatibility. If ALL THREE fail (no build
+      // tools, a Node older than 24.7.0, AND no hash-wasm installed), this
+      // throws CryptoError with code `ARGON2_NOT_AVAILABLE` and an actionable
+      // message naming every fix path (build tools / a newer Node / hash-wasm /
+      // *Sync PBKDF2 methods). The catch below passes it on unchanged.
+      const hasher: Argon2Hasher = await loadArgon2();
+
       const memoryCost = overrides?.memoryCost ?? this.argon2Options.memoryCost;
       const timeCost = overrides?.timeCost ?? this.argon2Options.timeCost;
       const parallelism =
         overrides?.parallelism ?? this.argon2Options.parallelism;
-
-      // Apply Unicode NFC normalisation so visually-identical passwords
-      // produce the same key regardless of how the input method composed
-      // them. Without this, `'café'` typed via a precomposed `é`
-      // (U+00E9, NFC) and the same character typed via `e` + combining
-      // acute (U+0065 U+0301, NFD) would derive different keys despite
-      // looking identical to the user. NFC is the form most input
-      // methods produce and is the canonical W3C recommendation for
-      // text-on-the-wire.
-      const normalizedPassword = password.normalize('NFC');
 
       const key = await hasher.hash(normalizedPassword, {
         memoryCost,
@@ -755,8 +749,9 @@ export class CryptoManager extends CryptoCore {
       // Ensure we get exactly the key length we need
       return key.subarray(0, this.keyLength);
     } catch (error) {
-      // Preserve `ARGON2_NOT_AVAILABLE` and any other CryptoError thrown
-      // upstream — only wrap genuinely opaque errors from argon2.hash().
+      // Preserve `ARGON2_NOT_AVAILABLE`, a refused password and any other
+      // CryptoError — only wrap genuinely opaque errors, from argon2.hash() or
+      // from normalising a string near the engine's length limit.
       if (error instanceof CryptoError) {
         throw error;
       }
@@ -790,6 +785,8 @@ export class CryptoManager extends CryptoCore {
    *   Unpoliced; see the security note.
    * @returns Derived key
    * @throws CryptoError if derivation fails
+   * @throws CryptoError `INVALID_INPUT` / `PASSWORD_NOT_WELL_FORMED` or
+   *   `PASSWORD_TOO_MANY_COMBINING_MARKS`, as in {@link deriveKey}
    */
   public deriveKeySync(
     password: string,
@@ -819,13 +816,9 @@ export class CryptoManager extends CryptoCore {
       // instance-configured iteration count, which defaults to 600,000
       // (OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256).
       const effectiveIterations = iterations ?? this.pbkdf2Iterations;
-      // Apply Unicode NFC normalisation so visually-identical passwords
-      // produce the same key regardless of how the input method composed
-      // them. See the matching note in `deriveKey` (async path) for the
-      // detailed rationale; the same hazard applies to PBKDF2-HMAC-SHA256
-      // because Node's `crypto.pbkdf2Sync` UTF-8-encodes the string and
-      // hashes the resulting bytes verbatim.
-      const normalizedPassword = password.normalize('NFC');
+      // `crypto.pbkdf2Sync` encodes the string as UTF-8 and hashes those bytes,
+      // so it needs the normalised form as much as Argon2id does.
+      const normalizedPassword = this.normalizePassword(password);
       const key = crypto.pbkdf2Sync(
         normalizedPassword,
         salt,
@@ -836,6 +829,10 @@ export class CryptoManager extends CryptoCore {
 
       return key;
     } catch (error) {
+      // A refused password, as in `deriveKey`.
+      if (error instanceof CryptoError) {
+        throw error;
+      }
       throw new CryptoError(
         `Synchronous key derivation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
@@ -1432,7 +1429,7 @@ export class CryptoManager extends CryptoCore {
    * Encrypt text with password (synchronous version)
    * @param text - Text to encrypt (the empty string `''` is accepted and
    *   produces a valid authenticated ciphertext; only `null` and `undefined`
-   *   are rejected)
+   *   are rejected). A lone surrogate comes back as U+FFFD, as in `encryptText`
    * @param password - Encryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)

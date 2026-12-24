@@ -2,8 +2,38 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Some passwords, and an `aad` with a lone surrogate, are refused; 1.10.0 accepted them** (`src/core.ts`,
+  `src/crypto-manager.ts`, `src/types.ts`, `README.md`). Every method that derives a key, `deriveKey` and `deriveKeySync`
+  included, refuses a password with a lone surrogate (half of a UTF-16 pair) with the new code
+  `PASSWORD_NOT_WELL_FORMED`, and one with more than 128 combining marks in a row with the new code
+  `PASSWORD_TOO_MANY_COMBINING_MARKS`, both of type `INVALID_INPUT`, when it encrypts and when it decrypts. The
+  constructor refuses such a `defaultPassphrase` with the same codes, also with `skipPasswordValidation: true`, and an
+  `aad` with a lone surrogate with `INVALID_AAD`. No option turns this off. All other passwords give the same keys as
+  before. Data sealed under such a password by 1.10.0 or older can be recovered:
+  - Lone surrogate: `value.replace(/\p{Surrogate}/gu, '\uFFFD')` gives the same key, or the same `aad`, that 1.10.0 used.
+    For a password, use it only to open old data, and seal that again under another one (README "Passwords that are
+    refused").
+  - Combining marks: open the data with 1.10.0, installed beside this version under another name
+    (`npm install crypto-old@npm:@hiprax/crypto@1.10.0`), and seal it again under a password within the limit.
+- **`secureStringCompare` compares UTF-16 code units instead of UTF-8 bytes** (`src/utils.ts`, `README.md`). Two strings
+  that differ only in a lone surrogate were equal and are now different. For well-formed strings the answers are the same.
+
 ### Security
 
+- **A long run of combining marks in a password can no longer stop the process for seconds** (`src/core.ts`,
+  `src/crypto-manager.ts`, `README.md`, `SECURITY.md`, `src/__tests__/password-gate.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). Unicode normalisation takes quadratic time on such a run and works on
+  the calling thread, before the key derivation. 100 KB of them could block the event loop for seconds, on encryption and
+  on decryption. A password with such a run is now refused before it is normalised. The time a password takes still grows
+  in proportion to its length, so set a maximum length for passwords that come from a request.
+- **Different passwords no longer open the same data because of ill-formed Unicode** (`src/core.ts`,
+  `src/crypto-manager.ts`, `README.md`, `SECURITY.md`, `src/__tests__/password-gate.test.ts`). Encoding turns every lone
+  surrogate into U+FFFD, so passwords that differed only there gave the same key, also for a v3 ciphertext, which is
+  meant to open under one password only.
+- **`secureStringCompare` clears its copies of both strings** (`src/utils.ts`, `README.md`, `src/__tests__/utils.test.ts`).
+  Short strings were copied into memory that Node shares between small buffers, and stayed there.
 - **A manager no longer shows its `defaultPassphrase` when it is printed, serialised or copied** (`src/core.ts`,
   `src/types.ts`, `README.md`, `SECURITY.md`, `src/__tests__/held-passphrase.test.ts`). The passphrase was an ordinary
   property, so `console.log(manager)`, `JSON.stringify(manager)`, an error report or a spread copy contained it in clear

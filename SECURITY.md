@@ -111,6 +111,10 @@ treated as security incidents:
   blob that causes disproportionate CPU, memory, thread or event-loop
   consumption _before_ authentication is in scope, and is bounded by the
   wire-format caps together with the per-instance `decryptKdfLimits` budget.
+  The same is true of a password: normalising a long run of combining marks takes
+  quadratic time, so a password with more than 128 in a row is refused before that
+  (`PASSWORD_TOO_MANY_COMBINING_MARKS`), and the remaining work grows in proportion
+  to its length.
   This is distinct from the large-input exclusion below: the concern is
   amplification relative to input size, not cost proportional to it.
 - **Guessing amplification from the construction.** AES-GCM is not
@@ -136,8 +140,12 @@ treated as security incidents:
   by design: Unicode spellings of one password with the same NFC form (every
   method), and, in the synchronous methods only, passwords that PBKDF2 itself does
   not tell apart, such as one with and without a NUL character at its end (see
-  `README.md`, "Key-committing format (v3)"). The low-level `decryptData` and containers are not covered by these
-  options; for containers see "Containers and key commitment" below.
+  `README.md`, "Key-committing format (v3)"). Passwords that differ only in a lone
+  surrogate are not an exception, although every encoder would write the same bytes
+  for them: every method that derives a key refuses a password with one
+  (`PASSWORD_NOT_WELL_FORMED`), when it encrypts and when it decrypts. The two
+  key-commitment options do not cover the low-level `decryptData` and containers;
+  for containers see "Containers and key commitment" below.
 - **Path handling.** In scope: a path that `validatePath` accepts although its
   documented rules exclude it, for example one that resolves outside
   `allowedRoot`; a string that `sanitizeFilename` turns into a name that leaves
@@ -149,8 +157,8 @@ treated as security incidents:
   create missing output directories. `validatePath` looks only at the text of a
   path and does not see symbolic links. An application that takes a path from
   someone else has to check it first; `README.md` "Input Validation" shows how.
-  That `decryptContainer` returns the file name and MIME type exactly as the
-  sender wrote them is documented behaviour too.
+  That `decryptContainer` returns the file name and MIME type as the sender sealed
+  them, without making them safe, is documented behaviour too.
 - **Exposure of decrypted files.** A decrypted file, or the temp file it is
   written to, that other local users can read contrary to the rules in "Files
   written by the library" below.
@@ -525,9 +533,10 @@ needed; a way to do more with it than is described here is welcome.
 - **`validatePath` with `allowedRoot: '/'`** refuses every path except `/` itself
   on POSIX systems. It fails closed.
 - **Some arguments have no upper limit**, because they are the caller's own:
-  the cost parameters of `deriveKey` and `deriveKeySync`, and the `width` of
-  `createProgressBar`, which throws a `RangeError` when the string would be too
-  long. Do not take them from untrusted input.
+  the cost parameters of `deriveKey` and `deriveKeySync`, the length of a password,
+  whose normalisation blocks the calling thread for a time in proportion to it, and
+  the `width` of `createProgressBar`, which throws a `RangeError` when the string
+  would be too long. Do not take them from untrusted input without a limit.
 - **Two functions for tests are reachable** through the
   `@hiprax/crypto/crypto-manager` subpath: `__resetArgon2ModuleCacheForTesting` and
   `__peekArgon2ProviderForTesting`. They reveal no secret and change no key. They are

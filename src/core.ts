@@ -288,6 +288,62 @@ function readOption<T extends object, K extends keyof T>(
   return undefined;
 }
 
+/**
+ * Matches a surrogate that is not half of a valid pair. The `u` flag makes the
+ * two halves of a pair one character, so they do not match. No `g` flag here or
+ * below: `test` would then remember where it stopped.
+ */
+const LONE_SURROGATE = /\p{Surrogate}/u;
+
+/**
+ * Matches more than 128 combining marks in a row.
+ *
+ * It looks for a run only where one starts, so each mark is read once or twice.
+ * Without the first group it would try again at every mark, which takes longer on
+ * runs of 128 than the normalisation this protects. A lookbehind would say the
+ * same, but Safari before 16.4 has none.
+ */
+const TOO_MANY_COMBINING_MARKS = /(?:^|\P{M})\p{M}{129}/u;
+
+/**
+ * Refuse a password that must not reach `normalize('NFC')`. The whole check takes
+ * time proportional to the length.
+ *
+ * - A lone surrogate has no UTF-8 form. Every encoder writes U+FFFD for it, so
+ *   passwords that differ only there would derive the same key.
+ * - Normalising sorts each run of combining marks, in time that grows with the
+ *   square of the run and on the calling thread. 100 KB can take seconds.
+ *
+ * A module function, because the constructor needs it before `this` is complete
+ * and must not call a method that a subclass can replace.
+ *
+ * @param name - what the message calls the value. It never contains the value.
+ */
+function assertNormalizable(
+  password: string,
+  name: 'Password' | 'defaultPassphrase'
+): void {
+  if (LONE_SURROGATE.test(password)) {
+    throw new CryptoError(
+      `${name} is not well-formed Unicode: it contains a lone surrogate, half ` +
+        'of a UTF-16 pair. Encoded, it is the same as U+FFFD, so different ' +
+        'passwords would give one key. For data sealed under such a password, ' +
+        'see "Passwords that are refused" in the README.',
+      CryptoErrorType.INVALID_INPUT,
+      'PASSWORD_NOT_WELL_FORMED'
+    );
+  }
+  if (TOO_MANY_COMBINING_MARKS.test(password)) {
+    throw new CryptoError(
+      `${name} has more than 128 combining marks in a row, which can take very ` +
+        'long to normalise. For data sealed under such a password, see ' +
+        '"Passwords that are refused" in the README.',
+      CryptoErrorType.INVALID_INPUT,
+      'PASSWORD_TOO_MANY_COMBINING_MARKS'
+    );
+  }
+}
+
 /** Every constructor option, always present as an OWN key. */
 type ManagerOptionsSnapshot = {
   readonly [K in keyof Required<CryptoManagerOptions>]:
@@ -380,6 +436,9 @@ function holdPassphrase(manager: object, passphrase: string | undefined): void {
  *     `[!@#$%^&*(),.?":{}|<>]`).
  *
  * Non-string input or `null`/`undefined` returns `false`.
+ *
+ * `true` is an answer about strength only. A password with a lone surrogate or
+ * more than 128 combining marks in a row is refused when a key is derived.
  *
  * @param password - The password to validate.
  * @returns `true` iff the password meets either acceptance rule.
@@ -1149,7 +1208,9 @@ export abstract class CryptoCore {
     //
     // Callers who need to decrypt legacy data encrypted under a weak
     // password can opt out via `skipPasswordValidation: true`. This flag
-    // does NOT bypass NFC normalisation in the KDF paths.
+    // does NOT bypass NFC normalisation in the KDF paths, nor the check in
+    // front of it, which is made here as well so that it does not wait for the
+    // first call. With the flag, a value that is not a string is refused at use.
     let heldPassphrase: string | undefined;
     if (
       options.defaultPassphrase !== undefined &&
@@ -1168,6 +1229,9 @@ export abstract class CryptoCore {
           CryptoErrorType.INVALID_PASSWORD,
           'WEAK_PASSWORD'
         );
+      }
+      if (typeof options.defaultPassphrase === 'string') {
+        assertNormalizable(options.defaultPassphrase, 'defaultPassphrase');
       }
       heldPassphrase = options.defaultPassphrase;
     }
@@ -1220,6 +1284,16 @@ export abstract class CryptoCore {
     if (options.aad !== undefined && typeof options.aad !== 'string') {
       throw new CryptoError(
         'aad must be a string',
+        CryptoErrorType.INVALID_INPUT,
+        'INVALID_AAD'
+      );
+    }
+    // Two contexts that differ only in a lone surrogate would be the same one.
+    if (options.aad !== undefined && LONE_SURROGATE.test(options.aad)) {
+      throw new CryptoError(
+        'aad is not well-formed Unicode: it contains a lone surrogate, half of ' +
+          'a UTF-16 pair, which would be encoded as U+FFFD. For data sealed ' +
+          'with such an aad, see "Passwords that are refused" in the README.',
         CryptoErrorType.INVALID_INPUT,
         'INVALID_AAD'
       );
@@ -1861,7 +1935,8 @@ export abstract class CryptoCore {
    *   still decrypts.
    * @returns the derived key bytes (`keyLength` bytes)
    * @throws CryptoError if derivation fails (`INVALID_PASSWORD`,
-   *   `INVALID_SALT`, `ARGON2_NOT_AVAILABLE`, or `KEY_DERIVATION_FAILED`)
+   *   `INVALID_SALT`, a code of {@link normalizePassword},
+   *   `ARGON2_NOT_AVAILABLE`, or `KEY_DERIVATION_FAILED`)
    */
   private async deriveKeyBytes(
     password: string,
@@ -1890,13 +1965,8 @@ export abstract class CryptoCore {
       const parallelism =
         overrides?.parallelism ?? this.argon2Options.parallelism;
 
-      // Apply Unicode NFC normalisation so visually-identical passwords
-      // produce the same key regardless of how the input method composed
-      // them (e.g. precomposed `é` U+00E9 vs `e` + combining acute). NFC is
-      // the canonical W3C recommendation for text-on-the-wire and matches
-      // the Node subclass's `deriveKey`/`deriveKeySync` behaviour. The
-      // engine hashes the exact string it is handed (engine contract).
-      const normalizedPassword = password.normalize('NFC');
+      // The engine hashes the exact string it is handed (engine contract).
+      const normalizedPassword = this.normalizePassword(password);
 
       const key = await this.engine.deriveArgon2id(normalizedPassword, salt, {
         memoryCost,
@@ -2281,7 +2351,8 @@ export abstract class CryptoCore {
    * as `TEXT_ENCRYPTION_FAILED` (defence in depth — {@link encryptBytes}
    * already maps engine failures to `CryptoError`).
    *
-   * @param text - text to encrypt
+   * @param text - text to encrypt. A lone surrogate in it, for example from an
+   *   emoji that was cut in half, has no UTF-8 form and comes back as U+FFFD
    * @param password - encryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
@@ -2624,6 +2695,28 @@ export abstract class CryptoCore {
   }
 
   /**
+   * Turn a password into the string a key is derived from. The only gate in
+   * front of a key derivation, and the only place that normalises a password:
+   * every method that derives a key calls this first.
+   *
+   * Unicode NFC gives passwords that look the same the same key, however the
+   * input method composed them: a precomposed `é` (U+00E9), or `e` with a
+   * combining acute accent. It is the form most input methods produce and the
+   * W3C recommends for text. Two kinds of password are refused before that, on
+   * decryption too: see {@link assertNormalizable}.
+   *
+   * @param password - a non-empty string, see {@link resolvePassword}
+   * @returns the password in NFC
+   * @throws CryptoError `INVALID_INPUT` / `PASSWORD_NOT_WELL_FORMED` if it
+   *   contains a lone surrogate, or `PASSWORD_TOO_MANY_COMBINING_MARKS` if it has
+   *   more than 128 combining marks in a row. The message never contains it.
+   */
+  protected normalizePassword(password: string): string {
+    assertNormalizable(password, 'Password');
+    return password.normalize('NFC');
+  }
+
+  /**
    * Validate password strength.
    *
    * A password is accepted if EITHER:
@@ -2637,6 +2730,9 @@ export abstract class CryptoCore {
    * Implementation delegates to the module-level {@link isValidPassword}
    * helper so the constructor can validate `defaultPassphrase` before
    * `this` is fully initialised.
+   *
+   * `true` is an answer about strength only. A password with a lone surrogate or
+   * more than 128 combining marks in a row is refused when a key is derived.
    *
    * @param password - Password to validate
    * @returns True if password meets either acceptance rule
@@ -2776,7 +2872,8 @@ export abstract class CryptoCore {
    * @param password - password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
-   * @param meta - optional `{ filename?, mime? }`; stored confidentially
+   * @param meta - optional `{ filename?, mime? }`; stored confidentially. A lone
+   *   surrogate in either comes back as U+FFFD, as in {@link encryptText}
    * @returns the v2 container bytes
    * @throws CryptoError on invalid input (`INVALID_DATA`), a missing/weak
    *   password (`INVALID_PASSWORD` / `WEAK_PASSWORD`), invalid metadata types
@@ -2968,8 +3065,8 @@ export abstract class CryptoCore {
    *   refused with `INVALID_PASSWORD`)
    * @returns `{ data, meta }` — the plaintext bytes and their
    *   `{ filename?, mime?, size }` metadata. Whoever sealed the container chose
-   *   `filename` and `mime`; they are returned unchanged, so do not use them in a
-   *   path as they are (see {@link ContainerMetadata})
+   *   `filename` and `mime`; they are returned as they were sealed, so do not use
+   *   them in a path as they are (see {@link ContainerMetadata})
    * @throws CryptoError on a non-container / foreign-version input (see
    *   {@link parseV2Container}), a wrong password or changed encrypted data
    *   (`DECRYPTION_FAILED`), a malformed metadata block

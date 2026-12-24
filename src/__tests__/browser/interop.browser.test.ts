@@ -722,6 +722,71 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
     });
   });
 
+  describe('the gate in front of the key derivation', () => {
+    // The rules rest on the Unicode tables of the engine that runs them.
+    const marks = (count: number): string =>
+      '\u0345\u0301\u0316'.repeat(count).slice(0, count);
+    const refused = {
+      'a lone high surrogate': [
+        `${PASSWORD}\ud800`,
+        'PASSWORD_NOT_WELL_FORMED',
+      ],
+      'a lone low surrogate': [`\udfff${PASSWORD}`, 'PASSWORD_NOT_WELL_FORMED'],
+      '129 combining marks': [
+        `${PASSWORD}${marks(129)}`,
+        'PASSWORD_TOO_MANY_COMBINING_MARKS',
+      ],
+      '129 combining marks beyond U+FFFF': [
+        `${'\u{1d165}'.repeat(129)}${PASSWORD}`,
+        'PASSWORD_TOO_MANY_COMBINING_MARKS',
+      ],
+    } as const;
+
+    it('refuses an ill-formed password and one with too many marks on all six methods, and at construction', async () => {
+      const bytes = utf8Encode('sealed under an ordinary password');
+      const text = await cm.encryptText('sealed text', PASSWORD);
+      const sealed = await cm.encryptBytes(bytes, PASSWORD);
+      const container = await cm.encryptContainer(bytes, PASSWORD);
+
+      for (const [what, [password, code]] of Object.entries(refused)) {
+        const attempts: Record<string, () => Promise<unknown>> = {
+          encryptText: () => cm.encryptText('x', password),
+          decryptText: () => cm.decryptText(text, password),
+          encryptBytes: () => cm.encryptBytes(bytes, password),
+          decryptBytes: () => cm.decryptBytes(sealed, password),
+          encryptContainer: () => cm.encryptContainer(bytes, password),
+          decryptContainer: () => cm.decryptContainer(container, password),
+          constructor: async () =>
+            new CryptoManager({ ...LOW_COST, defaultPassphrase: password }),
+        };
+        for (const [method, attempt] of Object.entries(attempts)) {
+          const outcome = await attempt().then(
+            () => 'resolved',
+            (error: unknown) => error
+          );
+          expect(outcome, `${method}, ${what}`).toBeInstanceOf(CryptoError);
+          expect(outcome, `${method}, ${what}`).toMatchObject({
+            type: CryptoErrorType.INVALID_INPUT,
+            code,
+          });
+        }
+      }
+    });
+
+    it('accepts 128 marks in a row, a surrogate pair and both spellings of a letter', async () => {
+      const composed = `\u{1f510} caf\u00e9 ${marks(128)} ${PASSWORD}`;
+      const decomposed = composed.replace('\u00e9', 'e\u0301');
+      expect(decomposed).not.toBe(composed);
+
+      const sealed = await cm.encryptText('either spelling', composed);
+
+      expect(await cm.decryptText(sealed, decomposed)).toBe('either spelling');
+      await expect(
+        cm.decryptText(sealed, composed.replace('\u00e9', 'e'))
+      ).rejects.toMatchObject({ code: 'DECRYPTION_FAILED' });
+    });
+  });
+
   describe('strictEncoding', () => {
     it('refuses a rewritten ciphertext string that the default manager opens, and opens the original', async () => {
       const text = 'one token, one string';

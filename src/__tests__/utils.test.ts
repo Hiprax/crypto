@@ -33,6 +33,7 @@ import { CryptoError, CryptoErrorType } from '../types';
 import { CryptoManager, isValidPassword } from '../crypto-manager';
 import { writeFile, unlink } from 'node:fs/promises';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import nodeCrypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import fc from 'fast-check';
@@ -637,6 +638,146 @@ describe('Utils', () => {
       expect(
         secureStringCompare(123 as unknown as string, 456 as unknown as string)
       ).toBe(false);
+    });
+
+    it('should tell apart strings that have the same UTF-8 form', () => {
+      // A lone surrogate has no UTF-8 form: every encoder writes U+FFFD.
+      const lookAlikes = ['\ud800', '\udbff', '\udc00', '\udfff', '\uFFFD'];
+      for (const a of lookAlikes) {
+        for (const b of lookAlikes) {
+          expect(secureStringCompare(`key ${a}`, `key ${b}`)).toBe(a === b);
+        }
+      }
+    });
+
+    it('should notice a difference in either byte of any character', () => {
+      const value = 'a\u00e9\u4e16\u{1f510}z';
+      for (let i = 0; i < value.length; i++) {
+        for (const bit of [0x0001, 0x0100]) {
+          const changed =
+            value.slice(0, i) +
+            String.fromCharCode(value.charCodeAt(i) ^ bit) +
+            value.slice(i + 1);
+          expect(secureStringCompare(value, changed)).toBe(false);
+          expect(secureStringCompare(changed, changed)).toBe(true);
+        }
+      }
+      // The same bytes in another order: U+6100 and U+0061.
+      expect(secureStringCompare('\u6100', '\u0061')).toBe(false);
+    });
+
+    it.each([
+      ['equal strings', 'first secret \u00e9', 'first secret \u00e9', true],
+      [
+        'different strings',
+        'first secret \u00e9',
+        'other secret \u00e9',
+        false,
+      ],
+      ['a shorter second one', 'first secret \u00e9', 'short', false],
+      ['a longer second one', 'short', 'first secret \u00e9', false],
+      ['an empty second one', 'first secret \u00e9', '', false],
+      ['an empty first one', '', 'first secret \u00e9', false],
+    ])(
+      'should compare %s in constant time, and clear what it compared',
+      (_what, a, b, equal) => {
+        const RealUint8Array = Uint8Array;
+        const made: Uint8Array[] = [];
+        const arrays = jest
+          .spyOn(globalThis, 'Uint8Array')
+          .mockImplementation(((length: number) => {
+            made.push(new RealUint8Array(length));
+            return made.at(-1);
+          }) as never);
+        const real = nodeCrypto.timingSafeEqual;
+        const compared: Array<{ live: Uint8Array; before: Buffer }> = [];
+        const spy = jest
+          .spyOn(nodeCrypto, 'timingSafeEqual')
+          .mockImplementation((left, right) => {
+            for (const live of [left, right] as Uint8Array[]) {
+              compared.push({ live, before: Buffer.alloc(live.length, live) });
+            }
+            return real(left, right);
+          });
+        try {
+          expect(secureStringCompare(a, b)).toBe(equal);
+        } finally {
+          spy.mockRestore();
+          arrays.mockRestore();
+        }
+
+        // One comparison, as long as the first string, whatever the second is.
+        expect(compared).toHaveLength(2);
+        const utf16 = (value: string): Buffer =>
+          Buffer.alloc(2 * value.length, value, 'utf16le');
+        expect(compared[0]?.before).toEqual(utf16(a));
+        expect(compared[1]?.before).toEqual(
+          a.length === b.length ? utf16(b) : Buffer.alloc(2 * a.length)
+        );
+        for (const { live } of compared) {
+          expect(Buffer.from(live)).toEqual(Buffer.alloc(live.length));
+        }
+        // The second string is not compared when the lengths differ, but it was
+        // copied: every array the call made is empty again.
+        expect(made.slice(0, 2).map(bytes => bytes.length)).toEqual([
+          2 * a.length,
+          2 * b.length,
+        ]);
+        for (const bytes of made) {
+          expect(Buffer.from(bytes)).toEqual(Buffer.alloc(bytes.length));
+        }
+      }
+    );
+
+    it('should clear both strings when the comparison throws', () => {
+      const compared: Uint8Array[] = [];
+      const spy = jest
+        .spyOn(nodeCrypto, 'timingSafeEqual')
+        .mockImplementation((left, right) => {
+          compared.push(left as Uint8Array, right as Uint8Array);
+          throw new Error('no comparison today');
+        });
+      try {
+        expect(() => secureStringCompare('secret', 'Secret')).toThrow(
+          'no comparison today'
+        );
+      } finally {
+        spy.mockRestore();
+      }
+
+      expect(compared.map(bytes => bytes.length)).toEqual([12, 12]);
+      for (const bytes of compared) {
+        expect([...bytes]).toEqual(Array(12).fill(0));
+      }
+    });
+
+    it('should leave neither string in the memory that small buffers share', () => {
+      // `randomBytes` does not use that memory, and `includes` reads the string
+      // itself, so only the call can put it there.
+      const sharedMemory = (): ArrayBuffer =>
+        Buffer.from('x').buffer as ArrayBuffer;
+      const holds = (memory: ArrayBuffer, value: string): boolean =>
+        Buffer.from(memory).includes(value, 0, 'utf8') ||
+        Buffer.from(memory).includes(value, 0, 'utf16le');
+      let looked = false;
+      // When the shared memory is used up, Node takes a new one. Look at a call
+      // during which that did not happen.
+      for (let attempt = 0; attempt < 10 && !looked; attempt++) {
+        const a = nodeCrypto.randomBytes(24).toString('hex');
+        const b = nodeCrypto.randomBytes(24).toString('hex');
+        const shorter = nodeCrypto.randomBytes(20).toString('hex');
+        const before = sharedMemory();
+
+        expect(secureStringCompare(a, b)).toBe(false);
+        expect(secureStringCompare(a, shorter)).toBe(false);
+
+        const after = sharedMemory();
+        for (const value of [a, b, shorter]) {
+          expect(holds(after, value)).toBe(false);
+        }
+        looked = before === after;
+      }
+      expect(looked).toBe(true);
     });
   });
 

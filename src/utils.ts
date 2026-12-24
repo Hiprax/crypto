@@ -538,7 +538,7 @@ export function isTextFile(filePath: string): boolean {
  *
  * Use it on a name before it becomes part of a path, above all on the `filename`
  * and `mime` that `decryptContainer` returns: whoever sealed the container chose
- * them, and they are returned unchanged. In this order, it:
+ * them, and they are returned as they were sealed. In this order, it:
  *
  * 1. replaces the characters `<>:"/\|?*` and each run of white space with `_`,
  *    then every other control character (`\p{Cc}`) and format character
@@ -704,8 +704,22 @@ export function isValidBase64Url(str: string): boolean {
   return isValidBase64url(str);
 }
 
+/** Write the UTF-16 code units of `value`, low byte first, into `target`. */
+function writeCodeUnits(value: string, target: Uint8Array): void {
+  for (let i = 0; i < value.length; i++) {
+    const unit = value.charCodeAt(i);
+    target[2 * i] = unit & 0xff;
+    target[2 * i + 1] = unit >>> 8;
+  }
+}
+
 /**
  * Secure string comparison (constant time)
+ *
+ * Compares the strings as they are, one UTF-16 code unit after the other: no
+ * Unicode normalisation, and two different lone surrogates are different. How
+ * long the call takes depends on the lengths, not on where the strings differ.
+ *
  * @param a - First string
  * @param b - Second string
  * @returns True if strings are equal
@@ -715,17 +729,27 @@ export function secureStringCompare(a: string, b: string): boolean {
     return false;
   }
 
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
+  // Arrays of its own, not `Buffer.from`: that writes a short string into memory
+  // which later buffers share, and nothing clears it there.
+  const unitsA = new Uint8Array(2 * a.length);
+  const unitsB = new Uint8Array(2 * b.length);
+  try {
+    writeCodeUnits(a, unitsA);
+    writeCodeUnits(b, unitsB);
 
-  if (bufA.length !== bufB.length) {
-    // Compare against a dummy buffer to avoid timing leaks on length
-    const dummy = Buffer.alloc(bufA.length);
-    crypto.timingSafeEqual(bufA, dummy);
-    return false;
+    if (unitsA.length !== unitsB.length) {
+      // `timingSafeEqual` needs equal lengths. Comparing `a` with zeros instead
+      // keeps the work the same for every string of one length, but the lengths
+      // themselves still show in the time.
+      crypto.timingSafeEqual(unitsA, new Uint8Array(unitsA.length));
+      return false;
+    }
+
+    return crypto.timingSafeEqual(unitsA, unitsB);
+  } finally {
+    unitsA.fill(0);
+    unitsB.fill(0);
   }
-
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 /**
@@ -1108,7 +1132,8 @@ export function generateUUID(): string {
 
 /**
  * Hash a string using SHA-256
- * @param input - String to hash
+ * @param input - String to hash, encoded as UTF-8. A lone surrogate has no UTF-8
+ *   form and is hashed as U+FFFD
  * @returns SHA-256 hash as hex string
  * @throws CryptoError (`INVALID_INPUT` / `INVALID_INPUT`) if `input` is not a string
  */

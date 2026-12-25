@@ -134,8 +134,16 @@ export interface DecryptKdfLimits {
    * `MEDIUM` tier is only 32 768 work); and, more importantly, a floor is in
    * direct tension with the ceilings beside it, because enforcing a minimum
    * forces a full Argon2id derivation on *your* server for every request an
-   * attacker sends. Application-level rate limiting remains the primary
-   * defence for that scenario.
+   * attacker sends. Limiting that load is up to the application (rate limiting).
+   *
+   * **A floor does not replace a ceiling**, and neither replaces a good
+   * passphrase. A manager that decrypts untrusted input with a passphrase it
+   * holds needs a random one of at least 128 bits, both floors, and all five
+   * ceilings at its own cost: `maxMemoryCost: memoryCost`, `maxTimeCost: timeCost`,
+   * `maxParallelism: parallelism`, `maxWork: memoryCost * timeCost` and
+   * `maxPbkdf2Iterations: pbkdf2Iterations`. `maxWork` alone does not bound the
+   * number of threads. The README section "Deployment rule: a held passphrase
+   * facing untrusted input" has the whole rule.
    *
    * **A floor binds headerless input too, since v1.9.0.** A v0 ciphertext
    * carries no header, so there are no attacker-supplied parameters to police
@@ -366,10 +374,18 @@ export interface CryptoManagerOptions {
    * {@link DecryptKdfLimits} for the threat this closes, the per-field
    * defaults, and why an omitted ceiling widens to this instance's own cost.
    *
-   * Omit it and the runtime defaults apply, which is the secure configuration;
-   * the option exists to tighten the budget for a service exposed to untrusted
-   * ciphertext, or to raise it deliberately in order to read a third party's
-   * unusually expensive data.
+   * Omit it and the runtime defaults apply. They keep a header from asking for the
+   * most the format can express, but they accept far more than the default cost: up
+   * to 512 MiB, or `2 ** 22` KiB-passes, for one message in Node. So set lower
+   * ceilings whenever others choose what you decrypt.
+   *
+   * **A service that decrypts untrusted input with a passphrase it holds should set
+   * all five ceilings, and both floors, to this manager's own cost.** `maxWork`
+   * alone does not bound the number of threads. See the README section "Deployment
+   * rule: a held passphrase facing untrusted input".
+   *
+   * Raise a ceiling only to read a third party's unusually expensive data that you
+   * trust.
    */
   decryptKdfLimits?: DecryptKdfLimits;
 }
@@ -514,8 +530,9 @@ export interface FileInfo {
 /**
  * Optional metadata a caller may attach to a v2 encryption container
  * (`encryptContainer`). Both fields are optional and, when present, are
- * encrypted alongside the payload — they never appear in cleartext anywhere
- * in the container bytes. `size` is NOT accepted here: it is derived from the
+ * encrypted alongside the payload, so their contents never appear in cleartext
+ * anywhere in the container bytes. The length of the two taken together is
+ * visible without the password. `size` is NOT accepted here: it is derived from the
  * data length at encryption time and returned in {@link ContainerMetadata}.
  */
 export interface ContainerMetadataInput {

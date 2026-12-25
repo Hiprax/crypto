@@ -255,9 +255,9 @@ reports and audits can reference it directly.
    HMAC-SHA-256, which the key-committing format v3 uses to make its encryption key
    and its commitment from the KDF output, is one of the standards that stay.
    Grover's algorithm yields only a quadratic speedup that parallelizes
-   poorly and is gate-depth limited — NIST's own FAQ states it will provide
-   "little or no advantage in attacking AES". The browser build introduces
-   **no new primitive**: it uses the same AES-256-GCM, Argon2id, HMAC-SHA-256, and SHA-256
+   poorly and is gate-depth limited — NIST's own FAQ considers it "quite likely"
+   that it "will provide little or no advantage in attacking AES". The browser
+   build introduces **no new primitive**: it uses the same AES-256-GCM, Argon2id, HMAC-SHA-256, and SHA-256
    (via Web Crypto and WebAssembly `hash-wasm`) over the same wire format, so
    this posture applies unchanged across runtimes. The only cross-runtime
    difference is the Argon2id default memory cost (32 MiB in the browser vs
@@ -471,6 +471,11 @@ please call that out explicitly in the report.
   until a garbage collection. Each omitted ceiling widens to the instance's own configured cost, so
   a manager can always decrypt its own output, unless you set a ceiling below that
   cost or a floor above it. The optional `minWork` / `minPbkdf2Iterations` floors default to off.
+  The defaults accept far more than the default cost, so set lower ceilings if others
+  choose what you decrypt. A service that decrypts input
+  from others with a passphrase it holds should set all five ceilings and both floors to
+  the manager's own cost (`README.md`, "Deployment rule: a held passphrase facing
+  untrusted input").
 
 See the [README](README.md) for the full parameter reference.
 
@@ -513,7 +518,9 @@ This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
   what the caller's own `progress` callback threw.
 - **Windows differs.** It has no such permission bits, so access depends on the
   folder. If the rename fails there, the data is copied to `outputPath` instead. The
-  copy follows a symbolic link at `outputPath`. If the process is killed during the
+  copy writes into what is already there: it follows a symbolic link at `outputPath`,
+  and if the file has other names (hard links), the new contents, decrypted data
+  included, appear under those names too. If the process is killed during the
   copy, the output can be incomplete or missing, and the temp file is the only
   complete version.
   The copy is not flushed to the disk, so a power failure soon after it can damage
@@ -565,9 +572,19 @@ needed; a way to do more with it than is described here is welcome.
   `CONTAINER_METADATA_MALFORMED` and `CONTAINER_INTEGRITY_FAILED` occur only after
   the password has unlocked it. With one crafted container this answers for at
   most three candidate passwords (see "Containers and key commitment" above).
-- **`decryptContainer` has no size limit of its own.** A payload of 4 GiB or more
-  cannot open, because its length has to match a 32-bit field, but it is refused
-  only after it has been decrypted. Limit the size of what you accept.
+- **`decryptContainer` has no size limit of its own, and refuses late.** In Node a
+  payload of more than 2,147,483,646 bytes (just under 2 GiB) fails, but only after
+  the key has been derived. In a browser, one of 4 GiB or more cannot open either: its
+  length has to match a 32-bit field, and that is checked after decrypting. Limit the
+  size of what you accept.
+- **A container hides its metadata, not their length.** The exact size of the payload
+  and the length of file name and MIME type taken together are visible without the
+  password. So is the size of the data in every other format.
+- **An old or a different ciphertext is not recognised.** Someone without the password
+  can send a ciphertext again, or put one in the place of another that was sealed under
+  the same password and `aad`. A separate `aad` for each purpose and record prevents the
+  second; only a value inside the encrypted data that the application checks, such as a
+  version number, prevents the first (`README.md`, "Threat Model").
 - **`legacyMode: 'auto'` spends a key derivation on malformed input.** A blob of
   60 bytes or more without a readable header is tried as the legacy v0 format, at
   the manager's own Argon2id cost, or `legacyPbkdf2Iterations` in the synchronous

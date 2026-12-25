@@ -90,6 +90,18 @@
   list of common and compromised passwords, which this library does not do; README "Password Requirements" now says so.
 - **README "REMOTE TEST EXECUTION GUIDE" names `git` and `tar` as needed by `verify` and `test:coverage` too**
   (`README.md`). It named them for `check:security` only, but the tests that run the release scripts use both on Linux.
+- **The deployment rule also bounds the cost from above, and sentences that promised more than the code does are corrected**
+  (`README.md`, `SECURITY.md`, `src/types.ts`, `src/core.ts`, `src/crypto-manager.ts`,
+  `src/__tests__/readme-examples.test.ts`). **If you followed README "Deployment rule: a held passphrase facing untrusted
+  input", add the ceilings:** it had floors only, so a message of 130 bytes could still ask for 512 MiB, eight passes and
+  16 threads. Rule and example now set all five ceilings to the manager's own cost as well. The manager then opens only
+  data sealed at exactly that memory and time cost, or that iteration count, so re-encrypt other data first. The
+  `boundedDecrypt` sketch could run more calls than its limit; it now hands its slot to the next caller, and refuses a call
+  when 100 are waiting. Also corrected: the encryption examples no longer contain passwords that could be copied; the size
+  of the data, and in a container the length of name and type taken together, are visible; one call in Node takes at most
+  2,147,483,646 bytes, except in the file methods; a ciphertext that is sent again or exchanged for another one is not
+  recognised, and `aad` prevents only the exchange; the copy on Windows also writes through hard links; NIST is quoted
+  exactly; Deno, Bun and edge platforms are not tested.
 
 ### Fixed
 

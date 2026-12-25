@@ -3083,8 +3083,10 @@ export abstract class CryptoCore {
    *     data-encryption-key (DEK); the DEK encrypts the metadata and payload.
    *  2. **Confidential metadata.** The optional `filename`/`mime` (plus the
    *     derived `size` and the plaintext SHA-256) are packed into a metadata
-   *     block that is itself encrypted under the DEK — none of it appears in
-   *     cleartext anywhere in the output bytes.
+   *     block that is itself encrypted under the DEK, so their contents do not
+   *     appear in cleartext anywhere in the output bytes. Two lengths are visible
+   *     without the password: the exact size of the payload, and the length of
+   *     `filename` and `mime` taken together.
    *  3. **End-to-end integrity.** The SHA-256 of the plaintext is embedded and
    *     re-verified on decrypt ({@link decryptContainer} throws
    *     `CONTAINER_INTEGRITY_FAILED` on mismatch), on top of the per-segment
@@ -3094,7 +3096,7 @@ export abstract class CryptoCore {
    * segments (DEK-wrap, metadata, payload), so tampering with the version, KDF
    * parameters, or any reserved byte flips every tag. The container is an
    * in-memory format (no streaming): in Node,
-   * `writeFileSync(out, await cm.encryptContainer(readFileSync(inp), pw, meta))`;
+   * `writeFileSync(out, await cm.encryptContainer(readFileSync(inp), password, meta))`;
    * in the browser, wrap the result in a `Blob`.
    *
    * @param data - plaintext bytes to seal (the empty array is accepted; the
@@ -3113,7 +3115,9 @@ export abstract class CryptoCore {
    *   `PASSWORD_TOO_MANY_COMBINING_MARKS`), invalid metadata types
    *   (`INVALID_CONTAINER_META`), oversized metadata/payload
    *   (`CONTAINER_METADATA_TOO_LARGE` / `CONTAINER_DATA_TOO_LARGE`), or an
-   *   engine failure (`CONTAINER_ENCRYPTION_FAILED`).
+   *   engine failure (`CONTAINER_ENCRYPTION_FAILED`). In Node that includes a
+   *   payload of more than `2 ** 31 - 2` bytes, the most Node passes to a cipher
+   *   in one call.
    */
   public async encryptContainer(
     data: Uint8Array,

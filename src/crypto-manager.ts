@@ -2223,7 +2223,7 @@ export class CryptoManager extends CryptoCore {
    * await crypto.encryptFile(
    *   'input.txt',
    *   'output.enc',
-   *   'MySecureP@ssw0rd123!',
+   *   password,
    *   (processed, total) => {
    *     const pct = total === 0 ? 100 : Math.round((processed / total) * 100);
    *     console.log(`encrypt ${pct}% (${processed}/${total} bytes)`);
@@ -2633,7 +2633,7 @@ export class CryptoManager extends CryptoCore {
    * await crypto.decryptFile(
    *   'output.enc',
    *   'decrypted.txt',
-   *   'MySecureP@ssw0rd123!',
+   *   password,
    *   (processed, total) => {
    *     console.log(`decrypt ${processed}/${total} bytes`);
    *   }
@@ -3117,7 +3117,7 @@ export class CryptoManager extends CryptoCore {
    * crypto.encryptFileSync(
    *   'input.txt',
    *   'output.enc',
-   *   'MySecureP@ssw0rd123!',
+   *   password,
    *   (processed, total) => console.log(`${processed}/${total} bytes`)
    * );
    * ```
@@ -3429,7 +3429,7 @@ export class CryptoManager extends CryptoCore {
    * crypto.decryptFileSync(
    *   'output.enc',
    *   'decrypted.txt',
-   *   'MySecureP@ssw0rd123!',
+   *   password,
    *   (processed, total) => console.log(`${processed}/${total} bytes`)
    * );
    * ```

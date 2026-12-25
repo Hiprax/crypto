@@ -62,8 +62,35 @@ function isUnsafeWindowsName(name: string): boolean {
   );
 }
 
+/**
+ * `text` with the letters `A` to `Z` in lower case and everything else unchanged.
+ *
+ * Windows ignores the case of other letters too, but by a table that depends on
+ * the file system and is not that of `toLowerCase`. That one turns the Kelvin sign
+ * U+212A into `k`, for example, and so makes two different directories equal.
+ */
+function foldAsciiCase(text: string): string {
+  return text.replace(/[A-Z]+/g, letters => letters.toLowerCase());
+}
+
 /** The longest file name NTFS stores, in UTF-16 units (`string.length`). */
 const MAX_FILENAME_LENGTH = 255;
+
+/**
+ * The longest file name most file systems on Linux store, in bytes of UTF-8. A name
+ * never has more UTF-16 units than bytes, so it fits on Windows and macOS as well.
+ */
+const MAX_FILENAME_BYTES = 255;
+
+/** The start of `text`, at most `limit` bytes of UTF-8, without half a character. */
+function cutToBytes(text: string, limit: number): string {
+  // `encodeInto` stops before the first character that does not fit.
+  const { read } = new TextEncoder().encodeInto(
+    text,
+    new Uint8Array(Math.max(0, limit))
+  );
+  return text.slice(0, read);
+}
 
 /** The start of `text`, at most `limit` UTF-16 units, without half a character. */
 function cutText(text: string, limit: number): string {
@@ -106,7 +133,8 @@ function fitFilename(name: string, limit: number): string {
  * hood, which returns `{ isValid: true }` when the path resolves to a
  * file the current process can open for reading. The check is purely
  * filesystem-level — it does NOT verify file content, MIME type, or
- * format integrity.
+ * format integrity. It accepts a directory as well: if only a regular file will
+ * do, ask `fs.stat` for `isFile()`.
  *
  * **Symlink behaviour:** `fs.access` follows symlinks (it operates on
  * the resolved target, not the link itself — POSIX `access(2)`
@@ -118,13 +146,10 @@ function fitFilename(name: string, limit: number): string {
  * by an untrusted source that turns out to be a symlink to
  * `/etc/shadow` (POSIX) or `C:\Windows\System32\config\SAM` (Windows)
  * will still report valid as long as the calling process has read
- * access to the target. Callers that need to defend against
- * symlink-based privilege escalation must additionally `fs.lstat` the
- * path, reject symlinks (or call `fs.realpath` and re-verify the
- * resolved target against an `allowedRoot`), and treat the resolved
- * path as the canonical input. The same caveat applies to
- * {@link validatePath} — see its JSDoc for the analogous note on
- * syntactic-only path validation.
+ * access to the target. To keep a path inside a directory, resolve it once
+ * with `fs.realpath`, check the result, and open that resolved path, as
+ * {@link validatePath} describes. `fs.lstat` is no substitute: it looks only at
+ * the last part of a path and misses a link in one of the directories before it.
  *
  * @param filePath - Path to the file
  * @returns Promise that resolves to validation result
@@ -167,9 +192,13 @@ export interface ValidatePathOptions {
    * non-empty string, every path is refused, `undefined` included: a root taken
    * from an environment variable that is not set must not switch the check off.
    *
+   * On Windows the letters `A` to `Z` match in either case. Any other letter must
+   * have the same case in the path and in the root. Otherwise the path is
+   * refused, even if Windows would open the same directory.
+   *
    * NOTE: This is a syntactic / resolved-string check. It does NOT
    * defend against symlink-based escapes — see the JSDoc on
-   * {@link ValidationResult} for details.
+   * {@link validatePath} for what to do about them.
    */
   allowedRoot?: string;
 }
@@ -211,10 +240,24 @@ export interface ValidatePathOptions {
  *   as `options`: write `paths.map(p => validatePath(p))`.
  *
  * IMPORTANT: This function does NOT touch the filesystem. It cannot
- * detect or prevent traversal via filesystem **symlinks**. Callers
- * that need symlink-aware containment checks must additionally call
- * `fs.realpath`/`fs.realpathSync` on the resolved path and re-verify
- * the result against their allowed root.
+ * detect or prevent traversal via filesystem **symlinks**. If the path can
+ * contain one, resolve it once with `fs.realpath`, check the result against the
+ * allowed root (resolved in the same way), and open THAT resolved path.
+ *
+ * Never open the original path after such a check. `link/../file` is read as text
+ * here, and also by `fs.realpath` with a callback and `fs.realpathSync`: there it
+ * means `file`. Linux and macOS follow the link first, and `..` then leads to the
+ * directory above its target. So both checks can say "inside" about a path that
+ * opens a file outside. README "Input Validation" has a complete example, also
+ * for a file that does not exist yet.
+ *
+ * It accepts some paths that can surprise:
+ *
+ * - a name that starts with `-`. A command-line program can take it for an option,
+ *   so put `./` or the directory in front of it;
+ * - on Windows, a network path such as `\\server\share\file`, whose use contacts
+ *   that server, and a device path such as `\\.\pipe\name`. An `allowedRoot` that
+ *   is an ordinary directory refuses both.
  *
  * It does not reject invisible or bidirectional Unicode characters either. They
  * do not change which file is opened, only how the path looks. To make a file
@@ -376,12 +419,13 @@ export function validatePath(
     const normalizedInput = stripTrailingSep(resolvedInput);
     const normalizedRoot = stripTrailingSep(resolvedRoot);
 
-    // On Windows the filesystem is case-insensitive — compare in a
-    // case-insensitive manner so `C:\Users` matches `c:\users`. On
-    // POSIX, paths are case-sensitive so we keep the comparison as-is.
+    // Windows ignores case, so `C:\Users` has to match `c:\users`. Only the
+    // letters A to Z are treated that way: a root that differs in another letter
+    // is refused, because the two may be different directories. On POSIX every
+    // letter counts as it is.
     const isWin = process.platform === 'win32';
-    const cmpInput = isWin ? normalizedInput.toLowerCase() : normalizedInput;
-    const cmpRoot = isWin ? normalizedRoot.toLowerCase() : normalizedRoot;
+    const cmpInput = isWin ? foldAsciiCase(normalizedInput) : normalizedInput;
+    const cmpRoot = isWin ? foldAsciiCase(normalizedRoot) : normalizedRoot;
 
     // Segment-aware prefix match: resolved input must either be equal
     // to the resolved root, or start with the resolved root followed
@@ -449,7 +493,9 @@ export function generateRandomString(length: number = 32): string {
  * The unit ladder caps at TB — values larger than 1024 TB are reported
  * in TB (e.g. `formatFileSize(1024 ** 5) === '1024 TB'`).
  *
- * `formatFileSize(0)` returns `'0 Bytes'` (zero is a legitimate size).
+ * `formatFileSize(0)` returns `'0 Bytes'` (zero is a legitimate size). A fraction
+ * of a byte, for example an average, is in `Bytes` too:
+ * `formatFileSize(0.5) === '0.5 Bytes'`. The amount is rounded to two decimals.
  *
  * Upper bound: any input strictly greater than `Number.MAX_SAFE_INTEGER`
  * (`2 ** 53 - 1`, ≈ 9 PB) throws `FILE_SIZE_TOO_LARGE`. JavaScript
@@ -510,9 +556,10 @@ export function formatFileSize(bytes: number): string {
 
   const k = 1024;
   const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(
-    Math.floor(Math.log(bytes) / Math.log(k)),
-    sizes.length - 1
+  // Below one byte the logarithm is negative, and there is no smaller unit.
+  const i = Math.max(
+    0,
+    Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1)
   );
 
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
@@ -657,20 +704,26 @@ export function sanitizeFilename(filename: string): string {
  * extension-based tooling.
  *
  * The constructed basename is also passed through {@link sanitizeFilename}
- * before being re-joined with the directory, so the result is
- * guaranteed to be at most 255 characters. For very long input names
+ * before being re-joined with the directory. It has at most 255 bytes in
+ * UTF-8, because most file systems on Linux count bytes: a name of 80 Chinese
+ * characters already has 240. For very long input names
  * (e.g. `'a'.repeat(300) + '.txt'`) the `name` portion is shortened
- * FIRST so the meaningful tail of the basename —
+ * FIRST, between two characters, so the meaningful tail of the basename —
  * `_${timestamp}_${rand}${suffix}${ext}` — is retained; without that,
  * `sanitizeFilename` would cut the timestamp + random discriminator and
  * break the uniqueness/sortability guarantees. If the suffix and the
- * extension do not fit together, the longer of the two is cut (and the
+ * extension do not fit together, the one with more bytes is cut (and the
  * other as well if it is too long by itself), never the timestamp or the
- * random part. The directory portion is
- * unaffected — only the constructed basename is sanitised, so a
- * legitimate caller-supplied directory path containing characters that
- * `sanitizeFilename` would replace (`/`, `\`, etc.) is preserved
- * verbatim.
+ * random part.
+ *
+ * The directory is not sanitised, so it keeps its separators and every other
+ * character that `sanitizeFilename` would replace. It is not kept verbatim
+ * either: `path.join` puts the result together and normalises it, so
+ * `a/../b/f.txt` gives a path in `b`. If `link` is a symbolic link, the file
+ * `link/../f.txt` can lie in another directory than the backup path then names.
+ * Resolve such a path first, with `realpath` from `node:fs/promises` or with
+ * `fs.realpathSync.native`: `fs.realpathSync`, and `fs.realpath` with a callback,
+ * read `link/..` as text too.
  *
  * @param originalPath - Original file path
  * @param suffix - Suffix to add (default: '.backup')
@@ -690,24 +743,27 @@ export function createBackupPath(
   const rand = crypto.randomBytes(3).toString('hex');
 
   // Shorten here, so that `sanitizeFilename` never has to: it cuts the part
-  // before the extension, which ends in the timestamp and the random part. One
-  // unit stays free for the `_` it puts before a reserved name such as `CON.a`.
-  const limit = MAX_FILENAME_LENGTH - 1;
+  // before the extension, which ends in the timestamp and the random part. All
+  // lengths are bytes. What the sanitizer replaces does not get longer, except by
+  // the `_` before a reserved name such as `CON.a`: one byte stays free for that.
+  const limit = MAX_FILENAME_BYTES - 1;
   const stamp = `_${timestamp}_${rand}`;
   // If the suffix and the extension do not both fit, the longer one is cut. A dot
   // at the end of the suffix would form `..` with the extension.
-  const room = limit - stamp.length;
+  const room = limit - Buffer.byteLength(stamp);
+  const suffixBytes = Buffer.byteLength(suffix);
+  const extBytes = Buffer.byteLength(ext);
   const ending =
-    suffix.length >= ext.length
-      ? dropFinalDots(cutText(suffix, Math.max(0, room - ext.length))) + ext
-      : dropFinalDots(suffix) + cutText(ext, Math.max(0, room - suffix.length));
+    suffixBytes >= extBytes
+      ? dropFinalDots(cutToBytes(suffix, room - extBytes)) + ext
+      : dropFinalDots(suffix) + cutToBytes(ext, room - suffixBytes);
   const tail = `${stamp}${ending}`;
-  const shortenedName = cutText(name, Math.max(0, limit - tail.length));
+  const shortenedName = cutToBytes(name, limit - Buffer.byteLength(tail));
 
   // The outer cut only matters when suffix and ext are each too long. We sanitise the
   // basename ONLY — the directory keeps its original separators
   // (sanitizeFilename would replace `/` and `\` with `_`).
-  const rawBasename = cutText(`${shortenedName}${tail}`, limit);
+  const rawBasename = cutToBytes(`${shortenedName}${tail}`, limit);
   const sanitisedBasename = sanitizeFilename(rawBasename);
 
   return path.join(dir, sanitisedBasename);
@@ -837,7 +893,13 @@ export function createProgressBar(
 
 /**
  * Sleep for a specified number of milliseconds
- * @param ms - Milliseconds to sleep
+ *
+ * A timer holds at most `2 ** 31 - 1` ms, about 25 days. For a longer time there is
+ * no wait at all: the promise resolves after 1 ms, and Node prints a
+ * `TimeoutOverflowWarning`. Sleep in several steps instead. A negative number and
+ * `NaN` also resolve after 1 ms.
+ *
+ * @param ms - Milliseconds to sleep, from 0 to `2 ** 31 - 1`
  * @returns Promise that resolves after the specified time
  */
 export function sleep(ms: number): Promise<void> {

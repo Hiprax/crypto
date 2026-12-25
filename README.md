@@ -871,7 +871,7 @@ import {
   getFileInfo,
 } from '@hiprax/crypto';
 
-// Validate if file exists and is accessible
+// Validate if file exists and is accessible (readable). A directory is valid too.
 const fileValidation = await validateFile('path/to/file.txt');
 
 // Validate if path is valid for writing.
@@ -882,15 +882,21 @@ const fileValidation = await validateFile('path/to/file.txt');
 // On Windows it also rejects a path in which a file or directory name is
 // reserved for a device (`CON`, `nul.txt`, `COM1`, ...) or ends with a dot or a
 // space, because Windows can open something else than the path says.
+// It accepts a name that starts with `-`, which a command-line program can take for
+// an option, and on Windows network paths (`\\server\share\file`) and device paths
+// (`\\.\pipe\name`). An `allowedRoot` that is an ordinary directory (next example)
+// refuses the last two.
 const pathValidation = validatePath('path/to/output.txt');
 
 // Optional: enforce that the input path resolves inside an allowed root.
 // Useful for catching within-drive cross-traversal that the literal-`..`
 // segment check on its own cannot detect (because `path.normalize`
 // collapses internal `..` cancel-outs to a clean path). The check is
-// segment-aware (no `/etc/sec` ↔ `/etc/secret` collision) and on Windows
-// is case-insensitive and forward-slash-tolerant. NOTE: this is a
-// syntactic / resolved-string check; it does NOT defend against
+// segment-aware (no `/etc/sec` ↔ `/etc/secret` collision). On Windows it is
+// forward-slash-tolerant and ignores the case of the letters A to Z. Any other
+// letter must have the same case in the path and in the root: `C:\ärger\x` is
+// refused with the root `C:\Ärger`, even if Windows opens the same directory.
+// NOTE: this is a syntactic / resolved-string check; it does NOT defend against
 // symlink-based escapes ("Input Validation" below shows how to add that).
 // On POSIX, `allowedRoot: '/'` does not mean "anywhere": it refuses every path
 // except `/` itself. Leave `allowedRoot` out if every path is allowed.
@@ -942,7 +948,8 @@ const isEqual = secureStringCompare('secret', 'secret');
 
 // Format file size. Throws rather than guessing: NEGATIVE_FILE_SIZE for a negative
 // count, INVALID_FILE_SIZE for NaN/Infinity/non-number, FILE_SIZE_TOO_LARGE above
-// Number.MAX_SAFE_INTEGER. The unit ladder caps at TB.
+// Number.MAX_SAFE_INTEGER. The unit ladder caps at TB. A fraction of a byte, such as
+// an average, stays in Bytes: formatFileSize(0.5) is "0.5 Bytes".
 const size = formatFileSize(1024 * 1024); // "1 MB"
 
 // Get file extension (lowercase)
@@ -957,8 +964,13 @@ const safeName = sanitizeFilename('file<name>.txt'); // "file_name_.txt"
 sanitizeFilename('../../etc/passwd'); // "______etc_passwd"
 sanitizeFilename('nul.txt'); // "_nul.txt" (reserved on Windows)
 
-// Create backup path. A very long name is shortened; the timestamp and the random
-// part always stay.
+// Create backup path. The file name has at most 255 bytes in UTF-8, the limit of most
+// file systems on Linux: a longer one is shortened between two characters, and the
+// timestamp and the random part always stay. The directory is normalised as text
+// (`a/../b/f.txt` gives a path in `b`). So resolve a path such as `link/../f.txt`, where
+// `link` is a symbolic link, first: with `realpath` from `node:fs/promises` or with
+// `fs.realpathSync.native`. `fs.realpathSync`, and `fs.realpath` with a callback, read
+// `link/..` as text too.
 const backupPath = createBackupPath('file.txt'); // "file_2026-06-30T12-00-00_a1b2c3.backup.txt"
 
 // Validate base64
@@ -976,7 +988,8 @@ const isValidUrl = isValidBase64Url('SGVsbG8gV29ybGQ');
 // do not take it from untrusted input.
 const progress = createProgressBar(50, 100); // "[███████████████░░░░░░░░░░░░░░░] 50%"
 
-// Sleep for specified time
+// Sleep for specified time, at most 2 ** 31 - 1 ms (about 25 days). For a longer time
+// there is no wait at all: a timer cannot hold it, and Node runs it after 1 ms.
 await sleep(1000); // Sleep for 1 second
 
 // Retry with exponential backoff. Does not repeat a call that failed because of a
@@ -1067,7 +1080,7 @@ import {
 } from '@hiprax/crypto';
 ```
 
-Four notes to read before you write code against these. The first three decide whether it behaves the same in both runtimes:
+Five notes to read before you write code against these. The first three decide whether it behaves the same in both runtimes:
 
 - **`MAGIC_BYTES` and the header helpers are typed per runtime**, and on the Node entry two
   of them are **`Buffer`-only by contract**. `hasMagic` returns `false` for a plain
@@ -1104,6 +1117,12 @@ Four notes to read before you write code against these. The first three decide w
   [key-committing format](#key-committing-format-v3). `parseHeader` and `inspectHeader` report it
   as `version: 3`, and `packHeader` writes it when you pass it as the third argument. The body
   behind it is laid out differently, so check `version` before you take one apart yourself.
+- **`bytesToHex`, `bytesToBase64url` and `concatBytes` need a byte array**: a `Uint8Array` (a
+  `Buffer` is one) or a plain array of bytes. A string, a function, and anything else without a
+  whole, non-negative `length` is refused with `INVALID_BYTES`. That includes an `ArrayBuffer`,
+  which is what `crypto.subtle.digest` returns: write `bytesToHex(new Uint8Array(digest))`. An array of
+  larger numbers, such as a `Uint16Array`, is not refused, but it is read number by number and
+  not byte by byte.
 
 ### Full export surface at a glance
 
@@ -2365,6 +2384,7 @@ async function decryptInside(
 ```
 
 - **Both steps are needed.** `validatePath` looks only at the text of a path. It cannot see that `uploads/link` is a symbolic link to `/etc`; `realpath` can.
+- **Open the path you checked**, `source` and `target` in the example, never the one you were given. As text, `uploads/link/../file` is `uploads/file`, and `validatePath`, `path.resolve`, `fs.realpathSync` and the `fs.realpath` that takes a callback all read it that way. (The one from `node:fs/promises` in the example does not.) Linux and macOS follow the link first and open `file` in the directory above its target. So a path can pass every check and still open a file outside.
 - **Use a directory that no other user can write to** (mode `0700`), and decrypt into it. Someone else who can write there can put a link in place between the check and the call, and on Windows a link that is already at the target can be followed.
 - **The directory of the target must exist.** `realpath` fails if it does not, so the call never creates one in the wrong place.
 - **`validatePath` is strict about characters.** It refuses `<>:"|?*` on every platform, although POSIX allows them in a name. It accepts invisible and bidirectional characters, because they change only how a path looks, not where it leads.
@@ -2778,14 +2798,14 @@ try {
 - `MEMORY_ERROR`: Memory-related errors
 - `VALIDATION_ERROR`: Validation failures
 
-**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **98** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
+**Branch on `code`, not on `type`.** `CryptoError.type` is one of the seven coarse categories above; `CryptoError.code` is the specific, stable discriminator — the library raises **99** distinct codes. New codes are only ever added to `code` (a plain `string`), never to the `CryptoErrorType` enum, so a release can describe a new failure without a breaking type change.
 
 Two consequences worth knowing when writing handlers:
 
 - **A code is not pinned to one type.** `INVALID_HEADER_PARAM` is `INVALID_INPUT` when `packHeader` rejects an out-of-width value and `DECRYPTION_FAILED` when `parseHeader` rejects a non-positive parameter; `UNSUPPORTED_KDF` and `UNSUPPORTED_VERSION` split the same way. Matching on `code` alone is correct in both.
 - **A key-derivation failure is re-typed on decrypt paths.** `KEY_DERIVATION_FAILED` / `SYNC_KEY_DERIVATION_FAILED` carry `ENCRYPTION_FAILED` when raised by a direct `deriveKey` / `deriveKeySync` call (a derivation is neither direction), and are re-typed to `DECRYPTION_FAILED` when they surface inside a decrypt. The `code` is preserved either way.
 
-Notable codes beyond the format/parser codes above: `UNSUPPORTED_IN_BROWSER` (type `INVALID_INPUT`) — a Node-only method was called on the [browser build](#-isomorphic-api--browser-support); `ARGON2_NOT_AVAILABLE` (type `MEMORY_ERROR`) — no Argon2id provider is available (in Node, run on 24.7.0+ for the built-in, or install native build tools or `hash-wasm` — see [Argon2 providers](#argon2-providers-native-node-built-in-wasm); in the browser, install `hash-wasm`); `DATA_TOO_LARGE_FOR_GCM` (type `INVALID_INPUT`) — see below; `PASSWORD_NOT_WELL_FORMED` and `PASSWORD_TOO_MANY_COMBINING_MARKS` (type `INVALID_INPUT`) — see [Passwords that are refused](#passwords-that-are-refused); `UNKNOWN_OPTION` (type `INVALID_INPUT`) — an option name is misspelled, see [Constructor](#constructor); `INPUT_FILE_NOT_FOUND`, `INPUT_FILE_NOT_REGULAR` and `INPUT_FILE_CHANGED` (type `FILE_ERROR`) — a file method cannot use its input, see [Input files](#input-files); `OUTPUT_FILE_NOT_REGULAR` (type `FILE_ERROR`) — there is a pipe, a socket or a device at the output path, see [Output files](#output-files); `OUTPUT_COPY_INCOMPLETE` and `TEMP_FILE_NOT_REMOVED` (type `FILE_ERROR`, only on Windows) — a file could not be put in its place cleanly, and `error.leftoverPath` names a file you have to look after, see [Output files](#output-files); and the [container-mode codes](#container-error-codes) such as `CONTAINER_INTEGRITY_FAILED`.
+Notable codes beyond the format/parser codes above: `UNSUPPORTED_IN_BROWSER` (type `INVALID_INPUT`) — a Node-only method was called on the [browser build](#-isomorphic-api--browser-support); `ARGON2_NOT_AVAILABLE` (type `MEMORY_ERROR`) — no Argon2id provider is available (in Node, run on 24.7.0+ for the built-in, or install native build tools or `hash-wasm` — see [Argon2 providers](#argon2-providers-native-node-built-in-wasm); in the browser, install `hash-wasm`); `DATA_TOO_LARGE_FOR_GCM` (type `INVALID_INPUT`) — see below; `PASSWORD_NOT_WELL_FORMED` and `PASSWORD_TOO_MANY_COMBINING_MARKS` (type `INVALID_INPUT`) — see [Passwords that are refused](#passwords-that-are-refused); `UNKNOWN_OPTION` (type `INVALID_INPUT`) — an option name is misspelled, see [Constructor](#constructor); `INVALID_BYTES` (type `INVALID_INPUT`) — a [codec helper](#wire-format-and-codec-exports) was given something that is not a byte array; `INPUT_FILE_NOT_FOUND`, `INPUT_FILE_NOT_REGULAR` and `INPUT_FILE_CHANGED` (type `FILE_ERROR`) — a file method cannot use its input, see [Input files](#input-files); `OUTPUT_FILE_NOT_REGULAR` (type `FILE_ERROR`) — there is a pipe, a socket or a device at the output path, see [Output files](#output-files); `OUTPUT_COPY_INCOMPLETE` and `TEMP_FILE_NOT_REMOVED` (type `FILE_ERROR`, only on Windows) — a file could not be put in its place cleanly, and `error.leftoverPath` names a file you have to look after, see [Output files](#output-files); and the [container-mode codes](#container-error-codes) such as `CONTAINER_INTEGRITY_FAILED`.
 
 ### The original error (`cause`)
 
@@ -2896,7 +2916,7 @@ A cryptography library is only as useful as its honesty about what it does and d
 - **Low password entropy against a future quantum adversary.** The primitives themselves are quantum-resistant — the library contains no public-key cryptography for Shor's algorithm to break, and AES-256, Argon2id, PBKDF2-HMAC-SHA256, and HMAC-SHA-256 retain ≥128-bit effective strength under Grover's algorithm per NIST, NSA CNSA 2.0, and BSI guidance (see [Post-Quantum Security](#-post-quantum-security) for the full posture and sources). What no cipher can fix is a weak password: Grover halves the effective entropy of the password search space, so a "harvest now, decrypt later" adversary with future quantum capability attacks the password, not AES-256. If that adversary is in your threat model, use the async (Argon2id) path with a high-entropy passphrase (e.g. 8-10 random diceware words, ≈103-129 bits). The deliberate absence of a Kyber/Dilithium hybrid mode is not a gap: those standards replace key exchange and signatures, and this library performs neither.
 - **OS CSPRNG compromise.** All randomness (salt, IV, container DEK, temp-file suffix) is sourced from `crypto.randomBytes`/`crypto.randomUUID` in Node and `crypto.getRandomValues` in the browser, all of which delegate to the host's CSPRNG (`getrandom(2)` on Linux, `BCryptGenRandom` on Windows, `SecRandomCopyBytes` on macOS). If the OS RNG is backdoored, virtualised onto a deterministic shim, or seeded with insufficient entropy at boot, the library inherits that compromise — IVs may collide, salts may be predictable, and the IND-CPA guarantee degrades. Detecting OS-level RNG compromise is outside the library's scope.
 - **String-copy memory leaks via V8.** `secureClear` zeroes the bytes of a Buffer, but V8 may have already created internal string copies of password or plaintext data for hashing, interning, or deoptimisation paths. Those copies are unreachable to `Buffer.fill(0)` and live until garbage collection. Treat `secureClear` as defence-in-depth, not as a forensic-grade wipe. The same caveat applies — more directly, by deliberate retention rather than incidental V8 behaviour — to `CryptoManager` instances configured with `defaultPassphrase`: the library stores the passphrase as a regular V8 string for the manager's lifetime and cannot scrub it. For sensitive workloads, pass the password explicitly to each `encrypt*` / `decrypt*` call instead of configuring `defaultPassphrase`. See [Password Requirements](#password-requirements) for the full retention discussion.
-- **Symlink-based path traversal.** The file methods follow symbolic links. One at `outputPath` itself is replaced, except on Windows if the rename fails: the copy made then follows it. `validatePath` is a syntactic check; it does not call `fs.realpath` and does not prevent a path like `/safe/dir/symlinkToEtc` from escaping via the symlink. Callers that need symlink-safe path validation must perform their own `realpath`-based check, as in [Input Validation](#input-validation), or operate inside a chroot/sandbox.
+- **Symlink-based path traversal.** The file methods follow symbolic links. One at `outputPath` itself is replaced, except on Windows if the rename fails: the copy made then follows it. `validatePath` is a syntactic check; it does not call `fs.realpath` and does not prevent a path like `/safe/dir/symlinkToEtc` from escaping via the symlink. Callers that need symlink-safe path validation must perform their own `realpath`-based check and open the path that it returned, as in [Input Validation](#input-validation), or operate inside a chroot/sandbox.
 - **Length leaks in comparison.** `secureStringCompare` only protects against bytewise timing differences within an equal-length compare. The lengths of the inputs are leaked via the early-return-on-length-mismatch path. For comparing values where length itself is sensitive, hash both sides first. `sha256` counts a lone surrogate as U+FFFD, so strings that differ only there are then equal; refuse them beforehand if that matters.
 - **Denial of service via legitimate-input resource exhaustion.** A caller that asks the library to encrypt a 50 GiB file will see 50 GiB read, about as much written, and the CPU time for it, while the memory use stays bounded — that is a workload property, not a vulnerability. Argon2id at the default `memoryCost: 2^17` allocates 128 MiB per derivation; an attacker who can trigger many concurrent derivations against a single host can DoS it. Rate-limiting and resource sandboxing are caller responsibilities. Note: DoS _via maliciously-crafted ciphertext headers_ — a ~100-byte ciphertext asking the parser to honour an expensive `memoryCost`/`timeCost`/`iterations` — is **in scope**, and is bounded in two layers: `KDF_PARAMS_OUT_OF_BOUNDS` for anything past the wire-format caps, and `KDF_COST_EXCEEDS_DECRYPT_LIMITS` for anything past this instance's `decryptKdfLimits` budget. Both fire before any KDF work runs. Note that the wire-format caps are _inclusive_: `memoryCost = 4 GiB` is exactly the largest value they accept, which is why the second layer exists. See "What this library defends against" above.
 

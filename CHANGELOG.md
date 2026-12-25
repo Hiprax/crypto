@@ -10,6 +10,8 @@
 - **New error code `UNKNOWN_OPTION`** (`src/core.ts`), type `INVALID_INPUT`: a constructor option is misspelled, see below.
 - **New error code `INVALID_PROGRESS`** (`src/crypto-manager.ts`), type `INVALID_INPUT`: the `progress` argument of a file
   method is not a function, see below.
+- **New error code `INVALID_BYTES`** (`src/codec.ts`), type `INVALID_INPUT`: a codec helper was given something that is not a
+  byte array, see "Security" below.
 - **New error code `OUTPUT_FILE_NOT_REGULAR`** (`src/crypto-manager.ts`), type `FILE_ERROR`: there is a named pipe, a socket
   or a device at the output path of a file method, see below.
 - **`leftoverPath` on `CryptoError`** (`src/types.ts`, `src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
@@ -82,6 +84,17 @@
 
 ### Fixed
 
+- **`createBackupPath` returns a file name of at most 255 bytes** (`src/utils.ts`, `README.md`,
+  `src/__tests__/helper-inputs.test.ts`, `src/__tests__/utils.test.ts`). It counted UTF-16 units, but most file systems on
+  Linux count bytes. For a name of 80 Chinese characters it returned 278 bytes, and writing the backup failed with
+  `ENAMETOOLONG`. Such a name is now shortened between two characters; the timestamp and the random part stay. Names in
+  ASCII give the same results as before.
+- **`formatFileSize` has a unit for sizes below one byte** (`src/utils.ts`, `README.md`,
+  `src/__tests__/helper-inputs.test.ts`): `formatFileSize(0.5)` is `0.5 Bytes` and no longer `512 undefined`.
+- **The documentation of four helpers says what they do with unusual input** (`src/utils.ts`, `README.md`). `sleep` does not
+  wait at all if the time is longer than `2 ** 31 - 1` ms. `validateFile` accepts a directory. `validatePath` accepts names
+  that start with `-` and, on Windows, network and device paths, unless `allowedRoot` rules them out. `createBackupPath`
+  normalises the directory as text and does not keep it verbatim. The behaviour does not change.
 - **A native `argon2` package that fails to load for a moment no longer leaves the process on a slower provider**
   (`src/engine.node.ts`, `README.md`, `src/__tests__/argon2-transient-load.test.ts`). The provider that loads first answers
   until the process ends. So one missing file descriptor at the first derivation meant, on Node 22, `hash-wasm` until a
@@ -126,6 +139,23 @@
 
 ### Security
 
+- **`bytesToHex`, `bytesToBase64url` and `concatBytes` refuse a value that is not a byte array** (`src/codec.ts`, `README.md`,
+  `src/__tests__/helper-inputs.test.ts`, `src/__tests__/browser/interop.browser.test.ts`), in Node and in the browser. For an
+  `ArrayBuffer` they returned the same result whatever was in it. So `bytesToHex(await crypto.subtle.digest(..))` was `''`
+  for every digest, and any two digests looked equal. A string, and anything without a whole, non-negative `length`, now
+  fails with `INVALID_BYTES`; `null` and `undefined` gave a plain `TypeError` before. TypeScript already refused such calls.
+  Wrap an `ArrayBuffer`: `bytesToHex(new Uint8Array(digest))`. If you stored or compared such results, compute them again.
+  `Uint8Array`, `Buffer` and plain arrays of bytes work as before.
+- **On Windows, `validatePath` no longer takes a look-alike directory for `allowedRoot`** (`src/utils.ts`, `README.md`,
+  `SECURITY.md`, `src/__tests__/helper-inputs.test.ts`). It compared both in lower case, and that turns the Kelvin sign
+  U+212A into `k`, for example, so `C:\bac\u212Aup` counted as inside `C:\backup`. Only the letters A to Z are now compared
+  without their case. A path that differs from the root in the case of another letter (`ärger` and `Ärger`) is refused,
+  even if Windows opens the same directory: spell both the same way.
+- **The advice on symbolic links was incomplete** (`src/utils.ts`, `src/types.ts`, `README.md`, `SECURITY.md`). The
+  documentation of `validatePath` said to check the result of `fs.realpath`, but not to open that result. On Linux and
+  macOS a path with `link/..` in it can pass `validatePath` and `fs.realpathSync` and still open a file outside the root. If
+  you check paths in this way, open the resolved path and not the original one. The example in README "Input Validation"
+  already did. `validateFile` also suggested `fs.lstat`, which misses a link in one of the directories of the path.
 - **`hash-wasm` derives one key at a time** (`src/engine.node.ts`, `src/engine.web.ts`, `src/format-core.ts`, `README.md`,
   `SECURITY.md`, `src/__tests__/argon2-queue.test.ts`), in Node and in the browser. Derivations that were started together
   each held their full memory: twelve small ciphertexts at the highest memory cost that the default limits accept (512 MiB)

@@ -2222,8 +2222,9 @@ describe('Utils', () => {
         expect(name).toMatch(
           new RegExp(`^${start}(?:${ASTRAL})+${STAMP}\\.backup\\.txt$`, 'u')
         );
-        expect(name.length).toBeLessThanOrEqual(255);
-        expect(name.length).toBeGreaterThan(250);
+        // File systems on Linux count bytes, and each of these characters has four.
+        expect(Buffer.byteLength(name)).toBeLessThanOrEqual(255);
+        expect(Buffer.byteLength(name)).toBeGreaterThan(250);
       }
     });
 

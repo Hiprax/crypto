@@ -157,7 +157,8 @@ treated as security incidents:
   given. They do not check them, they follow symbolic links on the way, and they
   create missing output directories. `validatePath` looks only at the text of a
   path and does not see symbolic links. An application that takes a path from
-  someone else has to check it first; `README.md` "Input Validation" shows how.
+  someone else has to check it first, and then open the path it has checked and not
+  the original one; `README.md` "Input Validation" shows how.
   That `decryptContainer` returns the file name and MIME type as the sender sealed
   them, without making them safe, is documented behaviour too.
 - **Exposure of decrypted files.** A decrypted file, or the temp file it is
@@ -603,7 +604,9 @@ needed; a way to do more with it than is described here is welcome.
   until a release of this package counts it too. A maximum length for passwords bounds
   that as well.
 - **`validatePath` with `allowedRoot: '/'`** refuses every path except `/` itself
-  on POSIX systems. It fails closed.
+  on POSIX systems. On Windows it refuses a path that differs from `allowedRoot` in
+  the case of a letter other than A to Z, although Windows may treat both as the same
+  directory. Both fail closed.
 - **Some arguments have no upper limit**, because they are the caller's own:
   the cost parameters of `deriveKey` and `deriveKeySync`, the length of a password,
   whose normalisation blocks the calling thread for a time in proportion to it, and

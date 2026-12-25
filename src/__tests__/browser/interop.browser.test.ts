@@ -68,6 +68,8 @@ import {
   utf8Encode,
   utf8Decode,
   bytesToBase64url,
+  bytesToHex,
+  concatBytes,
   base64urlToBytes,
   packHeader,
   parseHeader,
@@ -523,6 +525,57 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
 
       // A buffer with no HPCR magic is treated as a legacy (v0) ciphertext.
       expect(cm.inspectHeader(new Uint8Array(64))).toBeNull();
+    });
+
+    it('the codec helpers refuse a digest that is still an ArrayBuffer, and anything else that is not a byte array', async () => {
+      const digest = await crypto.subtle.digest('SHA-256', utf8Encode('abc'));
+      expect(digest).toBeInstanceOf(ArrayBuffer);
+      const notBytes: unknown[] = [
+        digest,
+        new DataView(digest),
+        null,
+        undefined,
+        'top-secret',
+        { length: -1 },
+        { length: 1.5 },
+      ];
+      const helpers: Array<(value: unknown) => unknown> = [
+        (value): string => bytesToHex(value as Uint8Array),
+        (value): string => bytesToBase64url(value as Uint8Array),
+        (value): Uint8Array => concatBytes(value as Uint8Array),
+        (value): Uint8Array =>
+          concatBytes(new Uint8Array(1), value as Uint8Array),
+      ];
+      for (const helper of helpers) {
+        for (const value of notBytes) {
+          let thrown: unknown;
+          try {
+            helper(value);
+          } catch (error) {
+            thrown = error;
+          }
+          expect(thrown).toBeInstanceOf(CryptoError);
+          expect(thrown).toMatchObject({
+            type: CryptoErrorType.INVALID_INPUT,
+            code: 'INVALID_BYTES',
+          });
+          expect((thrown as CryptoError).message).not.toContain('top-secret');
+        }
+      }
+
+      // The bytes of the digest, a plain array and empty input work as before.
+      expect(bytesToHex(new Uint8Array(digest))).toBe(
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+      );
+      const plain = [1, 2] as unknown as Uint8Array;
+      expect(bytesToHex(plain)).toBe('0102');
+      expect(bytesToBase64url(plain)).toBe('AQI');
+      expect(Array.from(concatBytes(plain, new Uint8Array([3])))).toEqual([
+        1, 2, 3,
+      ]);
+      expect(bytesToHex(new Uint8Array(0))).toBe('');
+      expect(bytesToBase64url(new Uint8Array(0))).toBe('');
+      expect(concatBytes()).toHaveLength(0);
     });
   });
 

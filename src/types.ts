@@ -489,9 +489,9 @@ export interface RetryConfig {
  * does NOT detect or prevent traversal via filesystem **symlinks**:
  * a path like `/safe/dir/symlinkToEtc` with no `..` segments will pass
  * validation regardless of where the symlink resolves to. Callers that
- * need symlink-aware containment checks must additionally call
- * `fs.realpath`/`fs.realpathSync` on the resolved path and re-verify
- * the result against their allowed root.
+ * need symlink-aware containment checks must resolve the path once with
+ * `fs.realpath`, check the result against their allowed root, and open that
+ * resolved path, never the original one: the JSDoc of `validatePath` says why.
  */
 export interface ValidationResult {
   isValid: boolean;

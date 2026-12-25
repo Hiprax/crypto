@@ -1148,7 +1148,9 @@ export class CryptoManager extends CryptoCore {
    * ```ts
    * // UNSAFE on untrusted input: unbounded attacker-chosen work.
    * const h = cm.inspectHeader(blob);
-   * await cm.deriveKey(password, salt, h.params);
+   * if (h !== null && h.params.kind === 'argon2id') {
+   *   await cm.deriveKey(password, salt, h.params);
+   * }
    * ```
    *
    * The wire-format caps in `parseHeader` still apply (they bound what a header

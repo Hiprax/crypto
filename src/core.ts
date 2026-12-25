@@ -648,7 +648,8 @@ export function isValidPassword(password: string): boolean {
 //
 // The container is a SEPARATE wire format from the v1 text/file ciphertext: it
 // reuses the 22-byte "HPCR" header SHAPE but stamps version 0x02, and it does
-// NOT touch the v0/v1 encrypt/decrypt paths (`encryptBytes`/`decryptBytes`).
+// NOT touch the v0, v1 and v3 encrypt/decrypt paths
+// (`encryptBytes`/`decryptBytes`).
 // It seals a payload under a two-layer key hierarchy (an Argon2id
 // key-encryption-key wraps a random data-encryption-key), encrypts a
 // confidential metadata block (filename/mime/size + the plaintext SHA-256)
@@ -3308,9 +3309,9 @@ export abstract class CryptoCore {
    * (`CONTAINER_INTEGRITY_FAILED`). Both codes appear only after the password
    * has unlocked the container.
    *
-   * Version isolation: a v0/v1 blob (no "HPCR" magic, or a version byte other
-   * than 0x02) is rejected by the pure header parse before any key derivation
-   * runs, so `decryptContainer` never accepts a non-container.
+   * Version isolation: a v0, v1 or v3 blob (no "HPCR" magic, or a version byte
+   * other than 0x02) is rejected by the pure header parse before any key
+   * derivation runs, so `decryptContainer` never accepts a non-container.
    *
    * @param container - the v2 container bytes. Not copied and read again after
    *   the key derivation, as in {@link decryptBytes}
@@ -3342,8 +3343,8 @@ export abstract class CryptoCore {
     const finalPassword = this.resolvePassword(password);
 
     // Pure, DoS-bounded structural parse. Throws a typed CryptoError (and
-    // rejects any v0/v1 blob) BEFORE any Argon2id work — so a malformed or
-    // foreign-version input can never trigger a KDF computation.
+    // rejects any v0, v1 or v3 blob) BEFORE any Argon2id work — so a malformed
+    // or foreign-version input can never trigger a KDF computation.
     const parsed = parseV2Container(container);
 
     // Refuse a container header demanding more KDF work than this manager

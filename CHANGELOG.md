@@ -16,7 +16,7 @@
 - **Eight error codes** (`src/core.ts`, `src/crypto-manager.ts`, `src/codec.ts`, `src/utils.ts`, `README.md`), each
   described below: `PASSWORD_NOT_WELL_FORMED`, `PASSWORD_TOO_MANY_COMBINING_MARKS`, `UNKNOWN_OPTION`, `INVALID_PROGRESS` and
   `INVALID_BYTES`, of type `INVALID_INPUT`; `OUTPUT_FILE_NOT_REGULAR`, and only on Windows `OUTPUT_COPY_INCOMPLETE` and
-  `TEMP_FILE_NOT_REMOVED`, of type `FILE_ERROR`. By default `retryWithBackoff` repeats none of the last two. The library
+  `TEMP_FILE_NOT_REMOVED`, of type `FILE_ERROR`. By default `retryWithBackoff` repeats neither of the last two. The library
   now raises 99 distinct codes; the `CryptoErrorType` enum does not change.
 
 ### Changed
@@ -107,12 +107,13 @@
   wait at all if the time is longer than `2 ** 31 - 1` ms. `validateFile` accepts a directory. `validatePath` accepts names
   that start with `-` and, on Windows, network and device paths, unless `allowedRoot` rules them out. `createBackupPath`
   normalises the directory as text and does not keep it verbatim. The behaviour does not change.
-- **The documentation agrees with the code in more places** (`README.md`, `SECURITY.md`, `src/crypto-manager.ts`,
-  `src/types.ts`). **A `legacyPbkdf2Iterations` above 2,000,000 also raises the ceiling `maxPbkdf2Iterations` of
-  `decryptKdfLimits` when that is left out**, so it applies to v1 and v3 headers as well; the README said that the option
-  has no effect on them. If you set it that high, set `maxPbkdf2Iterations` yourself. The examples that derive a key by
-  hand from a header now check its cost first and then derive with the function its `kind` names: on a PBKDF2 header the
-  old form did not compile, and in JavaScript it derived a key at the manager's own Argon2id cost. Also corrected: the
+- **The documentation agrees with the code in more places** (`README.md`, `SECURITY.md`, `src/core.ts`,
+  `src/crypto-manager.ts`, `src/types.ts`). **A `legacyPbkdf2Iterations` above 2,000,000 can also raise the ceiling
+  `maxPbkdf2Iterations` of `decryptKdfLimits` when that is left out**, so it applies to v1 and v3 headers as well; the
+  README and the type declarations said that the option has no effect on them. If you set it that high, set
+  `maxPbkdf2Iterations` yourself. The examples that derive a key by hand from a header now check its `kind` before
+  they derive: the old form did not compile in TypeScript, and in JavaScript it derived, for a PBKDF2 header, a key at
+  the manager's own Argon2id cost. Also corrected: the
   list of container error codes, the codes that `legacyMode: 'auto'` reports from the file methods, which Node versions
   the development tools need and what an older one does, what `secureClear` clears and how a `defaultPassphrase` is
   held, and the test counts and gate times. SECURITY.md now says that the file methods do refuse some outputs and
@@ -208,8 +209,8 @@
   while they work; they could return the content of the other one. `encryptContainer` clears the encoded file name and
   MIME type also when it refuses one of them, and checks the size of the data after it has read the metadata, which a
   getter could change.
-- **Keys and passwords no longer stay in the memory that Node shares between small Buffers** (`src/engine.node.ts`,
-  `src/crypto-manager.ts`, `src/format.ts`, `src/utils.ts`, `README.md`, `SECURITY.md`,
+- **Keys, and the passwords of the synchronous methods, no longer stay in the memory that Node shares between small
+  Buffers** (`src/engine.node.ts`, `src/crypto-manager.ts`, `src/format.ts`, `src/utils.ts`, `README.md`, `SECURITY.md`,
   `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/password-resolution.test.ts`,
   `src/__tests__/password-gate.test.ts`). The key from `deriveKey`, a short ciphertext from `encryptData`, the result of
   `packHeader` and `MAGIC_BYTES` lay in that block, so passing one to a worker sent the whole block along, with whatever

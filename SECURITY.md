@@ -488,8 +488,11 @@ please call that out explicitly in the report.
   (`UNKNOWN_OPTION`); a field of `decryptKdfLimits` that is not the name of a limit,
   and an incomplete table or header parameters for `assertKdfWithinDecryptLimits`
   (`INVALID_DECRYPT_KDF_LIMITS`); a `progress` argument that is not a function
-  (`INVALID_PROGRESS`); a codec helper given something that is not a byte array
-  (`INVALID_BYTES`); data whose memory was transferred away (`INVALID_DATA`). A pipe,
+  (`INVALID_PROGRESS`); `bytesToHex`, `bytesToBase64url` or `concatBytes` given a
+  string, a function, or anything without a whole, non-negative `length`, such as an
+  `ArrayBuffer` (`INVALID_BYTES`); data for `encryptBytes` or `encryptContainer` whose
+  memory was transferred away (`INVALID_DATA`). The low-level `encryptData` does not
+  notice such data and encrypts an empty message. A pipe,
   a socket or a device at the output path of a file method is refused with
   `OUTPUT_FILE_NOT_REGULAR` (type `FILE_ERROR`), and `validatePath` refuses every path
   when `allowedRoot` or its options cannot be used ("Known limitations").

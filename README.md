@@ -1231,7 +1231,9 @@ async function encryptFileInBrowser(
 ): Promise<Blob> {
   const plaintext = new Uint8Array(await file.arrayBuffer());
   const ct = await cm.encryptBytes(plaintext, password); // Uint8Array
-  return new Blob([ct], { type: 'application/octet-stream' });
+  // `as BlobPart` is for TypeScript only: the type also allows a SharedArrayBuffer,
+  // which a Blob does not take, but the library never returns one.
+  return new Blob([ct as BlobPart], { type: 'application/octet-stream' });
 }
 
 // Decrypt back to a Blob for download:
@@ -1240,7 +1242,7 @@ async function decryptToBlob(
   password: string
 ): Promise<Blob> {
   const plaintext = await cm.decryptBytes(ciphertext, password);
-  return new Blob([plaintext]);
+  return new Blob([plaintext as BlobPart]);
 }
 ```
 
@@ -1318,9 +1320,9 @@ writeFileSync(
   })
 );
 
-// Browser — download as a Blob:
+// Browser — download as a Blob (`as BlobPart` is for TypeScript only):
 const blob = new Blob([
-  await cm.encryptContainer(bytes, password, { filename }),
+  (await cm.encryptContainer(bytes, password, { filename })) as BlobPart,
 ]);
 ```
 
@@ -3027,7 +3029,7 @@ A cryptography library is only as useful as its honesty about what it does and d
 
 - **Confidentiality of plaintext** under a strong password, against a passive observer who captures the ciphertext at rest or in transit. Confidentiality is bounded by AES-256-GCM and the chosen KDF (Argon2id or PBKDF2-HMAC-SHA256 — see [Security Levels](#security-levels)).
 - **Ciphertext indistinguishability under chosen-plaintext attack (IND-CPA).** Each encryption draws a fresh 32-byte salt and a fresh 96-bit IV from the OS CSPRNG, so two encryptions of the same plaintext under the same password are distinct ciphertexts and cannot be correlated by an observer who has seen previous outputs, except by their size, which is visible. AES-256-GCM's underlying CTR-mode keystream provides the standard IND-CPA guarantee.
-- **Authenticity and integrity of ciphertext (including the header).** AES-256-GCM produces a 128-bit authentication tag covering the salt, IV, ciphertext body, and AAD. As of v1.1.0 the AAD bound to v1 ciphertexts includes the configured AAD context string (`"secure-crypto-tool-v2"` by default) **concatenated with the verbatim 22 bytes of the v1 header** — so any single-bit modification to the ciphertext, salt, IV, header (including the reserved-byte regions inside the KDF parameter block), or AAD context makes `decrypt*` fail rather than return wrong plaintext. The code is `DECRYPTION_FAILED`, or the method's own one in the file methods; a changed header can also give a more specific one. v0 (legacy) ciphertexts use just the AAD context string for AAD, since they have no header to bind. v1 ciphertexts produced by v1.0.0 (which pre-dates the header binding) can be decrypted by setting the constructor option `legacyHeaderAad: true` — see [Migration: v1.0.0 → v1.1.0](#migration-v100--v110) below. Authenticity is relative to the key that verifies: AES-GCM is not key-committing, so a v1 ciphertext an attacker _builds_, rather than modifies from a genuine one, can authenticate under several candidate passwords at once. That matters to a service that decrypts attacker-supplied input with a passphrase it holds; see [AES-GCM is not key-committing](#aes-gcm-is-not-key-committing) and the deployment rule after it. The [v3 format](#key-committing-format-v3) removes this, for a manager that accepts nothing else.
+- **Authenticity and integrity of ciphertext (including the header).** AES-256-GCM produces a 128-bit authentication tag covering the salt, IV, ciphertext body, and AAD. As of v1.1.0 the AAD bound to v1 ciphertexts includes the configured AAD context string (`"secure-crypto-tool-v2"` by default) **concatenated with the verbatim 22 bytes of the v1 header** — so any single-bit modification to the ciphertext, salt, IV, header (including the reserved-byte regions inside the KDF parameter block), or AAD context makes `decrypt*` fail rather than return wrong plaintext. The code is `DECRYPTION_FAILED`, or the method's own one in the file methods; a changed header can also give a more specific one. v0 (legacy) ciphertexts use just the AAD context string for AAD, since they have no header to bind. v1 ciphertexts produced by v1.0.0 (which pre-dates the header binding) can be decrypted by setting the constructor option `legacyHeaderAad: true` — see [Migration: v1.0.0 → v1.1.0](#migration-v100--v110) above. Authenticity is relative to the key that verifies: AES-GCM is not key-committing, so a v1 ciphertext an attacker _builds_, rather than modifies from a genuine one, can authenticate under several candidate passwords at once. That matters to a service that decrypts attacker-supplied input with a passphrase it holds; see [AES-GCM is not key-committing](#aes-gcm-is-not-key-committing) and the deployment rule after it. The [v3 format](#key-committing-format-v3) removes this, for a manager that accepts nothing else.
 - **DoS protection against attacker-controlled KDF cost, in two layers.** The header of a ciphertext carries the KDF parameters that produced it, and those bytes are unauthenticated at the moment they are read — the GCM tag covering them cannot be checked until a key has been derived, which is the expensive step they control. **Layer one, the wire-format caps:** `parseHeader` refuses `memoryCost > 2^22` (4 GiB), `timeCost > 100`, `parallelism > 64`, or PBKDF2 `iterations > 10_000_000` with `CryptoError(INVALID_INPUT, 'KDF_PARAMS_OUT_OF_BOUNDS')`. These bound what the format can _express_, and they apply to `inspectHeader` too, so tooling sees the same bounded values as decrypt. **Layer two, the per-instance decrypt budget** (`decryptKdfLimits`, added in 1.8.0): what _this process_ is willing to spend before it knows the ciphertext is genuine, defaulting to 512 MiB / `2^22` KiB-passes on Node and tighter in the browser. Both layers reject before any key derivation, so a malicious ~100-byte ciphertext cannot pin gigabytes of RAM or burn minutes of CPU. See [Decrypting untrusted ciphertext](#decrypting-untrusted-ciphertext) for what the second layer does and does not buy — in particular, the synchronous PBKDF2 paths remain unsuitable for untrusted input.
 - **DoS protection against the password itself.** Unicode normalisation can take quadratic time on a long run of combining marks, or of letters that join the one before them, so a password with more than 128 of these in a row is refused before it is normalised. What remains grows in proportion to the length of the password, which stays yours to limit. See [Passwords that are refused](#passwords-that-are-refused).
 - **Format integrity.** The v1 and v3 ciphertext header (`HPCR` magic + version + KDF id + KDF params) is parsed with explicit length checks and bounded numeric ranges; malformed input surfaces as `CryptoError` with a specific code (`TRUNCATED_HEADER`, `INVALID_HEADER_PARAM`, `KDF_PARAMS_OUT_OF_BOUNDS`, `UNSUPPORTED_VERSION`, etc.) rather than a crash, infinite loop, or out-of-bounds read. See [Ciphertext Format (v1)](#ciphertext-format-v1).

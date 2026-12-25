@@ -120,6 +120,9 @@
 - **The README example that decrypts in a worker thread gives the caller a real `CryptoError`** (`README.md`,
   `src/__tests__/retry-policy.test.ts`). The worker sends the message, the type and the code, and the caller builds the
   error from them, so `instanceof CryptoError` works and `retryWithBackoff` does not repeat a wrong password.
+- **The README examples that build a `Blob` compile in TypeScript** (`README.md`, `src/__tests__/readme-examples.test.ts`).
+  With the library definitions of TypeScript 6 the three `new Blob([...])` calls failed with TS2322. They now say
+  `as BlobPart`, which copies nothing. The library itself does not change.
 - **`createBackupPath` returns a file name of at most 255 bytes** (`src/utils.ts`, `README.md`,
   `src/__tests__/helper-inputs.test.ts`, `src/__tests__/utils.test.ts`). It counted UTF-16 units, but most file systems on
   Linux count bytes. For a name of 80 Chinese characters it returned 278 bytes, and writing the backup failed with

@@ -1,6 +1,7 @@
 /**
- * Two examples of README.md that people copy into a service facing untrusted
- * input, run as they are printed there:
+ * Examples of README.md that people copy.
+ *
+ * Two that go into a service facing untrusted input, run as they are printed there:
  *
  *   - the manager of "Deployment rule: a held passphrase facing untrusted input"
  *     refuses a header that asks for more than the manager's own cost, on every
@@ -17,6 +18,8 @@
  * do. The costs in question are up to 512 MiB and eight passes, and what counts is
  * whether a derivation starts. For `boundedDecrypt` also the manager, because the
  * subject is the code around it.
+ *
+ * And the two that build a `Blob`, compiled as a browser application compiles them.
  */
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { spawnSync } from 'node:child_process';
@@ -47,6 +50,8 @@ const HELD = 'correct horse battery staple';
 const DEPLOYMENT_RULE =
   '#### Deployment rule: a held passphrase facing untrusted input';
 const LIMITS_OF_THE_BUDGET = '#### What this does not buy you';
+const BROWSER_USAGE = '### Browser usage (and `Blob` output)';
+const CONTAINER_USAGE = '### Usage';
 
 /** The TypeScript blocks of the README section with this heading. */
 function readmeExamples(heading: string): string[] {
@@ -58,7 +63,7 @@ function readmeExamples(heading: string): string[] {
   const [text] = section.split(/\n#{1,6} /) as [string];
   // A block inside a list item is indented as far as its fence.
   return [
-    ...text.matchAll(/\n( *)```typescript\n([\s\S]*?)\n\1```(?=\n|$)/g),
+    ...text.matchAll(/\n( *)```(?:typescript|ts)\n([\s\S]*?)\n\1```(?=\n|$)/g),
   ].map(([, indent, code]) =>
     (code as string)
       .split('\n')
@@ -89,13 +94,38 @@ function compile(name: string, source: string): void {
     rootDir: APP,
     outDir: APP,
   });
-  const problems = ts
+  expect(problemsOf(program)).toEqual([]);
+  program.emit();
+}
+
+/** What TypeScript has to say about a program. */
+function problemsOf(program: ts.Program): string[] {
+  return ts
     .getPreEmitDiagnostics(program)
     .map(({ messageText }) =>
       ts.flattenDiagnosticMessageText(messageText, ' ')
     );
-  expect(problems).toEqual([]);
-  program.emit();
+}
+
+/**
+ * What TypeScript finds in `source` in an application for browsers: the types of
+ * the DOM, the browser build of the package, and no Node types.
+ */
+function problemsInBrowser(name: string, source: string): string[] {
+  const file = path.join(APP, `${name}.ts`);
+  writeFileSync(file, source);
+  return problemsOf(
+    ts.createProgram([file], {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      customConditions: ['browser'],
+      lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+      strict: true,
+      noEmit: true,
+      types: [],
+    })
+  );
 }
 
 /** Run a program in the application; what it prints is JSON. */
@@ -516,5 +546,36 @@ describe('README: boundedDecrypt', () => {
       order: ids,
       later: 'opened 203',
     });
+  });
+});
+
+describe('README: the examples that build a Blob', () => {
+  it('compile in a browser application: encryptBytes and decryptBytes', () => {
+    const example = readmeExample(BROWSER_USAGE, 'new Blob(');
+
+    expect(problemsInBrowser('blob-bytes', `${example}\nexport {};\n`)).toEqual(
+      []
+    );
+  });
+
+  it('compile in a browser application: encryptContainer', () => {
+    const example = readmeExample(CONTAINER_USAGE, 'new Blob(');
+    // The first half of the block is for Node and has its own imports.
+    const [, forBrowsers, ...more] = example.split('// Browser');
+    expect(more).toEqual([]);
+
+    // What the text of the section supplies: a manager, a payload, its name.
+    expect(
+      problemsInBrowser(
+        'blob-container',
+        `import type { CryptoManager } from '@hiprax/crypto';
+         declare const cm: CryptoManager;
+         declare const bytes: Uint8Array;
+         declare const password: string;
+         declare const filename: string;
+         // Browser${forBrowsers}
+         export { blob };`
+      )
+    ).toEqual([]);
   });
 });

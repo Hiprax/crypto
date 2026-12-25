@@ -212,9 +212,9 @@ const arbTwoDistinctTexts = fc
 // ============================================================================
 
 describe('property-based tests (Task 19)', () => {
-  // The default Jest timeout is 5s; our property tests run dozens of
-  // KDF derivations per `it`, so bump generously. Argon2 at the
-  // low-cost config takes ~5-15ms per call.
+  // Our property tests run dozens of KDF derivations per `it`, so they
+  // state a generous hang guard of their own. Argon2 at the low-cost
+  // config takes ~5-15ms per call.
   jest.setTimeout(120_000);
 
   beforeAll(() => {

@@ -72,7 +72,7 @@ import { FORMAT_VERSION, HEADER_LENGTH, KDF_ID_ARGON2ID } from '../format-core';
 // be 32 MiB against Node's 128 MiB). Never use in production.
 const LOW_COST = { memoryCost: 2 ** 14, timeCost: 1, parallelism: 1 } as const;
 
-// A 20+ character passphrase (NIST passphrase acceptance rule) and a distinct
+// A 20+ character passphrase (passphrase acceptance rule) and a distinct
 // wrong one for the negative path.
 const PASSWORD = 'correct horse battery staple';
 const WRONG_PASSWORD = 'incorrect zebra piano lantern';

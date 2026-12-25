@@ -8,9 +8,9 @@
  * test suite consume, so the split is fully backward-compatible:
  *
  *   - Constants and types are re-exported verbatim from `format-core.js`.
- *   - `MAGIC_BYTES` is exposed as a `Buffer` (a copy of the core bytes).
+ *   - `MAGIC_BYTES` is exposed as a `Buffer` (over a copy of the core bytes).
  *   - `packHeader`/`parseHeader`/`hasMagic` keep their exact `Buffer`-typed
- *     signatures; `packHeader` returns a `Buffer` (copy of the core bytes).
+ *     signatures; `packHeader` returns a `Buffer` over the core's bytes.
  *
  * See `./format-core.js` for the full v1 layout documentation.
  */
@@ -94,13 +94,22 @@ export type {
 } from './format-core.js';
 
 /**
+ * The same memory as `bytes`, as a `Buffer`. `Buffer.from(bytes)` would copy them
+ * into the block of memory that all small Buffers of the process share, and that
+ * block goes along when the result is passed to a worker.
+ */
+function asBuffer(bytes: Uint8Array): Buffer {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/**
  * ASCII "HPCR" — magic bytes that identify a ciphertext with a header.
  *
- * A `Buffer` copy of the core magic bytes, preserved for backward
+ * A `Buffer` over a copy of the core magic bytes, preserved for backward
  * compatibility with callers that use `Buffer` methods (`.copy`,
  * `.toString('ascii')`, `.equals`, byte indexing).
  */
-export const MAGIC_BYTES: Buffer = Buffer.from(CORE_MAGIC_BYTES);
+export const MAGIC_BYTES: Buffer = asBuffer(new Uint8Array(CORE_MAGIC_BYTES));
 
 /**
  * Detect whether a buffer begins with the magic bytes ("HPCR").
@@ -156,7 +165,7 @@ export function packHeader(
   params: KdfHeaderParams,
   version?: typeof FORMAT_VERSION | typeof FORMAT_VERSION_COMMITTED
 ): Buffer {
-  return Buffer.from(corePackHeader(kdfId, params, version));
+  return asBuffer(corePackHeader(kdfId, params, version));
 }
 
 /**

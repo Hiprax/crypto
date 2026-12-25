@@ -9,6 +9,7 @@ import {
   jest,
 } from '@jest/globals';
 import { CryptoManager, SECURITY_THRESHOLDS } from '../crypto-manager';
+import { nodeEngine } from '../engine.node';
 import { CryptoError, CryptoErrorType, SecurityLevel } from '../types';
 import {
   HEADER_LENGTH,
@@ -245,8 +246,7 @@ describe('CryptoManager', () => {
 
     it('should round-trip encryptText/decryptText with Argon2 timeCost at cap and tiny memoryCost', async () => {
       // timeCost:100 at memoryCost:2^12 (4 MiB) is comparable in total
-      // memory work to the default (128 MiB × 3), so this should complete
-      // in well under a second on any reasonable hardware.
+      // memory work to the default (128 MiB × 3).
       const cm = new CryptoManager({
         memoryCost: 2 ** 12, // 4 MiB — tiny but valid
         timeCost: MAX_ARGON2_TIME_COST, // 100 — exactly at cap
@@ -258,7 +258,7 @@ describe('CryptoManager', () => {
       const encrypted = await cm.encryptText(plaintext, password);
       const decrypted = await cm.decryptText(encrypted, password);
       expect(decrypted).toBe(plaintext);
-    }, 30_000);
+    });
 
     it('should throw MEMORY_COST_TOO_SMALL when memoryCost < 8 * parallelism (under-boundary)', () => {
       // p=1: Argon2id floor is 8*1=8; mc=7 is one below
@@ -4754,11 +4754,7 @@ describe('CryptoManager', () => {
       });
       const out = await dec.decryptText(ciphertext, testPassword);
       expect(out).toBe(testText);
-      // Two Argon2id derivations with timeCost=5, parallelism=3 add up on
-      // shared CI runners (especially under memory pressure from the rest
-      // of the suite, which now uses the bumped 128 MiB default). 30s is a
-      // generous ceiling that still catches a true regression.
-    }, 30000);
+    });
 
     it('should decrypt v1 file encrypted with different parameters (async)', async () => {
       const enc = new CryptoManager({
@@ -6031,7 +6027,9 @@ describe('CryptoManager', () => {
     it('should still NOT bypass NFC normalisation when skipPasswordValidation is true', async () => {
       // skipPasswordValidation only relaxes the strength check — it must
       // not affect Unicode normalisation in deriveKey/deriveKeySync.
-      const weak = 'abc';
+      // The two spellings must differ, or this test could not fail.
+      const weak = 'caf\u00e9';
+      expect(weak.normalize('NFD')).not.toBe(weak.normalize('NFC'));
       const cm = new CryptoManager({
         defaultPassphrase: weak,
         skipPasswordValidation: true,
@@ -6554,7 +6552,7 @@ describe('CryptoManager', () => {
         for (let offset = 16; offset <= 21; offset++) {
           await expectAsyncTamperFails(fastCrypto, offset, 0xff);
         }
-      }, 60_000);
+      });
 
       it('rejects tampering with magic / version / kdfId bytes', async () => {
         // These were already detected pre-fix (the parser bounds-checks
@@ -6563,7 +6561,7 @@ describe('CryptoManager', () => {
         await expectAsyncTamperFails(fastCrypto, 0, 0x00); // magic byte 0
         await expectAsyncTamperFails(fastCrypto, 4, 0xff); // version
         await expectAsyncTamperFails(fastCrypto, 5, 0x42); // kdfId
-      }, 30_000);
+      });
 
       it('rejects tampering with KDF param bytes 6..15', async () => {
         // These were already detected via "wrong key derived" pre-fix.
@@ -6571,7 +6569,7 @@ describe('CryptoManager', () => {
         for (let offset = 6; offset <= 15; offset++) {
           await expectAsyncTamperFails(fastCrypto, offset, 0xff);
         }
-      }, 90_000);
+      });
 
       it('still round-trips a clean ciphertext (no tampering)', async () => {
         const enc = await fastCrypto.encryptText(testText, testPassword);
@@ -6860,7 +6858,7 @@ describe('CryptoManager', () => {
               boundFailDecPath
             );
           }
-        }, 30_000);
+        });
 
         it('sync file: round-trips under legacyHeaderAad: true and cross-flag decrypt fails with DECRYPTION_FAILED', () => {
           const cmLegacy = new CryptoManager({
@@ -6936,13 +6934,33 @@ describe('CryptoManager', () => {
 
   /**
    * Iteration 2 Task 2 + 16 — verify that maliciously-large KDF
-   * parameters parsed from a ciphertext header are rejected fast,
-   * BEFORE the KDF (`argon2.hash` / `crypto.pbkdf2Sync`) is invoked.
+   * parameters parsed from a ciphertext header are rejected BEFORE the
+   * KDF (`argon2.hash` / `crypto.pbkdf2Sync`) is invoked.
    * Pre-fix, a 100-byte ciphertext with memoryCost=2^22 or
    * iterations=100M would block for seconds-to-minutes; post-fix it
-   * throws KDF_PARAMS_OUT_OF_BOUNDS in <100ms.
+   * throws KDF_PARAMS_OUT_OF_BOUNDS without deriving anything. The
+   * tests count derivations: a duration would depend on the machine.
    */
   describe('KDF parameter bounds (Task 2 + 16)', () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    /**
+     * Stand-ins that count. At these costs a real derivation could take
+     * gigabytes, or seconds to minutes, should one ever start.
+     */
+    const countArgon2id = (): jest.SpiedFunction<
+      typeof nodeEngine.deriveArgon2id
+    > =>
+      jest
+        .spyOn(nodeEngine, 'deriveArgon2id')
+        .mockRejectedValue(new Error('an Argon2id derivation ran'));
+    const countPbkdf2 = (): jest.SpiedFunction<typeof nodeCrypto.pbkdf2Sync> =>
+      jest.spyOn(nodeCrypto, 'pbkdf2Sync').mockImplementation(() => {
+        throw new Error('a PBKDF2 derivation ran');
+      });
+
     /**
      * Build a v1 Argon2id ciphertext by hand using packHeader (which
      * does NOT cap parameters — the cap is only applied at parse time)
@@ -6989,7 +7007,7 @@ describe('CryptoManager', () => {
           timeCost: 3,
           parallelism: 1,
         });
-        const start = Date.now();
+        const derive = countArgon2id();
         try {
           await crypto.decryptText(malicious, testPassword);
           throw new Error('Expected throw');
@@ -6997,8 +7015,8 @@ describe('CryptoManager', () => {
           expect(err).toBeInstanceOf(CryptoError);
           expect((err as CryptoError).code).toBe('KDF_PARAMS_OUT_OF_BOUNDS');
           // Must fire BEFORE Argon2 is invoked (would otherwise allocate
-          // gigabytes and block the test).
-          expect(Date.now() - start).toBeLessThan(2000);
+          // gigabytes).
+          expect(derive).not.toHaveBeenCalled();
         }
       });
 
@@ -7008,11 +7026,13 @@ describe('CryptoManager', () => {
           timeCost: 101,
           parallelism: 1,
         });
+        const derive = countArgon2id();
         await expect(
           crypto.decryptText(malicious, testPassword)
         ).rejects.toMatchObject({
           code: 'KDF_PARAMS_OUT_OF_BOUNDS',
         });
+        expect(derive).not.toHaveBeenCalled();
       });
 
       it('rejects parallelism > 64 with KDF_PARAMS_OUT_OF_BOUNDS', async () => {
@@ -7021,31 +7041,32 @@ describe('CryptoManager', () => {
           timeCost: 3,
           parallelism: 65,
         });
+        const derive = countArgon2id();
         await expect(
           crypto.decryptText(malicious, testPassword)
         ).rejects.toMatchObject({
           code: 'KDF_PARAMS_OUT_OF_BOUNDS',
         });
+        expect(derive).not.toHaveBeenCalled();
       });
 
-      it('rejects the validator-reproducer-equivalent (memoryCost above the 4 GiB cap, timeCost=100) fast', async () => {
+      it('rejects the validator-reproducer-equivalent (memoryCost above the 4 GiB cap, timeCost=100) before any key derivation', async () => {
         // The validator's reproducer used 1 GiB; our cap is 4 GiB. Use
         // the same shape (a value just above the cap so this test is
-        // tight against the intended behaviour) and assert it fires
-        // fast — pre-fix this would hang trying to allocate 4+ GiB.
+        // tight against the intended behaviour) and assert that nothing
+        // is derived — pre-fix this would hang trying to allocate 4+ GiB.
         const malicious = craftMaliciousArgon2idText({
           memoryCost: 2 ** 22 + 1,
           timeCost: 100,
           parallelism: 1,
         });
-        const start = Date.now();
+        const derive = countArgon2id();
         await expect(
           crypto.decryptText(malicious, testPassword)
         ).rejects.toMatchObject({
           code: 'KDF_PARAMS_OUT_OF_BOUNDS',
         });
-        // Must fire fast — pre-fix this hung for 5+ seconds.
-        expect(Date.now() - start).toBeLessThan(2000);
+        expect(derive).not.toHaveBeenCalled();
       });
 
       it('accepts memoryCost = 2^22 (the cap value) when ciphertext otherwise valid', () => {
@@ -7070,26 +7091,28 @@ describe('CryptoManager', () => {
     describe('PBKDF2', () => {
       it('rejects iterations > 10M with KDF_PARAMS_OUT_OF_BOUNDS', () => {
         const malicious = craftMaliciousPbkdf2Text(10_000_001);
-        const start = Date.now();
+        const derive = countPbkdf2();
         try {
           crypto.decryptTextSync(malicious, testPassword);
           throw new Error('Expected throw');
         } catch (err) {
           expect(err).toBeInstanceOf(CryptoError);
           expect((err as CryptoError).code).toBe('KDF_PARAMS_OUT_OF_BOUNDS');
-          expect(Date.now() - start).toBeLessThan(1000);
+          expect(derive).not.toHaveBeenCalled();
         }
       });
 
-      it('rejects the full validator-reproducer (iterations=100M) fast (pre-fix this blocked indefinitely)', () => {
+      it('rejects the full validator-reproducer (iterations=100M) before any key derivation (pre-fix this blocked indefinitely)', () => {
         const malicious = craftMaliciousPbkdf2Text(100_000_000);
-        const start = Date.now();
+        const derive = countPbkdf2();
         expect(() => crypto.decryptTextSync(malicious, testPassword)).toThrow(
-          CryptoError
+          expect.objectContaining({
+            name: 'CryptoError',
+            code: 'KDF_PARAMS_OUT_OF_BOUNDS',
+          })
         );
-        // Pre-fix this blocked for >12 seconds in the validator's repro;
-        // post-fix it fires in <1s.
-        expect(Date.now() - start).toBeLessThan(1000);
+        // Pre-fix this blocked for >12 seconds in the validator's repro.
+        expect(derive).not.toHaveBeenCalled();
       });
 
       it('accepts iterations = 10M (the cap value)', () => {

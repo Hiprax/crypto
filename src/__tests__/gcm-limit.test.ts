@@ -407,8 +407,8 @@ describe('in-memory AES-GCM entry points refuse an oversized payload', () => {
  * deleted, the body loop hits a short read almost immediately and fails with
  * `INPUT_FILE_CHANGED` (encrypt) or `Unexpected EOF while reading ...`
  * (decrypt) instead of grinding through ~10^6
- * synthetic 64 KiB chunks and dying on Jest's default timeout — a timeout
- * names no defect.
+ * synthetic 64 KiB chunks until some time limit ends it — a time limit names no
+ * defect.
  *
  * Returns the fresh module generation plus the real handles that were opened,
  * so a caller can assert the descriptor was closed.
@@ -587,7 +587,7 @@ describe('file AES-GCM entry points refuse an oversized file', () => {
   it('decryptFileSync refuses BEFORE the 600 000-iteration PBKDF2 and before the temp file exists', async () => {
     // The hoist this phase performs is exactly what this case pins: with the
     // guard left where `bodyLen` used to be computed, `deriveKeySync` and
-    // `openSync(newTempPath, 'wx')` would both have already run.
+    // the `openSync` that creates the temp file would both have already run.
     const mod = await importManagerWithFakedFileSize(
       MAX_GCM_PLAINTEXT_BYTES + 83
     );

@@ -13,7 +13,9 @@ import {
   fchmod,
   fchmodSync,
   fsyncSync,
+  ftruncateSync,
   lstatSync,
+  statSync,
   writeFileSync,
   mkdirSync,
   unlinkSync,
@@ -25,12 +27,12 @@ import {
   copyFileSync,
 } from 'node:fs';
 import { createWriteStream } from 'node:fs';
-import type { ReadStream, WriteStream } from 'node:fs';
+import type { BigIntStats, ReadStream, WriteStream } from 'node:fs';
 import { Transform } from 'node:stream';
 import type { TransformOptions } from 'node:stream';
 import type { DecipherGCM } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import type { CryptoManagerOptions, ProgressCallback } from './types.js';
 import { CryptoError, CryptoErrorType } from './types.js';
@@ -62,8 +64,15 @@ import {
   loadArgon2,
   nodeEngine,
   openGcm,
+  sealGcm,
+  withPasswordBytes,
 } from './engine.node.js';
 import type { Argon2Hasher, Argon2Provider } from './engine.node.js';
+import {
+  isProgressThrow,
+  markNeverRetry,
+  markProgressThrow,
+} from './progress-mark.js';
 
 // The Argon2 lazy-load implementation (native `argon2` → the runtime's built-in
 // `crypto.argon2` on Node >= 24.7.0 → pure-WASM `hash-wasm`) lives in
@@ -96,19 +105,6 @@ export { SECURITY_THRESHOLDS, isValidPassword };
 // expose the same name. A pure pass-through — nothing in this module's body
 // uses it — hence a `export … from` statement rather than an import binding.
 export { CONTAINER_VERSION } from './core.js';
-
-/**
- * Symbol used to mark an error that was thrown by a user-supplied
- * {@link ProgressCallback}. The catch blocks in the file methods detect
- * this marker and re-throw the error as-is (preserving identity) instead of
- * wrapping it in `CryptoError(FILE_*_FAILED)` — the latter would obscure
- * the caller's own throw site, making the bug harder to diagnose.
- *
- * The marker is attached non-enumerably to avoid leaking it into JSON
- * serialisations and equality checks, and is local to this module so user
- * code cannot forge it.
- */
-const PROGRESS_THROW: unique symbol = Symbol('PROGRESS_THROW');
 
 /**
  * Refuse to go on when `pipeline()` reports success although the cipher still
@@ -178,15 +174,21 @@ const NO_INHERITED_STREAM_OPTIONS = Object.freeze({
  * planted on `Object.prototype` would therefore count, whatever the options
  * say. Windows refuses to flush a file that is open for reading (`EPERM`), so
  * encrypting and decrypting would fail there. The own property ends the lookup.
+ *
+ * The listener does nothing: `pipeline()` has its own and reports the error. But
+ * with a polluted prototype `pipeline()` can fail before it adds that, and then
+ * stopping the stream would end the process with an unhandled `'error'` event.
  */
 function openReadStream(
   handle: FileHandle,
   range: { readonly start: number; readonly end?: number }
 ): ReadStream {
-  return Object.assign(
-    handle.createReadStream({ ...NO_INHERITED_STREAM_OPTIONS, ...range }),
-    { flush: false }
-  );
+  const stream = handle.createReadStream({
+    ...NO_INHERITED_STREAM_OPTIONS,
+    ...range,
+  });
+  stream.on('error', () => undefined);
+  return Object.assign(stream, { flush: false });
 }
 
 /**
@@ -217,16 +219,41 @@ function inputOpenError(error: unknown, inputPath: string): unknown {
 }
 
 /**
+ * How the open input is asked for its `stat`: with whole numbers, because device
+ * and inode can be larger than a double can tell apart. Both settings are stated
+ * because Node would take a missing one from `Object.prototype`; it reads `signal`
+ * from Node 26 on, and only for a `FileHandle`.
+ */
+const INPUT_STAT_OPTIONS = Object.freeze({
+  bigint: true,
+  signal: undefined,
+} as const);
+
+/** What makes a file the same file, whatever name it was reached by. */
+interface FileIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+/** Whether `stats` describe the file type `type`, one of the `S_IF*` constants. */
+function isOfType(
+  stats: { readonly mode: number | bigint },
+  type: number
+): boolean {
+  return (Number(stats.mode) & fsConstants.S_IFMT) === type;
+}
+
+/**
  * Refuse an input that is not a regular file: a device, a named pipe, a
  * directory. The size of such an input says nothing about how much can be read
  * from it (`/dev/zero` reports 0 and never ends), and the AES-GCM bound is
  * checked against that size.
  */
 function assertRegularFile(
-  stats: { readonly mode: number },
+  stats: { readonly mode: number | bigint },
   inputPath: string
 ): void {
-  if ((stats.mode & fsConstants.S_IFMT) !== fsConstants.S_IFREG) {
+  if (!isOfType(stats, fsConstants.S_IFREG)) {
     throw new CryptoError(
       `Input is not a regular file: ${inputPath}`,
       CryptoErrorType.FILE_ERROR,
@@ -330,12 +357,79 @@ function committedDecipherStage(decipher: DecipherGCM): Transform {
 const PRIVATE_FILE_MODE = 0o600;
 
 /**
+ * What is at `outputPath` at this moment, or `undefined` if there is nothing. A
+ * symbolic link is not followed, because the rename replaces the link itself.
+ *
+ * Both options are stated because Node would take a missing one from
+ * `Object.prototype` (see {@link NO_INHERITED_STREAM_OPTIONS}).
+ */
+function statOutput(outputPath: string): BigIntStats | undefined {
+  return lstatSync(outputPath, { bigint: true, throwIfNoEntry: false });
+}
+
+/**
+ * Refuse an output path that is a named pipe, a socket or a device. The rename
+ * would replace it by a regular file, and whoever has it open would go on waiting
+ * for data. Every file method calls this before it derives a key.
+ *
+ * A symbolic link is not refused, whatever it leads to, and a directory makes the
+ * rename fail. If the path cannot be looked at, nothing is refused either: what is
+ * wrong with it shows when the temp file is created beside it or renamed. If
+ * neither fails, a pipe is replaced unseen, for example when the permission model
+ * of Node hides it. The answer is used for nothing else, because it is old by the
+ * time the output is written.
+ */
+function assertReplaceable(outputPath: string): void {
+  let stats: BigIntStats | undefined;
+  try {
+    stats = statOutput(outputPath);
+  } catch {
+    return;
+  }
+  if (
+    stats !== undefined &&
+    !isOfType(stats, fsConstants.S_IFREG) &&
+    !isOfType(stats, fsConstants.S_IFLNK) &&
+    !isOfType(stats, fsConstants.S_IFDIR)
+  ) {
+    throw new CryptoError(
+      `Output exists and is not a regular file: ${outputPath}`,
+      CryptoErrorType.FILE_ERROR,
+      'OUTPUT_FILE_NOT_REGULAR'
+    );
+  }
+}
+
+/** Whether `error` says that the permission model of Node refused a call. */
+function isAccessDenied(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'ERR_ACCESS_DENIED';
+}
+
+/**
+ * Whether the folder of the output has to be created before the temp file.
+ *
+ * Under the permission model of Node `existsSync` throws for a path that may not
+ * be read. Then the folder is created if that is allowed, which does nothing if it
+ * is there. If it is not allowed either, creating the temp file decides: that
+ * takes a permission for its own name only.
+ */
+function mustCreateFolder(dir: string): boolean {
+  try {
+    return !existsSync(dir);
+  } catch {
+    return process.permission.has('fs.write', dir);
+  }
+}
+
+/**
  * The permissions the temp file open on `fd` has to take over from the file at
  * `outputPath`, or `null` if there is nothing to take over:
  *
  * - there is no file, or it is not a regular one. In particular the rename
  *   replaces a symbolic link itself, so neither the link nor its target says
  *   anything about the new file;
+ * - it is `input`, the ciphertext that has just been decrypted, under whatever
+ *   name. Its permissions were chosen for encrypted data;
  * - the file belongs to another user. Otherwise somebody who can write to the
  *   directory could decide who may read decrypted data, by putting a file of
  *   their own there first. (They can still move one of the caller's files there;
@@ -343,70 +437,373 @@ const PRIVATE_FILE_MODE = 0o600;
  * - the temp file has these permissions already. Some mounts refuse every change
  *   of permissions, and replacing a file there has to work;
  * - on Windows, which has no permission bits.
- *
- * Both options are stated because Node would take a missing one from
- * `Object.prototype` (see {@link NO_INHERITED_STREAM_OPTIONS}).
  */
-function modeToKeep(outputPath: string, fd: number): number | null {
+function modeToKeep(
+  outputPath: string,
+  fd: number,
+  input: FileIdentity | undefined
+): number | null {
   if (process.platform === 'win32') {
     return null;
   }
-  const stats = lstatSync(outputPath, { bigint: false, throwIfNoEntry: false });
+  const stats = statOutput(outputPath);
   if (
     stats === undefined ||
-    (stats.mode & fsConstants.S_IFMT) !== fsConstants.S_IFREG
+    !isOfType(stats, fsConstants.S_IFREG) ||
+    (stats.dev === input?.dev && stats.ino === input.ino)
   ) {
     return null;
   }
   const temp = fstatSync(fd);
-  const mode = stats.mode & 0o777;
-  return stats.uid === temp.uid && mode !== (temp.mode & 0o777) ? mode : null;
+  const mode = Number(stats.mode) & 0o777;
+  return Number(stats.uid) === temp.uid && mode !== (temp.mode & 0o777)
+    ? mode
+    : null;
+}
+
+/**
+ * The longest file name, in bytes of UTF-8. Linux counts bytes. macOS and Windows
+ * count UTF-16 units, and a name never has more of those than bytes.
+ */
+const MAX_NAME_BYTES = 255;
+
+/** How the temp file of one call is created and completed. */
+interface TempOpening {
+  readonly flags: string | number;
+  readonly mode: number | undefined;
+  /**
+   * Whether the permission model of Node is on. If so, the file has its final
+   * permissions from the start and every write goes through to the disk, because
+   * nothing can be done about either later: Node refuses `fchmod` and `fsync`
+   * then, whatever has been granted.
+   */
+  readonly restricted: boolean;
+}
+
+/**
+ * How to create a temp file for `outputPath`. All four file methods ask this
+ * directly before they do it.
+ *
+ * Both sets of flags create a new file or fail. `process.permission` exists only
+ * if Node was started with the permission model, and is always its own property.
+ * Windows has no `O_SYNC`, so with the permission model nothing forces the data to
+ * the disk there.
+ *
+ * @param mode - the permissions of the file, or `undefined` for the usual ones
+ */
+function tempOpening(
+  outputPath: string,
+  mode: number | undefined
+): TempOpening {
+  if (!Object.hasOwn(process, 'permission')) {
+    return { flags: 'wx', mode, restricted: false };
+  }
+  return {
+    flags:
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_SYNC ?? 0),
+    mode: mode ?? modeToStartWith(outputPath),
+    restricted: true,
+  };
+}
+
+/**
+ * Counterpart of {@link modeToKeep} for a temp file that does not exist yet and
+ * whose permissions cannot be changed later: those of the regular file at
+ * `outputPath` if it belongs to the user the new file will belong to. The umask
+ * narrows them. `undefined` if there is no such file, or if the permission model
+ * does not let us see it.
+ *
+ * Only for encrypted data. What is decrypted has to stay private until it has
+ * been authenticated, and here that means for good.
+ */
+function modeToStartWith(outputPath: string): number | undefined {
+  let stats: BigIntStats | undefined;
+  try {
+    stats = statOutput(outputPath);
+  } catch (error) {
+    if (isAccessDenied(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+  return stats !== undefined &&
+    isOfType(stats, fsConstants.S_IFREG) &&
+    // Windows has no `geteuid`, and no permissions to keep.
+    Number(stats.uid) === process.geteuid?.()
+    ? Number(stats.mode) & 0o777
+    : undefined;
+}
+
+/** The temp file of one call, as its clean-up needs it. */
+interface TempFile {
+  readonly path: string;
+  /**
+   * Whether the clean-up after a failure removes the file. `false` until this call
+   * has created it, because until then what has its name belongs to somebody else,
+   * and again from {@link failedCopy} or {@link notRemoved} on.
+   */
+  removable: boolean;
+  /** See {@link identityOf}. */
+  identity: FileIdentity | undefined;
+}
+
+/**
+ * Which file is open on `fd`, or `undefined` if that is not known: the system
+ * does not say, or reports inode 0, as a file system without inode numbers does
+ * for every file.
+ *
+ * It never throws. A temp file has just been created when it is asked, and an
+ * exception at that moment would end the process or leave the file behind.
+ */
+function identityOf(fd: number): FileIdentity | undefined {
+  try {
+    const { dev, ino } = fstatSync(fd, { bigint: true });
+    return ino === 0n ? undefined : { dev, ino };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Counterpart of {@link openTempOutput} for the file that is open on `fd`. */
+function createdTempFile(path: string, fd: number): TempFile {
+  return { path, removable: true, identity: identityOf(fd) };
+}
+
+/**
+ * Empty a temp file that cannot be deleted, so that it holds nothing any more. It
+ * may be impossible, and then nothing happens.
+ *
+ * The descriptor it was written through is closed, and its number may belong to
+ * another file by now. So the file is opened again by its name, without following
+ * a symbolic link and without waiting for the other end of a named pipe, and is
+ * emptied only if it is the one this call created: somebody else may have put a
+ * file of theirs in its place.
+ */
+function emptyIfOurs(temp: TempFile): void {
+  if (temp.identity === undefined) {
+    return;
+  }
+  try {
+    const fd = openSync(
+      temp.path,
+      fsConstants.O_WRONLY |
+        (fsConstants.O_NOFOLLOW ?? 0) |
+        (fsConstants.O_NONBLOCK ?? 0)
+    );
+    try {
+      const found = identityOf(fd);
+      if (found?.dev === temp.identity.dev && found.ino === temp.identity.ino) {
+        ftruncateSync(fd, 0);
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // The caller learns that the file is still there, see `withLeftover`.
+  }
+}
+
+/** A temp file that could not be deleted. */
+interface Leftover {
+  readonly path: string;
+  /** What `unlink` failed with. */
+  readonly reason: unknown;
+}
+
+/**
+ * Delete a temp file, or empty it if it cannot be deleted. Call it when the file
+ * has been closed: Windows deletes no open file, and data that is still being
+ * written would follow the emptying.
+ *
+ * It never throws, because the error that is already on its way matters more.
+ *
+ * @returns `undefined` if the file was deleted. "No such file" does not count as
+ *   that: this call created the file, so somebody has moved it or a folder above
+ *   it, and it may still be there under another name.
+ */
+async function removeTemp(temp: TempFile): Promise<Leftover | undefined> {
+  try {
+    await unlink(temp.path);
+    return undefined;
+  } catch (reason) {
+    emptyIfOurs(temp);
+    return { path: temp.path, reason };
+  }
+}
+
+/** Synchronous companion to {@link removeTemp}. */
+function removeTempSync(temp: TempFile): Leftover | undefined {
+  try {
+    unlinkSync(temp.path);
+    return undefined;
+  } catch (reason) {
+    emptyIfOurs(temp);
+    return { path: temp.path, reason };
+  }
+}
+
+/**
+ * Tell the caller about a temp file that is still there: `error` gets its path as
+ * `leftoverPath`. The property is not enumerable, so `JSON.stringify` does not
+ * carry the path into a log or a response. The descriptor has no prototype,
+ * because one planted on `Object.prototype` could make it invalid.
+ *
+ * {@link authenticationFailed} is left as it is. For a wrong password it is thrown
+ * before a temp file exists, so a path on it would tell that the password was
+ * right and only the data was changed.
+ *
+ * @returns `error`
+ */
+function withLeftover(
+  error: CryptoError,
+  leftover: { readonly path: string } | undefined
+): CryptoError {
+  if (leftover !== undefined && error.code !== 'DECRYPTION_FAILED') {
+    Reflect.defineProperty(
+      error,
+      'leftoverPath',
+      Object.assign(Object.create(null) as PropertyDescriptor, {
+        value: leftover.path,
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      })
+    );
+  }
+  return error;
+}
+
+/**
+ * The state of the file a copy onto `outputPath` writes to, as text that changes
+ * when anything is written to it: `'absent'` if there is none, `undefined` if it
+ * cannot be looked at. A symbolic link is followed, as the copy follows it.
+ */
+function copyTargetState(outputPath: string): string | undefined {
+  try {
+    const stats = statSync(outputPath, { bigint: true, throwIfNoEntry: false });
+    return stats === undefined
+      ? 'absent'
+      : [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The error for a copy that took the place of a failed rename and failed too.
+ *
+ * If the copy has not touched the output, that is the error of the rename: the
+ * output is what it was, and the temp file is deleted as after any failure. If it
+ * has, or if nobody can tell, the output may be half written and the temp file is
+ * the only complete version of the data. Then it is kept, and the error says so.
+ *
+ * @param before - {@link copyTargetState} before the copy
+ */
+function failedCopy(
+  temp: TempFile,
+  outputPath: string,
+  before: string | undefined,
+  renameError: unknown,
+  copyError: unknown
+): unknown {
+  const after = copyTargetState(outputPath);
+  const isUntouched = before !== undefined && before === after;
+  // A copy that the permission model of Node refused has never started.
+  if (isUntouched || isAccessDenied(copyError)) {
+    return renameError;
+  }
+  temp.removable = false;
+  const error = new CryptoError(
+    `The output may be incomplete: ${outputPath}. The complete data is in ${temp.path}`,
+    CryptoErrorType.FILE_ERROR,
+    'OUTPUT_COPY_INCOMPLETE',
+    { cause: copyError }
+  );
+  // A second call would leave one more file behind and, if the output is also the
+  // input, read a file that is half written.
+  markNeverRetry(error);
+  return withLeftover(error, temp);
+}
+
+/**
+ * The error for a temp file that is still there after its contents were copied to
+ * the output. The call has done its work, but a file nobody knows of must not stay
+ * behind a success.
+ */
+function notRemoved(
+  temp: TempFile,
+  outputPath: string,
+  leftover: Leftover
+): CryptoError {
+  // The clean-up after a failure would try a third time.
+  temp.removable = false;
+  const error = new CryptoError(
+    `The output is complete: ${outputPath}. The temporary file could not be deleted: ${temp.path}`,
+    CryptoErrorType.FILE_ERROR,
+    'TEMP_FILE_NOT_REMOVED',
+    { cause: leftover.reason }
+  );
+  // The work is done. A second call would do it again and, if the output is also
+  // the input, encrypt the data twice.
+  markNeverRetry(error);
+  return withLeftover(error, temp);
 }
 
 /** The temp file an async file method writes its output to. */
-interface TempOutput {
-  readonly path: string;
+interface TempOutput extends TempFile {
   readonly stream: WriteStream;
-  /**
-   * Whether this call created the file, and so may delete it. Final once
-   * {@link closed} has settled; the reason an open failed cannot be read from
-   * the stream's error, which another failure may have replaced.
-   */
-  created: boolean;
   /** The descriptor, from the moment the file is open. */
   fd: number;
+  /** See {@link TempOpening.restricted}. */
+  readonly restricted: boolean;
   /** Settles when the stream has closed the file, or has failed to open it. */
   readonly closed: Promise<void>;
 }
 
 /**
- * Create the temp file at `path` and open a write stream on it. `encryptFile`
- * and `decryptFile` create theirs only here; the synchronous methods do the same
- * with `openSync(path, 'wx', mode)`.
+ * Create the temp file at `path`, for `outputPath`, and open a write stream on it.
+ * `encryptFile` and `decryptFile` create theirs only here; the synchronous methods
+ * do the same with `openSync`.
  *
  * `wx` refuses a name that is taken, also by a symbolic link, so data can go
  * into a new file only. With `flush` the stream calls `fsync` before it closes
  * the file, and reports a failure of that as an `'error'` event: keep a listener
- * attached until `closed` has settled.
+ * attached until `closed` has settled. {@link tempOpening} has what is different
+ * under the permission model.
  */
-function openTempOutput(path: string, mode: number | undefined): TempOutput {
+function openTempOutput(
+  path: string,
+  outputPath: string,
+  initialMode: number | undefined
+): TempOutput {
+  const { flags, mode, restricted } = tempOpening(outputPath, initialMode);
   const stream = createWriteStream(path, {
     ...NO_INHERITED_STREAM_OPTIONS,
-    flags: 'wx',
+    // Declared as a string only, but the stream hands it to `fs.open` as it is,
+    // which takes a number as well, and no string means "new file, O_SYNC".
+    flags: flags as string,
     mode,
-    flush: true,
+    flush: !restricted,
   });
   const temp: TempOutput = {
     path,
+    removable: false,
+    identity: undefined,
     stream,
-    created: false,
     fd: -1,
+    restricted,
     closed: new Promise(resolve => {
       stream.once('close', () => resolve());
     }),
   };
   stream.once('open', fd => {
-    temp.created = true;
+    // The only sign that this call has created the file. Why an open failed cannot
+    // be read from the stream's error: another failure may have replaced it.
+    temp.removable = true;
+    temp.identity = identityOf(fd);
     temp.fd = fd;
   });
   return temp;
@@ -417,10 +814,13 @@ function openTempOutput(path: string, mode: number | undefined): TempOutput {
  * {@link modeToKeep}). Call it when everything has been written and, for
  * decrypted data, authenticated: these permissions may be wider than the ones
  * the file was created with.
+ *
+ * @param input - when decrypting, the ciphertext that was opened
  */
 async function keepExistingMode(
   temp: TempOutput,
-  outputPath: string
+  outputPath: string,
+  input?: FileIdentity
 ): Promise<void> {
   // An empty write completes when the file is open and all earlier writes are
   // done. After an empty or a very short body, the open may still be pending.
@@ -435,7 +835,10 @@ async function keepExistingMode(
       }
     });
   });
-  const mode = modeToKeep(outputPath, temp.fd);
+  if (temp.restricted) {
+    return;
+  }
+  const mode = modeToKeep(outputPath, temp.fd, input);
   if (mode !== null) {
     // On the descriptor, never on the path: `chmod` follows a symbolic link
     // that somebody may have put in the place of the temp file.
@@ -459,56 +862,135 @@ async function closeTempOutput(temp: TempOutput): Promise<void> {
 }
 
 /**
- * Tag a thrown value as originating from a user-supplied
- * {@link ProgressCallback}. The caller's identity is preserved when
- * possible: an object, whether an Error or not, is marked in place. A value
- * that cannot be marked (a primitive, a function, an object that cannot be
- * extended, such as a frozen one) becomes the `cause` of a fresh `Error`, so we
- * have a place to attach the marker.
+ * Refuse a `progress` argument that cannot be called. Every file method asks
+ * this together with its other arguments, before it touches a file.
  */
-function tagProgressThrow(thrown: unknown): unknown {
-  if (thrown !== null && typeof thrown === 'object') {
-    try {
-      Object.defineProperty(thrown, PROGRESS_THROW, {
-        value: true,
-        enumerable: false,
-        writable: false,
-        configurable: false,
-      });
-      return thrown;
-    } catch {
-      // Some host objects refuse new properties (e.g. frozen Errors); fall
-      // through to wrapping below.
-    }
+function assertProgressCallback(progress: unknown): void {
+  if (progress !== undefined && typeof progress !== 'function') {
+    throw new CryptoError(
+      'The progress callback must be a function, or undefined for none',
+      CryptoErrorType.INVALID_INPUT,
+      'INVALID_PROGRESS'
+    );
   }
-  const wrapped = new Error(
-    typeof thrown === 'string' ? thrown : 'Progress callback threw'
-  );
-  Object.defineProperty(wrapped, PROGRESS_THROW, {
-    value: true,
-    enumerable: false,
-    writable: false,
-    configurable: false,
-  });
-  // Surface the original thrown value as `cause` for debuggability.
-  Object.defineProperty(wrapped, 'cause', {
-    value: thrown,
-    enumerable: false,
-    writable: false,
-    configurable: false,
-  });
-  return wrapped;
 }
 
 /**
- * Test whether a thrown value carries the {@link PROGRESS_THROW} marker.
+ * Call a progress callback for one event. Every call of one is made here.
+ *
+ * What it throws leaves this function marked (see {@link markProgressThrow}).
+ * TypeScript also accepts an async function as a callback, so the result may be a
+ * promise. It is not waited for, but it gets a rejection handler: without one a
+ * rejection would end the process.
+ *
+ * @param onRejected - receives what the promise rejects with, marked. It must
+ *   not throw, and it may be called at any time, also before this returns
  */
-function isProgressThrow(thrown: unknown): boolean {
-  return (
-    thrown !== null &&
-    typeof thrown === 'object' &&
-    (thrown as { [PROGRESS_THROW]?: true })[PROGRESS_THROW] === true
-  );
+function callProgress(
+  progress: ProgressCallback,
+  processed: number,
+  total: number,
+  onRejected: (reason: unknown) => void
+): void {
+  let returned: unknown;
+  try {
+    returned = progress(processed, total);
+  } catch (thrown) {
+    throw markProgressThrow(thrown);
+  }
+  try {
+    const then = (returned as { then?: unknown } | null | undefined)?.then;
+    if (typeof then === 'function') {
+      // Both handlers, as `await` passes them: not every object with a `then`
+      // checks whether the first one is there before it calls it.
+      Reflect.apply(then, returned, [
+        (): void => undefined,
+        (reason: unknown): void => onRejected(markProgressThrow(reason)),
+      ]);
+    }
+  } catch {
+    // Not a promise after all. The callback itself has returned normally.
+  }
+}
+
+/**
+ * The progress callback of one `encryptFile` or `decryptFile` call, for every
+ * event before the rename. It remembers the first cancel, that is, the first
+ * throw or rejection of the callback.
+ *
+ * A rejection can arrive at any moment, so the method has to ask: before it does
+ * something that costs time, and before the rename, after which a cancel can no
+ * longer be honoured. A cancel that went unnoticed would let the call succeed; one
+ * reported as another error could make `retryWithBackoff` start the cancelled
+ * call again.
+ */
+class ProgressWatch {
+  /** Never `undefined` once set: {@link markProgressThrow} does not return that. */
+  private cancel: unknown = undefined;
+  private input: ReadStream | undefined;
+
+  public constructor(private readonly progress: ProgressCallback | undefined) {}
+
+  /** Report one event, unless the call has been cancelled. Does not throw. */
+  public report(processed: number, total: number): void {
+    if (this.progress === undefined || this.cancel !== undefined) {
+      return;
+    }
+    const { progress } = this;
+    try {
+      callProgress(progress, processed, total, reason => this.stop(reason));
+    } catch (thrown) {
+      this.stop(thrown);
+    }
+  }
+
+  /**
+   * Report every chunk that is read from `input`, and stop reading when the call
+   * is cancelled. Call it before `pipeline()`, so that no chunk is missed.
+   *
+   * @param offset - what counts as processed before the first chunk
+   */
+  public follow(input: ReadStream, offset: number, total: number): void {
+    this.input = input;
+    if (this.progress === undefined) {
+      return;
+    }
+    let processed = offset;
+    input.on('data', (chunk: Buffer | string) => {
+      processed +=
+        typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      // A chunk past the measured size is about to be refused by `sizeGuard`,
+      // so it is not progress.
+      if (processed <= total) {
+        this.report(processed, total);
+      }
+    });
+  }
+
+  /** Throw what the callback threw or rejected with, if it did. */
+  public throwIfCancelled(): void {
+    if (this.cancel !== undefined) {
+      throw this.cancel;
+    }
+  }
+
+  /** What to throw for `failure`: the cancel, if one has been seen by now. */
+  public firstOf(failure: unknown): unknown {
+    return this.cancel ?? failure;
+  }
+
+  private stop(cancel: unknown): void {
+    if (this.cancel !== undefined) {
+      return;
+    }
+    // This can run inside a stream's 'data' event, where an exception would end
+    // the process. `cancel` can be any value, so it is stored and not looked at.
+    this.cancel = cancel;
+    // The error only makes the pipeline fail; the caller gets `cancel`. Do not
+    // leave it out: stopped without one, the pipeline can report success
+    // (measured on Node 22, for 1 of 100 calls cancelled on the last chunk).
+    this.input?.destroy(new Error('Progress callback threw'));
+  }
 }
 
 /**
@@ -666,7 +1148,9 @@ export class CryptoManager extends CryptoCore {
    * ```ts
    * // UNSAFE on untrusted input: unbounded attacker-chosen work.
    * const h = cm.inspectHeader(blob);
-   * await cm.deriveKey(password, salt, h.params);
+   * if (h !== null && h.params.kind === 'argon2id') {
+   *   await cm.deriveKey(password, salt, h.params);
+   * }
    * ```
    *
    * The wire-format caps in `parseHeader` still apply (they bound what a header
@@ -678,19 +1162,24 @@ export class CryptoManager extends CryptoCore {
    * import { assertKdfWithinDecryptLimits } from '@hiprax/crypto';
    *
    * const h = cm.inspectHeader(blob);
-   * if (h) {
+   * if (h !== null) {
    *   assertKdfWithinDecryptLimits(h.params, cm.getDecryptKdfLimits());
-   *   await cm.deriveKey(password, salt, h.params);
+   *   if (h.params.kind === 'argon2id') await cm.deriveKey(password, salt, h.params);
    * }
    * ```
    *
    * @param password - User password
-   * @param salt - Random salt
+   * @param salt - Random salt. The method copies it before it returns the promise,
+   *   and reads `overrides` as early, so both may be changed right after the call
    * @param overrides - Optional overrides for Argon2 parameters (used when
    *   decrypting v1 and v3 ciphertexts that embed parameters that differ from this
    *   CryptoManager's configured defaults). Unpoliced; see the security note.
    * @returns Derived key
    * @throws CryptoError if derivation fails
+   * @throws CryptoError `INVALID_INPUT` / `PASSWORD_NOT_WELL_FORMED` or
+   *   `PASSWORD_TOO_MANY_COMBINING_MARKS` if the password contains a lone
+   *   surrogate, or more than 128 combining marks or letters that join the one
+   *   before them in a row
    */
   public async deriveKey(
     password: string,
@@ -713,50 +1202,46 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
-    // Lazy-load an Argon2id hasher on first use. The loader tries the
-    // native `argon2` module first, then the runtime's own `crypto.argon2`
-    // (Node >= 24.7.0, no install required), then the pure-WASM `hash-wasm`
-    // module; all three are RFC 9106 Argon2id implementations and produce
-    // bit-identical raw output for the same parameters, so which one answers
-    // never changes ciphertext compatibility. If ALL THREE fail (no build
-    // tools, a Node older than 24.7.0, AND no hash-wasm installed), this
-    // throws CryptoError with code `ARGON2_NOT_AVAILABLE` and an actionable
-    // message naming every fix path (build tools / a newer Node / hash-wasm /
-    // *Sync PBKDF2 methods).
-    // We do NOT wrap this in the try/catch below because we want the
-    // load failure to bubble up with its own specific error code, not
-    // get rewritten as `KEY_DERIVATION_FAILED`.
-    const hasher: Argon2Hasher = await loadArgon2();
-
     try {
+      // First, so that a password that is refused loads nothing, and a missing
+      // provider cannot hide why it was refused.
+      const normalizedPassword = this.normalizePassword(password);
+
+      // Also before the first `await`: the caller's code runs while the provider
+      // loads and, on `hash-wasm`, while the call waits for its turn. Whatever it
+      // does to its salt or its `overrides` then must not change the key.
+      const ownSalt = Buffer.from(salt);
       const memoryCost = overrides?.memoryCost ?? this.argon2Options.memoryCost;
       const timeCost = overrides?.timeCost ?? this.argon2Options.timeCost;
       const parallelism =
         overrides?.parallelism ?? this.argon2Options.parallelism;
 
-      // Apply Unicode NFC normalisation so visually-identical passwords
-      // produce the same key regardless of how the input method composed
-      // them. Without this, `'café'` typed via a precomposed `é`
-      // (U+00E9, NFC) and the same character typed via `e` + combining
-      // acute (U+0065 U+0301, NFD) would derive different keys despite
-      // looking identical to the user. NFC is the form most input
-      // methods produce and is the canonical W3C recommendation for
-      // text-on-the-wire.
-      const normalizedPassword = password.normalize('NFC');
+      // Lazy-load an Argon2id hasher on first use. The loader tries the
+      // native `argon2` module first, then the runtime's own `crypto.argon2`
+      // (Node >= 24.7.0, no install required), then the pure-WASM `hash-wasm`
+      // module; all three are RFC 9106 Argon2id implementations and produce
+      // bit-identical raw output for the same parameters, so which one answers
+      // never changes ciphertext compatibility. If ALL THREE fail (no build
+      // tools, a Node older than 24.7.0, AND no hash-wasm installed), this
+      // throws CryptoError with code `ARGON2_NOT_AVAILABLE` and an actionable
+      // message naming every fix path (build tools / a newer Node / hash-wasm /
+      // *Sync PBKDF2 methods). The catch below passes it on unchanged.
+      const hasher: Argon2Hasher = await loadArgon2();
 
       const key = await hasher.hash(normalizedPassword, {
         memoryCost,
         timeCost,
         parallelism,
         hashLength: this.argon2Options.hashLength,
-        salt,
+        salt: ownSalt,
       });
 
       // Ensure we get exactly the key length we need
       return key.subarray(0, this.keyLength);
     } catch (error) {
-      // Preserve `ARGON2_NOT_AVAILABLE` and any other CryptoError thrown
-      // upstream — only wrap genuinely opaque errors from argon2.hash().
+      // Preserve `ARGON2_NOT_AVAILABLE`, a refused password and any other
+      // CryptoError — only wrap genuinely opaque errors, from argon2.hash() or
+      // from normalising a string near the engine's length limit.
       if (error instanceof CryptoError) {
         throw error;
       }
@@ -790,6 +1275,8 @@ export class CryptoManager extends CryptoCore {
    *   Unpoliced; see the security note.
    * @returns Derived key
    * @throws CryptoError if derivation fails
+   * @throws CryptoError `INVALID_INPUT` / `PASSWORD_NOT_WELL_FORMED` or
+   *   `PASSWORD_TOO_MANY_COMBINING_MARKS`, as in {@link deriveKey}
    */
   public deriveKeySync(
     password: string,
@@ -819,23 +1306,22 @@ export class CryptoManager extends CryptoCore {
       // instance-configured iteration count, which defaults to 600,000
       // (OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256).
       const effectiveIterations = iterations ?? this.pbkdf2Iterations;
-      // Apply Unicode NFC normalisation so visually-identical passwords
-      // produce the same key regardless of how the input method composed
-      // them. See the matching note in `deriveKey` (async path) for the
-      // detailed rationale; the same hazard applies to PBKDF2-HMAC-SHA256
-      // because Node's `crypto.pbkdf2Sync` UTF-8-encodes the string and
-      // hashes the resulting bytes verbatim.
-      const normalizedPassword = password.normalize('NFC');
-      const key = crypto.pbkdf2Sync(
-        normalizedPassword,
-        salt,
-        effectiveIterations,
-        this.keyLength,
-        'sha256'
+      // PBKDF2 hashes the bytes it is given, so it needs the normalised form as
+      // much as Argon2id does.
+      return withPasswordBytes(this.normalizePassword(password), bytes =>
+        crypto.pbkdf2Sync(
+          bytes,
+          salt,
+          effectiveIterations,
+          this.keyLength,
+          'sha256'
+        )
       );
-
-      return key;
     } catch (error) {
+      // A refused password, as in `deriveKey`.
+      if (error instanceof CryptoError) {
+        throw error;
+      }
       throw new CryptoError(
         `Synchronous key derivation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         CryptoErrorType.ENCRYPTION_FAILED,
@@ -956,9 +1442,7 @@ export class CryptoManager extends CryptoCore {
       const cipher = createGcmCipher(key, iv);
       cipher.setAAD(aadOverride ?? this.aad);
 
-      let encrypted = cipher.update(data);
-      encrypted = Buffer.concat([encrypted, cipher.final()]);
-
+      const encrypted = sealGcm(cipher, data);
       const tag = cipher.getAuthTag();
 
       return { encrypted, tag };
@@ -1090,16 +1574,29 @@ export class CryptoManager extends CryptoCore {
    * the suffix — large enough to make collisions effectively impossible when
    * many concurrent encryptors target the same directory. The `.tmp`
    * extension keeps it obvious to humans that the file is transient.
+   *
+   * The suffix takes 21 of the {@link MAX_NAME_BYTES}. If the output's name does not
+   * leave that much, the temp file gets only the beginning of it, cut between two
+   * characters.
    */
   private buildTempOutputPath(outputPath: string): string {
-    const suffix = crypto.randomBytes(8).toString('hex');
-    return `${outputPath}.${suffix}.tmp`;
+    const suffix = `.${crypto.randomBytes(8).toString('hex')}.tmp`;
+    const name = basename(outputPath);
+    // `encodeInto` stops before the first character that does not fit.
+    const { read } = new TextEncoder().encodeInto(
+      name,
+      new Uint8Array(MAX_NAME_BYTES - suffix.length)
+    );
+    // Only characters at the end are dropped. Built anew from its folder and name,
+    // the path could lead elsewhere: `join` resolves a `..` behind a symbolic link.
+    return outputPath.slice(0, outputPath.length - name.length + read) + suffix;
   }
 
   /**
    * Open `inputPath` for reading, require a regular file, and return the handle
-   * with the file's size. `encryptFile` and `decryptFile` open their input only
-   * here; {@link openInputSync} does the same for the synchronous methods.
+   * with the file's size and identity. `encryptFile` and `decryptFile` open their
+   * input only here; {@link openInputSync} does the same for the synchronous
+   * methods.
    *
    * 1. **No TOCTOU window.** An `existsSync` pre-check followed by a later
    *    open answers a question about a *name* at time T and then acts on
@@ -1135,7 +1632,7 @@ export class CryptoManager extends CryptoCore {
    */
   private async openInputHandle(
     inputPath: string
-  ): Promise<{ fileHandle: FileHandle; size: number }> {
+  ): Promise<{ fileHandle: FileHandle; size: number; identity: FileIdentity }> {
     let fileHandle: FileHandle;
     try {
       fileHandle = await fsOpen(inputPath, inputOpenFlags());
@@ -1143,9 +1640,11 @@ export class CryptoManager extends CryptoCore {
       throw inputOpenError(openErr, inputPath);
     }
     try {
-      const stats = await fileHandle.stat();
+      const stats = await fileHandle.stat(INPUT_STAT_OPTIONS);
       assertRegularFile(stats, inputPath);
-      return { fileHandle, size: stats.size };
+      // The size is a bigint too, and exact as a number up to 2 ** 53, far above
+      // the AES-GCM bound.
+      return { fileHandle, size: Number(stats.size), identity: stats };
     } catch (error) {
       try {
         await fileHandle.close();
@@ -1160,7 +1659,11 @@ export class CryptoManager extends CryptoCore {
    * Synchronous companion to {@link openInputHandle}. The caller closes the
    * returned descriptor.
    */
-  private openInputSync(inputPath: string): { fd: number; size: number } {
+  private openInputSync(inputPath: string): {
+    fd: number;
+    size: number;
+    identity: FileIdentity;
+  } {
     let fd: number;
     try {
       fd = openSync(inputPath, inputOpenFlags());
@@ -1168,9 +1671,9 @@ export class CryptoManager extends CryptoCore {
       throw inputOpenError(openErr, inputPath);
     }
     try {
-      const stats = fstatSync(fd);
+      const stats = fstatSync(fd, INPUT_STAT_OPTIONS);
       assertRegularFile(stats, inputPath);
-      return { fd, size: stats.size };
+      return { fd, size: Number(stats.size), identity: stats };
     } catch (error) {
       try {
         closeSync(fd);
@@ -1182,71 +1685,37 @@ export class CryptoManager extends CryptoCore {
   }
 
   /**
-   * Invoke a {@link ProgressCallback} for a single progress event.
+   * Report one event of a synchronous file method, or the last event of an async
+   * one. {@link ProgressWatch} reports the other events of the async methods.
    *
-   * **Throw-propagation policy (Option A — "honest abort"):** if the supplied
-   * callback throws, the error propagates out of the surrounding file
-   * operation and aborts it. The temp file is then cleaned up in the calling
-   * method's `catch` block, leaving `outputPath` untouched, except when the
-   * callback throws in the final event: that one comes after the rename, so the
-   * new output is already in place. The error is never wrapped in a
-   * `CryptoError`: it comes through unchanged so callers can identify their own
-   * throw site. Only a value that cannot be marked (see
-   * {@link tagProgressThrow}), such as a string or a frozen object, arrives as
-   * the `cause` of a plain `Error`.
+   * **A throw aborts.** It leaves this method marked (see
+   * {@link markProgressThrow}) and ends the file operation, whose `catch` block
+   * deletes the temp file. `outputPath` stays as it was, except after the last
+   * event: that one comes after the rename, so the new output is in place. The
+   * caller gets the same value back, never wrapped in a `CryptoError`; only a
+   * primitive, such as a string, arrives as the `cause` of a plain `Error`.
    *
-   * Rationale: a throwing callback is a caller-side bug. Swallowing it would
-   * mask the bug and hand back a "successful" encryption to a caller who
-   * thought they had aborted it. Aborting the operation is the safer default;
-   * callers who want best-effort progress reporting can wrap their own
-   * callback in a try/catch and swallow internally.
+   * Swallowing the throw instead would report success to a caller who meant to
+   * cancel. A caller who wants progress reports that cannot abort anything puts a
+   * try/catch into the callback.
    *
-   * The wrapper deliberately performs no clamping or coercion: `processed`
-   * and `total` are forwarded as-is so the callback sees the same values
-   * any external observer would.
+   * **A rejection is ignored.** Nothing asynchronous runs before a synchronous
+   * method returns, and after the rename there is nothing left to abort.
+   *
+   * `processed` and `total` are forwarded as they are.
    */
   private invokeProgress(
     progress: ProgressCallback | undefined,
     processed: number,
     total: number
   ): void {
-    if (progress === undefined) {
-      return;
-    }
-    try {
-      progress(processed, total);
-    } catch (err) {
-      throw tagProgressThrow(err);
+    if (progress !== undefined) {
+      callProgress(progress, processed, total, () => undefined);
     }
   }
 
   /**
-   * Best-effort async unlink that swallows ENOENT and any other error. Used
-   * exclusively for cleaning up temp files in error-handling paths so that a
-   * cleanup failure never masks the real underlying error.
-   */
-  private async safeUnlink(filePath: string): Promise<void> {
-    try {
-      await unlink(filePath);
-    } catch {
-      // Ignore — the temp file may already have been renamed away or never
-      // created in the first place.
-    }
-  }
-
-  /**
-   * Synchronous companion to `safeUnlink`.
-   */
-  private safeUnlinkSync(filePath: string): void {
-    try {
-      unlinkSync(filePath);
-    } catch {
-      // Ignore — see safeUnlink above.
-    }
-  }
-
-  /**
-   * Atomically replace `outputPath` with the contents of `tempPath`.
+   * Atomically replace `outputPath` with the temp file.
    *
    * `fs.rename` and `fs.renameSync` perform an atomic same-filesystem rename
    * on POSIX. On Windows, `rename`/`renameSync` (Node 18+) maps to the
@@ -1260,35 +1729,39 @@ export class CryptoManager extends CryptoCore {
    * If the rename fails on Windows, we fall back to copy-then-delete to
    * maximize the chance the operation completes when the target is locked
    * against renaming but not against writing. The fallback is non-atomic but
-   * only kicks in when the atomic path fails.
+   * only kicks in when the atomic path fails. If the copy fails too, or if the temp
+   * file cannot be deleted after it, {@link failedCopy} and {@link notRemoved}
+   * decide what the caller gets to know.
    *
    * On every other platform a failed rename is an error. No lock of that kind
    * exists there, and a copy would do what the rename was refused: write
    * through a symbolic link at `outputPath`, or into a file that another user
-   * owns in a sticky directory.
+   * owns in a sticky directory. Neither is a rename answered that the permission
+   * model of Node refused: a copy takes the same permissions.
    *
    * The rename itself is not synced: after a crash `outputPath` holds either
    * the previous file or the complete new one, not necessarily the new one.
    */
   private async atomicRename(
-    tempPath: string,
+    temp: TempFile,
     outputPath: string
   ): Promise<void> {
     try {
-      await fsRename(tempPath, outputPath);
+      await fsRename(temp.path, outputPath);
     } catch (error) {
-      if (process.platform !== 'win32') {
+      if (process.platform !== 'win32' || isAccessDenied(error)) {
         throw error;
       }
-      // Best-effort fallback for adversarial Windows cases (target locked
-      // for renaming but not for opening). Copy + delete is non-atomic but
-      // strictly better than leaving the temp file behind.
+      const before = copyTargetState(outputPath);
       try {
-        await fsCopyFile(tempPath, outputPath);
-        await this.safeUnlink(tempPath);
-      } catch {
-        // Surface the original rename error to the caller.
-        throw error;
+        await fsCopyFile(temp.path, outputPath);
+      } catch (copyError) {
+        throw failedCopy(temp, outputPath, before, error, copyError);
+      }
+      // Twice, because a virus scanner may have the new file open for a moment.
+      const leftover = (await removeTemp(temp)) && (await removeTemp(temp));
+      if (leftover) {
+        throw notRemoved(temp, outputPath, leftover);
       }
     }
   }
@@ -1296,18 +1769,22 @@ export class CryptoManager extends CryptoCore {
   /**
    * Synchronous companion to `atomicRename`.
    */
-  private atomicRenameSync(tempPath: string, outputPath: string): void {
+  private atomicRenameSync(temp: TempFile, outputPath: string): void {
     try {
-      renameSync(tempPath, outputPath);
+      renameSync(temp.path, outputPath);
     } catch (error) {
-      if (process.platform !== 'win32') {
+      if (process.platform !== 'win32' || isAccessDenied(error)) {
         throw error;
       }
+      const before = copyTargetState(outputPath);
       try {
-        copyFileSync(tempPath, outputPath);
-        this.safeUnlinkSync(tempPath);
-      } catch {
-        throw error;
+        copyFileSync(temp.path, outputPath);
+      } catch (copyError) {
+        throw failedCopy(temp, outputPath, before, error, copyError);
+      }
+      const leftover = removeTempSync(temp) && removeTempSync(temp);
+      if (leftover) {
+        throw notRemoved(temp, outputPath, leftover);
       }
     }
   }
@@ -1316,9 +1793,19 @@ export class CryptoManager extends CryptoCore {
    * Synchronous companion to {@link keepExistingMode} and the `flush` of
    * {@link openTempOutput}: call it when everything has been written and
    * authenticated, before the descriptor is closed.
+   *
+   * @param restricted - see {@link TempOpening.restricted}
    */
-  private completeTempSync(fd: number, outputPath: string): void {
-    const mode = modeToKeep(outputPath, fd);
+  private completeTempSync(
+    fd: number,
+    restricted: boolean,
+    outputPath: string,
+    input?: FileIdentity
+  ): void {
+    if (restricted) {
+      return;
+    }
+    const mode = modeToKeep(outputPath, fd, input);
     if (mode !== null) {
       fchmodSync(fd, mode);
     }
@@ -1432,7 +1919,7 @@ export class CryptoManager extends CryptoCore {
    * Encrypt text with password (synchronous version)
    * @param text - Text to encrypt (the empty string `''` is accepted and
    *   produces a valid authenticated ciphertext; only `null` and `undefined`
-   *   are rejected)
+   *   are rejected). A lone surrogate comes back as U+FFFD, as in `encryptText`
    * @param password - Encryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
@@ -1710,15 +2197,16 @@ export class CryptoManager extends CryptoCore {
    * Encrypt file with password (streaming for large files). Produces v1 format,
    * or v3 with the `keyCommitment` option.
    *
-   * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`)
-   * and atomically renamed to `outputPath` only on success. Readers of
+   * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`, with a
+   * very long name shortened) and atomically renamed to `outputPath` only on success. Readers of
    * `outputPath` therefore do not observe a half-written ciphertext (on Windows,
    * if the rename fails, the data is copied instead, which is not atomic), and a
    * failure before the rename leaves `outputPath` as it was. Both paths are used
    * as given: nothing here calls `validatePath`. The temp
    * file is flushed to the disk before the rename. A new output follows the
    * umask; one that replaces a regular file of the same user keeps that file's
-   * permissions.
+   * permissions. README "Output files" and "Node's permission model" have the
+   * exact rules.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before any plaintext is read, then
@@ -1737,7 +2225,7 @@ export class CryptoManager extends CryptoCore {
    * await crypto.encryptFile(
    *   'input.txt',
    *   'output.enc',
-   *   'MySecureP@ssw0rd123!',
+   *   password,
    *   (processed, total) => {
    *     const pct = total === 0 ? 100 : Math.round((processed / total) * 100);
    *     console.log(`encrypt ${pct}% (${processed}/${total} bytes)`);
@@ -1751,15 +2239,28 @@ export class CryptoManager extends CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. A throw propagates; see
-   *   "Progress reporting" above.
+   *   "Progress reporting" above. Anything else than a function or `undefined`
+   *   is refused with `INVALID_INPUT` / `INVALID_PROGRESS`.
    * @throws CryptoError if encryption fails
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
    *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_FILE_NOT_REGULAR` if there is a
+   *   named pipe, a socket or a device at `outputPath`. Checked before any key
+   *   derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_COPY_INCOMPLETE`, only on Windows, if
+   *   `outputPath` may be half written. The temp file is the only complete version
+   *   of the data and is kept: `leftoverPath` names it.
+   * @throws CryptoError `FILE_ERROR` / `TEMP_FILE_NOT_REMOVED`, only on Windows, if
+   *   the output is complete and the temp file could not be deleted. `leftoverPath`
+   *   names it here too, and on every other `CryptoError` after which the temp file
+   *   could not be deleted, except a v3 authentication failure and one that
+   *   `progress` threw.
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_CHANGED` if the file turns
    *   out longer or shorter than it was when it was opened, or its size was
-   *   reported incorrectly. A change that keeps the size is not noticed: to
-   *   encrypt a file that others may write to, encrypt a private copy.
+   *   reported incorrectly. A change that keeps the size is not noticed, and data
+   *   appended after the end has been read is not either: to encrypt a file that
+   *   others may write to, encrypt a private copy.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   plaintext exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D section
    *   5.2.1.1). There is no opt-out; past that bound AES-GCM's block counter
@@ -1795,9 +2296,12 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
+    assertProgressCallback(progress);
+
     // Set when the temp file is opened, cleared when it has become the output.
     let temp: TempOutput | null = null;
     let key: Buffer | null = null;
+    const watch = new ProgressWatch(progress);
 
     // Assigned from the input handle's own `stat()` below; read again after
     // the handle has been closed for the final progress event.
@@ -1823,9 +2327,11 @@ export class CryptoManager extends CryptoCore {
         // whole; past it the block counter wraps. No opt-out.
         assertGcmPlaintextLimit(totalBytes, 'DATA_TOO_LARGE_FOR_GCM');
 
+        assertReplaceable(outputPath);
+
         // Ensure output directory exists
         const outputDir = dirname(outputPath);
-        if (!existsSync(outputDir)) {
+        if (mustCreateFolder(outputDir)) {
           try {
             await mkdir(outputDir, { recursive: true, mode: undefined });
           } catch (dirError) {
@@ -1854,16 +2360,16 @@ export class CryptoManager extends CryptoCore {
         // empty files (where the data event never fires). We invoke this
         // BEFORE opening the temp output file: a throwing callback at this
         // point would otherwise leave the write-stream's underlying file
-        // descriptor open, which on Windows blocks the subsequent
-        // safeUnlink in the catch block and leaves an orphan tmp file
-        // behind.
-        this.invokeProgress(progress, 0, totalBytes);
+        // descriptor open, which on Windows keeps the catch block from
+        // deleting the temp file.
+        watch.report(0, totalBytes);
+        watch.throwIfCancelled();
 
         const cipher = createGcmCipher(key, iv);
         cipher.setAAD(sealing.aad);
 
         // Open the temp output file once and stream everything through it.
-        temp = openTempOutput(tempPath, undefined);
+        temp = openTempOutput(tempPath, outputPath, undefined);
         const outputStream = temp.stream;
 
         // Persistent stream-error guard for the lifetime of this operation.
@@ -1950,6 +2456,9 @@ export class CryptoManager extends CryptoCore {
         try {
           await writeChunk(sealing.front);
 
+          // The first event may have been rejected since. Do not start to read.
+          watch.throwIfCancelled();
+
           // Body: stream input -> size guard -> cipher -> output. Guard and
           // cipher are Transforms, so pipeline() handles backpressure and will
           // reject if any stage errors out, leaving the temp file truncated (we
@@ -1969,72 +2478,31 @@ export class CryptoManager extends CryptoCore {
           // future would silently truncate the plaintext.
           const inputStream = openReadStream(fileHandle, { start: 0 });
 
-          // Attach the progress listener BEFORE pipeline() so we never miss a
-          // chunk. We accumulate `chunk.length` from the readable side
-          // (plaintext bytes consumed), because that is what callers expect
-          // ("how much of MY file have you processed").
-          let bytesProcessed = 0;
-          let progressError: unknown = undefined;
-          if (progress !== undefined) {
-            inputStream.on('data', (chunk: Buffer | string) => {
-              // If a previous chunk's callback already threw, skip further
-              // invocations — the input stream is being torn down and we
-              // do not want to dispatch a second event into a callback the
-              // caller has already failed.
-              if (progressError !== undefined) {
-                return;
-              }
-              const len =
-                typeof chunk === 'string'
-                  ? Buffer.byteLength(chunk)
-                  : chunk.length;
-              bytesProcessed += len;
-              // A chunk past the measured size is about to be refused by the
-              // guard, so it is not progress.
-              if (bytesProcessed > totalBytes) {
-                return;
-              }
-              // If the callback throws, capture the error and destroy the
-              // input stream. pipeline() then rejects with the destroy
-              // reason, the cipher and output stream are torn down, and the
-              // outer catch handles temp-file cleanup. We tag the captured
-              // error so the catch block can re-throw it (preserving the
-              // caller's identity) instead of wrapping it as a generic
-              // FILE_ENCRYPTION_FAILED.
-              try {
-                progress(bytesProcessed, totalBytes);
-              } catch (err) {
-                progressError = tagProgressThrow(err);
-                // Only stops the pipeline; the catch below throws
-                // `progressError` instead. `err` can be any value, also one
-                // that cannot be turned into a string, so leave it alone.
-                inputStream.destroy(new Error('Progress callback threw'));
-              }
-            });
-          }
+          // Counted on the readable side (plaintext bytes consumed), because
+          // that is what callers expect ("how much of MY file have you
+          // processed").
+          watch.follow(inputStream, 0, totalBytes);
 
-          try {
-            await pipeline(
-              inputStream,
-              sizeGuard(totalBytes, inputPath),
-              cipher,
-              outputStream,
-              { end: false, signal: undefined }
-            );
-          } catch (pipelineError) {
-            // If the callback threw, surface that: not the placeholder given
-            // to destroy() above, nor an error that came at the same moment.
-            if (progressError !== undefined) {
-              throw progressError;
-            }
-            throw pipelineError;
-          }
+          await pipeline(
+            inputStream,
+            sizeGuard(totalBytes, inputPath),
+            cipher,
+            outputStream,
+            { end: false, signal: undefined }
+          );
+          // The pipeline can succeed although the call was cancelled, if it had
+          // read everything by then.
+          watch.throwIfCancelled();
           assertStreamDrained(cipher);
 
           // Trailing auth tag.
           await writeChunk(cipher.getAuthTag());
 
           await keepExistingMode(temp, outputPath);
+        } catch (error) {
+          // Decided here and not later: a rejection that arrives while the files
+          // are closed below must not replace the failure.
+          throw watch.firstOf(error);
         } finally {
           // Close without rejecting — a close/flush error is captured by
           // onStreamError and re-thrown below. The listener has to stay until
@@ -2050,7 +2518,7 @@ export class CryptoManager extends CryptoCore {
         // already thrown by writeChunk or pipeline, such as a failed fsync
         // (on the success path streamError is null — no-op).
         if (streamError !== null) {
-          throw streamError;
+          throw watch.firstOf(streamError);
         }
       } finally {
         // Unconditional, not conditional on whether a stream was created.
@@ -2068,7 +2536,7 @@ export class CryptoManager extends CryptoCore {
         // the input is read-only and, on the success path, every byte has
         // already been encrypted, authenticated and written, so a rare
         // EIO/EBADF here must not (a) skip the `atomicRename` below and send
-        // the outer catch to `safeUnlink(tempPath)`, destroying a complete
+        // the outer catch to `removeTemp`, destroying a complete
         // ciphertext, or (b) replace an exception that is already in flight —
         // a throw in a `finally` supersedes the current one.
         try {
@@ -2078,8 +2546,12 @@ export class CryptoManager extends CryptoCore {
         }
       }
 
-      // Atomically promote the temp file to the final output path.
-      await this.atomicRename(temp.path, outputPath);
+      // Atomically promote the temp file to the final output path. The last
+      // chance to honour a cancel: nothing may wait between these two lines. If
+      // the rename fails, that is reported and not a cancel that came meanwhile:
+      // on Windows the copy that replaces it may have damaged the output.
+      watch.throwIfCancelled();
+      await this.atomicRename(temp, outputPath);
       temp = null;
 
       // Final progress event: every byte of plaintext has now been encrypted,
@@ -2098,26 +2570,27 @@ export class CryptoManager extends CryptoCore {
       // under its name is not ours). Never touch the final outputPath: before
       // the rename it is what the caller had there, or nothing; after it (the
       // last progress call threw) it is the complete new output. Only a
-      // Windows copy fallback that failed halfway leaves something else.
-      if (temp !== null && temp.created) {
-        await this.safeUnlink(temp.path);
-      }
+      // Windows copy fallback that failed halfway leaves something else, and
+      // then the temp file is kept.
+      const leftover = temp?.removable ? await removeTemp(temp) : undefined;
 
-      if (error instanceof CryptoError) {
-        throw error;
-      }
-      // Preserve the identity of progress-callback throws so callers can
-      // identify their own throw site (e.g. via `instanceof MyError`). Any
-      // other non-CryptoError is an opaque internal failure and gets
-      // wrapped in `FILE_ENCRYPTION_FAILED` (existing contract).
+      // What the progress callback threw goes back to the caller as it is, so
+      // that they recognise it. Asked first: `instanceof` looks at the value,
+      // and it can be one that cannot be looked at. Any other error that is not
+      // a CryptoError is wrapped.
       if (isProgressThrow(error)) {
         throw error;
       }
-      throw new CryptoError(
-        `File encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        CryptoErrorType.ENCRYPTION_FAILED,
-        'FILE_ENCRYPTION_FAILED',
-        { cause: error }
+      throw withLeftover(
+        error instanceof CryptoError
+          ? error
+          : new CryptoError(
+              `File encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+              CryptoErrorType.ENCRYPTION_FAILED,
+              'FILE_ENCRYPTION_FAILED',
+              { cause: error }
+            ),
+        leftover
       );
     }
   }
@@ -2137,8 +2610,10 @@ export class CryptoManager extends CryptoCore {
    * **Permissions (POSIX):** the temp file and a new output are readable by
    * their owner only (at most `0600`). An output that replaces a
    * regular file of the same user takes over that file's permissions, once the
-   * tag has been verified. The temp file is flushed to the disk before the
-   * rename.
+   * tag has been verified. It does not if that file is the input itself, because
+   * those are the permissions of a ciphertext, or under Node's permission model.
+   * The temp file is flushed to the disk before the rename. README "Output files"
+   * and "Node's permission model" have the exact rules.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before the body stream starts, then
@@ -2160,7 +2635,7 @@ export class CryptoManager extends CryptoCore {
    * await crypto.decryptFile(
    *   'output.enc',
    *   'decrypted.txt',
-   *   'MySecureP@ssw0rd123!',
+   *   password,
    *   (processed, total) => {
    *     console.log(`decrypt ${processed}/${total} bytes`);
    *   }
@@ -2173,7 +2648,8 @@ export class CryptoManager extends CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. A throw propagates; see
-   *   "Progress reporting" above.
+   *   "Progress reporting" above. Anything else than a function or `undefined`
+   *   is refused with `INVALID_INPUT` / `INVALID_PROGRESS`.
    * @throws CryptoError if decryption fails. A v3 file that cannot be
    *   authenticated gives `DECRYPTION_FAILED`, whether the password is wrong or
    *   the file was changed.
@@ -2183,6 +2659,17 @@ export class CryptoManager extends CryptoCore {
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
    *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_FILE_NOT_REGULAR` if there is a
+   *   named pipe, a socket or a device at `outputPath`. Checked before any key
+   *   derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_COPY_INCOMPLETE`, only on Windows, if
+   *   `outputPath` may be half written. The temp file is the only complete version
+   *   of the data and is kept: `leftoverPath` names it.
+   * @throws CryptoError `FILE_ERROR` / `TEMP_FILE_NOT_REMOVED`, only on Windows, if
+   *   the output is complete and the temp file could not be deleted. `leftoverPath`
+   *   names it here too, and on every other `CryptoError` after which the temp file
+   *   could not be deleted, except a v3 authentication failure and one that
+   *   `progress` threw.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   ciphertext body exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1) — such a body could only come from a counter-wrapped,
@@ -2209,9 +2696,12 @@ export class CryptoManager extends CryptoCore {
 
     const finalPassword = this.resolvePassword(password);
 
+    assertProgressCallback(progress);
+
     // Set when the temp file is opened, cleared when it has become the output.
     let temp: TempOutput | null = null;
     let key: Buffer | null = null;
+    const watch = new ProgressWatch(progress);
 
     // All assigned inside the input-handle block below and read after it has
     // been closed (the final progress event and the key/salt/iv/tag scrub).
@@ -2228,7 +2718,8 @@ export class CryptoManager extends CryptoCore {
       //
       // This comes before the output directory is created, so an input that is
       // missing or not a regular file aborts without creating any directory.
-      const { fileHandle, size } = await this.openInputHandle(inputPath);
+      const { fileHandle, size, identity } =
+        await this.openInputHandle(inputPath);
       totalSize = size;
 
       let format: CiphertextFormat = 'v0';
@@ -2241,9 +2732,11 @@ export class CryptoManager extends CryptoCore {
         | { memoryCost: number; timeCost: number; parallelism: number }
         | undefined;
       try {
+        assertReplaceable(outputPath);
+
         // Ensure output directory exists
         const outputDir = dirname(outputPath);
-        if (!existsSync(outputDir)) {
+        if (mustCreateFolder(outputDir)) {
           try {
             await mkdir(outputDir, { recursive: true, mode: undefined });
           } catch (dirError) {
@@ -2436,13 +2929,14 @@ export class CryptoManager extends CryptoCore {
         // bytes, and the final event reports `(totalSize, totalSize)`.
         const consumedFrontAndTag =
           bodyStart + this.tagLength; /* bytes already read from input */
-        this.invokeProgress(progress, 0, totalSize);
+        watch.report(0, totalSize);
+        watch.throwIfCancelled();
 
         // Stream the body bytes through the decipher into the temp file. We
         // bound the read to [bodyStart, bodyEnd) so the trailing tag is not
         // fed back into update(). For empty bodies (bodyLen === 0) we skip
         // the read stream and just call decipher.final() to authenticate.
-        temp = openTempOutput(tempPath, PRIVATE_FILE_MODE);
+        temp = openTempOutput(tempPath, outputPath, PRIVATE_FILE_MODE);
         const outputStream = temp.stream;
 
         // Persistent stream-error guard for the output stream's lifetime.
@@ -2470,46 +2964,19 @@ export class CryptoManager extends CryptoCore {
               end: bodyEnd - 1, // createReadStream end is INCLUSIVE
             });
 
-            // Attach the progress listener BEFORE pipeline() so we never miss
-            // a chunk. We accumulate ciphertext-body bytes consumed; the
-            // reported `bytesProcessed` is `consumedFrontAndTag + bodyConsumed`
-            // so the value monotonically grows from `consumedFrontAndTag` to
-            // `totalSize` over the streaming portion.
-            let bodyConsumed = 0;
-            let progressError: unknown = undefined;
-            if (progress !== undefined) {
-              inputStream.on('data', (chunk: Buffer | string) => {
-                if (progressError !== undefined) {
-                  return;
-                }
-                const len =
-                  typeof chunk === 'string'
-                    ? Buffer.byteLength(chunk)
-                    : chunk.length;
-                bodyConsumed += len;
-                try {
-                  progress(consumedFrontAndTag + bodyConsumed, totalSize);
-                } catch (err) {
-                  progressError = tagProgressThrow(err);
-                  // As in `encryptFile`: do not inspect `err` here.
-                  inputStream.destroy(new Error('Progress callback threw'));
-                }
-              });
-            }
+            // Counted in bytes of the ciphertext body. What was read before it is
+            // already processed, so the value grows from `consumedFrontAndTag`
+            // to `totalSize`.
+            watch.follow(inputStream, consumedFrontAndTag, totalSize);
 
             const stage =
               format === 'v3' ? committedDecipherStage(decipher) : decipher;
-            try {
-              await pipeline(inputStream, stage, outputStream, {
-                end: false,
-                signal: undefined,
-              });
-            } catch (pipelineError) {
-              if (progressError !== undefined) {
-                throw progressError;
-              }
-              throw pipelineError;
-            }
+            await pipeline(inputStream, stage, outputStream, {
+              end: false,
+              signal: undefined,
+            });
+            // As in `encryptFile`.
+            watch.throwIfCancelled();
             assertStreamDrained(stage);
           } else {
             // Empty plaintext: still need to drive update()/final() to
@@ -2527,7 +2994,10 @@ export class CryptoManager extends CryptoCore {
           }
 
           // The tag has been verified: only now may the permissions widen.
-          await keepExistingMode(temp, outputPath);
+          await keepExistingMode(temp, outputPath, identity);
+        } catch (error) {
+          // As in `encryptFile`.
+          throw watch.firstOf(error);
         } finally {
           // Close without rejecting — a close/flush error is captured by
           // onStreamError and re-thrown below. The listener has to stay until
@@ -2542,7 +3012,7 @@ export class CryptoManager extends CryptoCore {
         // called).
         // On the success path streamError is null — this is a no-op.
         if (streamError !== null) {
-          throw streamError;
+          throw watch.firstOf(streamError);
         }
       } finally {
         // Unconditional, not conditional on whether the body stream was
@@ -2565,7 +3035,7 @@ export class CryptoManager extends CryptoCore {
         // the input is read-only and, on the success path, authentication and
         // output writing have already succeeded, so a rare EIO/EBADF here must
         // not (a) skip the `atomicRename` below and send the outer catch to
-        // `safeUnlink(tempPath)`, destroying the validated plaintext, or
+        // `removeTemp`, destroying the validated plaintext, or
         // (b) replace an exception that is already in flight — most
         // importantly a GCM authentication failure, which the caller must see
         // as such and not as an I/O error.
@@ -2576,8 +3046,10 @@ export class CryptoManager extends CryptoCore {
         }
       }
 
-      // Atomic rename and scrub key material.
-      await this.atomicRename(temp.path, outputPath);
+      // Atomic rename and scrub key material. As in `encryptFile`, nothing may
+      // wait between these two lines.
+      watch.throwIfCancelled();
+      await this.atomicRename(temp, outputPath);
       temp = null;
 
       // Final progress event: every byte of input ciphertext has now been
@@ -2594,25 +3066,24 @@ export class CryptoManager extends CryptoCore {
       }
       // Clean up the temp file if we created one. We never touch
       // outputPath itself: after the rename it is the valid plaintext;
-      // before it, it is what the caller had there, or nothing. Only a
-      // Windows copy fallback that failed halfway leaves something else.
-      if (temp !== null && temp.created) {
-        await this.safeUnlink(temp.path);
-      }
+      // before it, it is what the caller had there, or nothing. For the
+      // exception see `encryptFile`.
+      const leftover = temp?.removable ? await removeTemp(temp) : undefined;
 
-      if (error instanceof CryptoError) {
-        throw error;
-      }
-      // Preserve the identity of progress-callback throws (see encryptFile
-      // for rationale).
+      // In this order, see `encryptFile`.
       if (isProgressThrow(error)) {
         throw error;
       }
-      throw new CryptoError(
-        `File decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        CryptoErrorType.DECRYPTION_FAILED,
-        'FILE_DECRYPTION_FAILED',
-        { cause: error }
+      throw withLeftover(
+        error instanceof CryptoError
+          ? error
+          : new CryptoError(
+              `File decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+              CryptoErrorType.DECRYPTION_FAILED,
+              'FILE_DECRYPTION_FAILED',
+              { cause: error }
+            ),
+        leftover
       );
     }
   }
@@ -2621,9 +3092,9 @@ export class CryptoManager extends CryptoCore {
    * Encrypt file with password (synchronous version). Produces v1 format, or v3
    * with the `keyCommitment` option.
    *
-   * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`)
-   * and renamed to `outputPath` only on success. It is flushed to
-   * the disk before that, and permissions and Windows are handled as in `encryptFile`.
+   * Output is written to a sibling temp file (`${outputPath}.<random>.tmp`, with a
+   * very long name shortened) and renamed to `outputPath` only on success. Flushing it to the disk before
+   * that, permissions and Windows are handled as in `encryptFile`.
    *
    * Reads the input in fixed 64 KiB chunks via `fs.readSync`, feeds each
    * chunk through `cipher.update()`, and writes the resulting ciphertext
@@ -2648,7 +3119,7 @@ export class CryptoManager extends CryptoCore {
    * crypto.encryptFileSync(
    *   'input.txt',
    *   'output.enc',
-   *   'MySecureP@ssw0rd123!',
+   *   password,
    *   (processed, total) => console.log(`${processed}/${total} bytes`)
    * );
    * ```
@@ -2659,15 +3130,28 @@ export class CryptoManager extends CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. A throw propagates; see
-   *   "Progress reporting" above.
+   *   "Progress reporting" above. Anything else than a function or `undefined`
+   *   is refused with `INVALID_INPUT` / `INVALID_PROGRESS`.
    * @throws CryptoError if encryption fails
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
    *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_FILE_NOT_REGULAR` if there is a
+   *   named pipe, a socket or a device at `outputPath`. Checked before any key
+   *   derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_COPY_INCOMPLETE`, only on Windows, if
+   *   `outputPath` may be half written. The temp file is the only complete version
+   *   of the data and is kept: `leftoverPath` names it.
+   * @throws CryptoError `FILE_ERROR` / `TEMP_FILE_NOT_REMOVED`, only on Windows, if
+   *   the output is complete and the temp file could not be deleted. `leftoverPath`
+   *   names it here too, and on every other `CryptoError` after which the temp file
+   *   could not be deleted, except a v3 authentication failure and one that
+   *   `progress` threw.
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_CHANGED` if the file turns
    *   out longer or shorter than it was when it was opened, or its size was
-   *   reported incorrectly. A change that keeps the size is not noticed: to
-   *   encrypt a file that others may write to, encrypt a private copy.
+   *   reported incorrectly. A change that keeps the size is not noticed, and data
+   *   appended after the end has been read is not either: to encrypt a file that
+   *   others may write to, encrypt a private copy.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   plaintext exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D section
    *   5.2.1.1). There is no opt-out; past that bound AES-GCM's block counter
@@ -2703,8 +3187,10 @@ export class CryptoManager extends CryptoCore {
       );
     }
 
+    assertProgressCallback(progress);
+
     // Set when the temp file exists, cleared when it has become the output.
-    let tempPath: string | null = null;
+    let temp: TempFile | null = null;
     let inputFd: number | null = null;
     let outputFd: number | null = null;
     let key: Buffer | null = null;
@@ -2727,9 +3213,11 @@ export class CryptoManager extends CryptoCore {
       // {@link assertGcmPlaintextLimit}. No opt-out.
       assertGcmPlaintextLimit(totalBytes, 'DATA_TOO_LARGE_FOR_GCM');
 
+      assertReplaceable(outputPath);
+
       // Ensure output directory exists
       const outputDir = dirname(outputPath);
-      if (!existsSync(outputDir)) {
+      if (mustCreateFolder(outputDir)) {
         try {
           mkdirSync(outputDir, { recursive: true, mode: undefined });
         } catch (dirError) {
@@ -2759,11 +3247,12 @@ export class CryptoManager extends CryptoCore {
 
       // Open the temp file for writing. (Input fd was opened at the top of
       // this try block to eliminate TOCTOU — it is already assigned above.)
-      // `wx` refuses a name that is taken; `tempPath` is set after it, so that
+      // A name that is taken is refused; `temp` is set after it, so that
       // what has the name is not deleted below.
-      const newTempPath = this.buildTempOutputPath(outputPath);
-      outputFd = openSync(newTempPath, 'wx');
-      tempPath = newTempPath;
+      const tempPath = this.buildTempOutputPath(outputPath);
+      const { flags, mode, restricted } = tempOpening(outputPath, undefined);
+      outputFd = openSync(tempPath, flags, mode);
+      temp = createdTempFile(tempPath, outputFd);
 
       // Everything in front of the body is written together; the ciphertext
       // body follows chunk by chunk, and the auth tag is appended last.
@@ -2813,7 +3302,7 @@ export class CryptoManager extends CryptoCore {
       const tag = cipher.getAuthTag();
       writeFileSync(outputFd, tag);
 
-      this.completeTempSync(outputFd, outputPath);
+      this.completeTempSync(outputFd, restricted, outputPath);
 
       // Close the output file BEFORE the rename so Windows lets us replace
       // the destination. The variable is cleared first: a close that fails has
@@ -2837,8 +3326,8 @@ export class CryptoManager extends CryptoCore {
       inputFd = null;
 
       // Atomic rename — final outputPath now reflects the full ciphertext.
-      this.atomicRenameSync(tempPath, outputPath);
-      tempPath = null;
+      this.atomicRenameSync(temp, outputPath);
+      temp = null;
 
       // Final progress event after the rename has succeeded.
       this.invokeProgress(progress, totalBytes, totalBytes);
@@ -2872,25 +3361,24 @@ export class CryptoManager extends CryptoCore {
       }
       // Clean up the temp file. Never touch outputPath: before the rename it
       // is what the caller had there, or nothing; after it (the last progress
-      // call threw) it is the complete new output. Only a Windows copy
-      // fallback that failed halfway leaves something else.
-      if (tempPath !== null) {
-        this.safeUnlinkSync(tempPath);
-      }
+      // call threw) it is the complete new output. For the exception see
+      // `encryptFile`.
+      const leftover = temp?.removable ? removeTempSync(temp) : undefined;
 
-      if (error instanceof CryptoError) {
-        throw error;
-      }
-      // Preserve the identity of progress-callback throws (see encryptFile
-      // for rationale).
+      // In this order, see `encryptFile`.
       if (isProgressThrow(error)) {
         throw error;
       }
-      throw new CryptoError(
-        `Synchronous file encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        CryptoErrorType.ENCRYPTION_FAILED,
-        'SYNC_FILE_ENCRYPTION_FAILED',
-        { cause: error }
+      throw withLeftover(
+        error instanceof CryptoError
+          ? error
+          : new CryptoError(
+              `Synchronous file encryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+              CryptoErrorType.ENCRYPTION_FAILED,
+              'SYNC_FILE_ENCRYPTION_FAILED',
+              { cause: error }
+            ),
+        leftover
       );
     }
   }
@@ -2919,8 +3407,8 @@ export class CryptoManager extends CryptoCore {
    * chunk to a sibling temp file via `fs.writeFileSync(fd, ...)`. This keeps peak memory
    * proportional to the chunk size, regardless of input file size. The
    * temp file is renamed to `outputPath` only after
-   * `decipher.final()` validates the GCM auth tag. It is flushed to the disk
-   * before that, and permissions and Windows are handled as in `decryptFile`.
+   * `decipher.final()` validates the GCM auth tag. Flushing it to the disk before
+   * that, permissions and Windows are handled as in `decryptFile`.
    *
    * **Progress reporting:** if a `progress` callback is supplied, it is
    * invoked once with `(0, totalBytes)` before the body stream starts (a
@@ -2943,7 +3431,7 @@ export class CryptoManager extends CryptoCore {
    * crypto.decryptFileSync(
    *   'output.enc',
    *   'decrypted.txt',
-   *   'MySecureP@ssw0rd123!',
+   *   password,
    *   (processed, total) => console.log(`${processed}/${total} bytes`)
    * );
    * ```
@@ -2954,7 +3442,8 @@ export class CryptoManager extends CryptoCore {
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @param progress - Optional progress callback. A throw propagates; see
-   *   "Progress reporting" above.
+   *   "Progress reporting" above. Anything else than a function or `undefined`
+   *   is refused with `INVALID_INPUT` / `INVALID_PROGRESS`.
    * @throws CryptoError if decryption fails. A v3 file that cannot be
    *   authenticated gives `DECRYPTION_FAILED`, whether the password is wrong or
    *   the file was changed.
@@ -2964,6 +3453,17 @@ export class CryptoManager extends CryptoCore {
    * @throws CryptoError `FILE_ERROR` / `INPUT_FILE_NOT_REGULAR` if `inputPath`
    *   can be opened but is not a regular file: a device, a named pipe, a
    *   directory. Checked before any key derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_FILE_NOT_REGULAR` if there is a
+   *   named pipe, a socket or a device at `outputPath`. Checked before any key
+   *   derivation.
+   * @throws CryptoError `FILE_ERROR` / `OUTPUT_COPY_INCOMPLETE`, only on Windows, if
+   *   `outputPath` may be half written. The temp file is the only complete version
+   *   of the data and is kept: `leftoverPath` names it.
+   * @throws CryptoError `FILE_ERROR` / `TEMP_FILE_NOT_REMOVED`, only on Windows, if
+   *   the output is complete and the temp file could not be deleted. `leftoverPath`
+   *   names it here too, and on every other `CryptoError` after which the temp file
+   *   could not be deleted, except a v3 authentication failure and one that
+   *   `progress` threw.
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if the
    *   ciphertext body exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1) — such a body could only come from a counter-wrapped,
@@ -2990,8 +3490,10 @@ export class CryptoManager extends CryptoCore {
 
     const finalPassword = this.resolvePassword(password);
 
+    assertProgressCallback(progress);
+
     // Set when the temp file exists, cleared when it has become the output.
-    let tempPath: string | null = null;
+    let temp: TempFile | null = null;
     let inputFd: number | null = null;
     let outputFd: number | null = null;
     let key: Buffer | null = null;
@@ -3007,9 +3509,11 @@ export class CryptoManager extends CryptoCore {
       inputFd = input.fd;
       const totalSize = input.size;
 
+      assertReplaceable(outputPath);
+
       // Ensure output directory exists
       const outputDir = dirname(outputPath);
-      if (!existsSync(outputDir)) {
+      if (mustCreateFolder(outputDir)) {
         try {
           mkdirSync(outputDir, { recursive: true, mode: undefined });
         } catch (dirError) {
@@ -3133,7 +3637,7 @@ export class CryptoManager extends CryptoCore {
       // at which both `totalSize` and `formatHeaderLen` are known — rather
       // than next to the read loop below, so the AES-GCM bound can be enforced
       // before `deriveKeySync` burns hundreds of thousands of PBKDF2
-      // iterations and before `openSync(newTempPath, 'wx')` puts a `.tmp` file on
+      // iterations and before `openSync(tempPath, ...)` puts a `.tmp` file on
       // disk. Refusing after either of those would still be correct, but it
       // would do irreversible work on input we are about to reject.
       const bodyEnd = totalSize - this.tagLength; // exclusive
@@ -3179,12 +3683,16 @@ export class CryptoManager extends CryptoCore {
       decipher.setAAD(opening.aad);
       decipher.setAuthTag(tag);
 
-      // Create the temp file, readable by its owner only. `wx` refuses a name
-      // that is taken; `tempPath` is set after it, so that what has the name is
-      // not deleted below.
-      const newTempPath = this.buildTempOutputPath(outputPath);
-      outputFd = openSync(newTempPath, 'wx', PRIVATE_FILE_MODE);
-      tempPath = newTempPath;
+      // Create the temp file, readable by its owner only. A name that is taken is
+      // refused; `temp` is set after it, so that what has the name is not
+      // deleted below.
+      const tempPath = this.buildTempOutputPath(outputPath);
+      const { flags, mode, restricted } = tempOpening(
+        outputPath,
+        PRIVATE_FILE_MODE
+      );
+      outputFd = openSync(tempPath, flags, mode);
+      temp = createdTempFile(tempPath, outputFd);
 
       // Stream the body in fixed-size chunks. We read [bodyStart, bodyEnd)
       // and stop once we hit the tag region. The chunk buffer is reused
@@ -3231,7 +3739,7 @@ export class CryptoManager extends CryptoCore {
         // in the input. `consumedFrontAndTag + bodyConsumed` grows
         // monotonically from `consumedFrontAndTag` (after first chunk) up
         // to `totalSize` (after last chunk). A throwing callback aborts
-        // the loop via `invokeProgress` (which tags + re-throws), and the
+        // the loop via `invokeProgress` (which marks and re-throws), and the
         // outer catch handles fd close + temp-file cleanup.
         this.invokeProgress(
           progress,
@@ -3246,7 +3754,7 @@ export class CryptoManager extends CryptoCore {
       this.writeAndClearSync(outputFd, finishDecipher(decipher, format));
 
       // The tag has been verified: only now may the permissions widen.
-      this.completeTempSync(outputFd, outputPath);
+      this.completeTempSync(outputFd, restricted, outputPath, input.identity);
 
       // Close the output file BEFORE the rename so Windows lets us replace
       // the destination. The variable is cleared first: a close that fails has
@@ -3271,8 +3779,8 @@ export class CryptoManager extends CryptoCore {
 
       // Atomic rename — promotes the validated plaintext to the canonical
       // destination.
-      this.atomicRenameSync(tempPath, outputPath);
-      tempPath = null;
+      this.atomicRenameSync(temp, outputPath);
+      temp = null;
 
       // Final progress event after authentication + rename succeed. For
       // empty-body inputs (where the loop fired zero times) this is also
@@ -3311,23 +3819,22 @@ export class CryptoManager extends CryptoCore {
       }
       // Clean up the temp file (if any). Never touch the canonical
       // outputPath here.
-      if (tempPath !== null) {
-        this.safeUnlinkSync(tempPath);
-      }
+      const leftover = temp?.removable ? removeTempSync(temp) : undefined;
 
-      if (error instanceof CryptoError) {
-        throw error;
-      }
-      // Preserve the identity of progress-callback throws (see encryptFile
-      // for rationale).
+      // In this order, see `encryptFile`.
       if (isProgressThrow(error)) {
         throw error;
       }
-      throw new CryptoError(
-        `Synchronous file decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        CryptoErrorType.DECRYPTION_FAILED,
-        'SYNC_FILE_DECRYPTION_FAILED',
-        { cause: error }
+      throw withLeftover(
+        error instanceof CryptoError
+          ? error
+          : new CryptoError(
+              `Synchronous file decryption failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+              CryptoErrorType.DECRYPTION_FAILED,
+              'SYNC_FILE_DECRYPTION_FAILED',
+              { cause: error }
+            ),
+        leftover
       );
     }
   }

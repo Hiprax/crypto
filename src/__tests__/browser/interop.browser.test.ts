@@ -40,6 +40,12 @@
  *      a changed commitment is refused, and `requireKeyCommitment` keeps v1 out.
  *  10. The HMAC-SHA-256 of the web engine gives the published values in a real
  *      browser. The engine is not exported, so it is imported from its own file.
+ *  11. A misspelled option, an unknown limit and an incomplete table of limits are
+ *      refused, and `getCommitmentPolicy` shows what is on. The built files are what
+ *      is tested here; `fail-closed-config.test.ts` has all the cases.
+ *  12. What is sealed is the data as it was at the call, also when the page changes
+ *      or transfers the array while the key is derived. An array that was transferred
+ *      before the call is refused. `buffer-ownership.test.ts` has all the cases.
  *
  * Unlike the Node suite, this one does NOT gate on Argon2id availability: the
  * browser IS the target runtime, so if hash-wasm cannot derive here that is a
@@ -62,9 +68,12 @@ import {
   utf8Encode,
   utf8Decode,
   bytesToBase64url,
+  bytesToHex,
+  concatBytes,
   base64urlToBytes,
   packHeader,
   parseHeader,
+  assertKdfWithinDecryptLimits,
   FORMAT_VERSION_COMMITTED,
   KDF_ID_ARGON2ID,
   DEFAULT_DECRYPT_KDF_LIMITS,
@@ -79,7 +88,7 @@ import nodeVectorsV3 from '../fixtures/node-vectors-v3.json';
 // derivations are fast. NEVER use in production.
 const LOW_COST = { memoryCost: 2 ** 14, timeCost: 1, parallelism: 1 } as const;
 
-// A 20+ character passphrase (NIST passphrase acceptance rule) plus a distinct
+// A 20+ character passphrase (passphrase acceptance rule) plus a distinct
 // one for the wrong-password negatives.
 const PASSWORD = 'correct horse battery staple';
 const WRONG_PASSWORD = 'incorrect zebra piano lantern';
@@ -517,6 +526,57 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
       // A buffer with no HPCR magic is treated as a legacy (v0) ciphertext.
       expect(cm.inspectHeader(new Uint8Array(64))).toBeNull();
     });
+
+    it('the codec helpers refuse a digest that is still an ArrayBuffer, and anything else that is not a byte array', async () => {
+      const digest = await crypto.subtle.digest('SHA-256', utf8Encode('abc'));
+      expect(digest).toBeInstanceOf(ArrayBuffer);
+      const notBytes: unknown[] = [
+        digest,
+        new DataView(digest),
+        null,
+        undefined,
+        'top-secret',
+        { length: -1 },
+        { length: 1.5 },
+      ];
+      const helpers: Array<(value: unknown) => unknown> = [
+        (value): string => bytesToHex(value as Uint8Array),
+        (value): string => bytesToBase64url(value as Uint8Array),
+        (value): Uint8Array => concatBytes(value as Uint8Array),
+        (value): Uint8Array =>
+          concatBytes(new Uint8Array(1), value as Uint8Array),
+      ];
+      for (const helper of helpers) {
+        for (const value of notBytes) {
+          let thrown: unknown;
+          try {
+            helper(value);
+          } catch (error) {
+            thrown = error;
+          }
+          expect(thrown).toBeInstanceOf(CryptoError);
+          expect(thrown).toMatchObject({
+            type: CryptoErrorType.INVALID_INPUT,
+            code: 'INVALID_BYTES',
+          });
+          expect((thrown as CryptoError).message).not.toContain('top-secret');
+        }
+      }
+
+      // The bytes of the digest, a plain array and empty input work as before.
+      expect(bytesToHex(new Uint8Array(digest))).toBe(
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+      );
+      const plain = [1, 2] as unknown as Uint8Array;
+      expect(bytesToHex(plain)).toBe('0102');
+      expect(bytesToBase64url(plain)).toBe('AQI');
+      expect(Array.from(concatBytes(plain, new Uint8Array([3])))).toEqual([
+        1, 2, 3,
+      ]);
+      expect(bytesToHex(new Uint8Array(0))).toBe('');
+      expect(bytesToBase64url(new Uint8Array(0))).toBe('');
+      expect(concatBytes()).toHaveLength(0);
+    });
   });
 
   describe('format v3 (key-committing)', () => {
@@ -719,6 +779,267 @@ describe('@hiprax/crypto browser build — real headless Chromium (Vitest Browse
       expect(bytesEqual(await holding.decryptBytes(sealed), bytes)).toBe(true);
       const opened = await holding.decryptContainer(container);
       expect(bytesEqual(opened.data, bytes)).toBe(true);
+    });
+  });
+
+  describe('an array that the page changes or transfers', () => {
+    const ORIGINAL = 'the data as it was at the call';
+    const text = (bytes: Uint8Array): string => utf8Decode(bytes);
+    const transfer = (bytes: Uint8Array): void => {
+      globalThis.structuredClone(bytes, {
+        transfer: [bytes.buffer as ArrayBuffer],
+      });
+    };
+    const manager = new CryptoManager({ ...LOW_COST });
+    const committing = new CryptoManager({ ...LOW_COST, keyCommitment: true });
+    /** Seal the array and return what opening the result gives. */
+    const METHODS: Record<string, (bytes: Uint8Array) => Promise<string>> = {
+      encryptBytes: async bytes =>
+        text(
+          await manager.decryptBytes(
+            await manager.encryptBytes(bytes, PASSWORD),
+            PASSWORD
+          )
+        ),
+      'encryptBytes, v3': async bytes =>
+        text(
+          await committing.decryptBytes(
+            await committing.encryptBytes(bytes, PASSWORD),
+            PASSWORD
+          )
+        ),
+      encryptContainer: async bytes => {
+        const { data, meta } = await manager.decryptContainer(
+          await manager.encryptContainer(bytes, PASSWORD),
+          PASSWORD
+        );
+        expect(meta.size).toBe(ORIGINAL.length);
+        return text(data);
+      },
+    };
+
+    it.each(Object.entries(METHODS))(
+      '%s seals the data as it was at the call',
+      async (_name, sealAndOpen) => {
+        const overwritten = utf8Encode(ORIGINAL);
+        const first = sealAndOpen(overwritten);
+        overwritten.fill(0x58);
+        expect(await first).toBe(ORIGINAL);
+        // The page's array is left as the page made it.
+        expect(overwritten.every(byte => byte === 0x58)).toBe(true);
+
+        const transferred = utf8Encode(ORIGINAL);
+        const second = sealAndOpen(transferred);
+        transfer(transferred);
+        expect(transferred.length).toBe(0);
+        expect(await second).toBe(ORIGINAL);
+      }
+    );
+
+    /** `bytes` in the two kinds of memory that Web Crypto itself refuses. */
+    const inSpecialMemory = (bytes: Uint8Array): Uint8Array[] => {
+      // Pages that are not cross-origin isolated have no `SharedArrayBuffer`
+      // constructor, but they do have shared WebAssembly memory.
+      const { buffer: shared } = new globalThis.WebAssembly.Memory({
+        initial: 1,
+        maximum: 1,
+        shared: true,
+      });
+      const resizable = Reflect.construct(ArrayBuffer, [
+        bytes.length,
+        { maxByteLength: bytes.length + 1 },
+      ]) as ArrayBuffer;
+      return [shared, resizable].map(memory => {
+        const view = new Uint8Array(memory, 0, bytes.length);
+        view.set(bytes);
+        return view;
+      });
+    };
+
+    it.each(Object.entries(METHODS))(
+      '%s seals shared and resizable memory',
+      async (_name, sealAndOpen) => {
+        for (const bytes of inSpecialMemory(utf8Encode(ORIGINAL))) {
+          expect(await sealAndOpen(bytes)).toBe(ORIGINAL);
+        }
+      }
+    );
+
+    it('a ciphertext in shared or resizable memory is refused, as the README says', async () => {
+      const data = utf8Encode(ORIGINAL);
+      const opens: Array<
+        [Uint8Array, (sealed: Uint8Array) => Promise<unknown>]
+      > = [
+        [
+          await manager.encryptBytes(data, PASSWORD),
+          (sealed): Promise<unknown> => manager.decryptBytes(sealed, PASSWORD),
+        ],
+        [
+          await committing.encryptBytes(data, PASSWORD),
+          (sealed): Promise<unknown> =>
+            committing.decryptBytes(sealed, PASSWORD),
+        ],
+        [
+          await manager.encryptContainer(data, PASSWORD),
+          (sealed): Promise<unknown> =>
+            manager.decryptContainer(sealed, PASSWORD),
+        ],
+      ];
+      for (const [sealed, open] of opens) {
+        // The control: in ordinary memory it opens.
+        await open(sealed);
+        for (const bytes of inSpecialMemory(sealed)) {
+          await expect(open(bytes)).rejects.toMatchObject({
+            code: 'DECRYPTION_FAILED',
+          });
+        }
+      }
+    });
+
+    it.each(Object.entries(METHODS))(
+      '%s refuses an array that was transferred before the call',
+      async (_name, sealAndOpen) => {
+        const gone = utf8Encode(ORIGINAL);
+        transfer(gone);
+        const outcome = await sealAndOpen(gone).then(
+          opened => `resolved with "${opened}"`,
+          (error: unknown) => error
+        );
+        expect(outcome).toBeInstanceOf(CryptoError);
+        expect(outcome).toMatchObject({
+          type: CryptoErrorType.INVALID_INPUT,
+          code: 'INVALID_DATA',
+        });
+        expect((outcome as CryptoError).cause).toBeInstanceOf(TypeError);
+      }
+    );
+  });
+
+  describe('the gate in front of the key derivation', () => {
+    // The rules rest on the Unicode tables of the engine that runs them.
+    const marks = (count: number): string =>
+      '\u0345\u0301\u0316'.repeat(count).slice(0, count);
+    const refused = {
+      'a lone high surrogate': [
+        `${PASSWORD}\ud800`,
+        'PASSWORD_NOT_WELL_FORMED',
+      ],
+      'a lone low surrogate': [`\udfff${PASSWORD}`, 'PASSWORD_NOT_WELL_FORMED'],
+      '129 combining marks': [
+        `${PASSWORD}${marks(129)}`,
+        'PASSWORD_TOO_MANY_COMBINING_MARKS',
+      ],
+      '129 combining marks beyond U+FFFF': [
+        `${'\u{1d165}'.repeat(129)}${PASSWORD}`,
+        'PASSWORD_TOO_MANY_COMBINING_MARKS',
+      ],
+      '129 letters that join the one before them': [
+        `${PASSWORD}${'\u{16d67}'.repeat(129)}`,
+        'PASSWORD_TOO_MANY_COMBINING_MARKS',
+      ],
+      '128 combining marks and a Hangul vowel': [
+        `${marks(128)}\u1161${PASSWORD}`,
+        'PASSWORD_TOO_MANY_COMBINING_MARKS',
+      ],
+    } as const;
+
+    it('refuses an ill-formed password and one with too many marks on all six methods, and at construction', async () => {
+      const bytes = utf8Encode('sealed under an ordinary password');
+      const text = await cm.encryptText('sealed text', PASSWORD);
+      const sealed = await cm.encryptBytes(bytes, PASSWORD);
+      const container = await cm.encryptContainer(bytes, PASSWORD);
+
+      for (const [what, [password, code]] of Object.entries(refused)) {
+        const attempts: Record<string, () => Promise<unknown>> = {
+          encryptText: () => cm.encryptText('x', password),
+          decryptText: () => cm.decryptText(text, password),
+          encryptBytes: () => cm.encryptBytes(bytes, password),
+          decryptBytes: () => cm.decryptBytes(sealed, password),
+          encryptContainer: () => cm.encryptContainer(bytes, password),
+          decryptContainer: () => cm.decryptContainer(container, password),
+          constructor: async () =>
+            new CryptoManager({ ...LOW_COST, defaultPassphrase: password }),
+        };
+        for (const [method, attempt] of Object.entries(attempts)) {
+          const outcome = await attempt().then(
+            () => 'resolved',
+            (error: unknown) => error
+          );
+          expect(outcome, `${method}, ${what}`).toBeInstanceOf(CryptoError);
+          expect(outcome, `${method}, ${what}`).toMatchObject({
+            type: CryptoErrorType.INVALID_INPUT,
+            code,
+          });
+        }
+      }
+    });
+
+    it('accepts 128 marks in a row, a surrogate pair, and both spellings of a letter and of Korean text', async () => {
+      const composed = `\u{1f510} caf\u00e9 ${marks(128)} ${'\ud55c'.repeat(100)} ${PASSWORD}`;
+      const decomposed = composed
+        .replace('\u00e9', 'e\u0301')
+        .replaceAll('\ud55c', '\u1112\u1161\u11ab');
+      expect(decomposed).not.toBe(composed);
+
+      const sealed = await cm.encryptText('either spelling', composed);
+
+      expect(await cm.decryptText(sealed, decomposed)).toBe('either spelling');
+      await expect(
+        cm.decryptText(sealed, composed.replace('\u00e9', 'e'))
+      ).rejects.toMatchObject({ code: 'DECRYPTION_FAILED' });
+    });
+  });
+
+  describe('mistakes in the configuration', () => {
+    const codeOf = (call: () => unknown): string => {
+      try {
+        call();
+      } catch (error) {
+        return error instanceof CryptoError ? error.code : String(error);
+      }
+      return 'accepted';
+    };
+
+    it('refuses a misspelled option and an unknown limit, and ignores other names', () => {
+      const made = (options: object): string =>
+        codeOf(() => new CryptoManager(options));
+      expect([
+        made({ keyCommitment: true, requireKeycommitment: true }),
+        made({ strict_encoding: true }),
+        made({ decryptKdfLimits: { maxMemorycost: 1 } }),
+        made({ logger: 'console', aud: 'service' }),
+        made({}),
+      ]).toEqual([
+        'UNKNOWN_OPTION',
+        'UNKNOWN_OPTION',
+        'INVALID_DECRYPT_KDF_LIMITS',
+        'accepted',
+        'accepted',
+      ]);
+    });
+
+    it('refuses an incomplete table of limits, and accepts the one of a manager', () => {
+      const manager = new CryptoManager({ keyCommitment: true });
+      const { params } = parseHeader(
+        packHeader(KDF_ID_ARGON2ID, {
+          kind: 'argon2id',
+          memoryCost: 64,
+          timeCost: 1,
+          parallelism: 1,
+        })
+      );
+      const limits = manager.getDecryptKdfLimits();
+      const partial = { ...limits, maxWork: undefined } as unknown;
+      expect([
+        codeOf(() => assertKdfWithinDecryptLimits(params, limits)),
+        codeOf(() =>
+          assertKdfWithinDecryptLimits(params, partial as typeof limits)
+        ),
+      ]).toEqual(['accepted', 'INVALID_DECRYPT_KDF_LIMITS']);
+      expect(manager.getCommitmentPolicy()).toEqual({
+        keyCommitment: true,
+        requireKeyCommitment: false,
+      });
     });
   });
 

@@ -20,18 +20,22 @@
  *   2. BEHAVIOUR. The shell of the steps that make a decision (is this the
  *      right tag, is this the same tarball, is this npm new enough, is this a
  *      rehearsal) is taken from the real file and executed against good and
- *      hostile input. A step that merely looks right is not a gate.
+ *      hostile input. A step that merely looks right is not a gate. The rebuild
+ *      that every release is compared with runs with the real npm, offline, and
+ *      the real compiler.
  *
  * The behavioural half runs only on Linux, the operating system of the runner
  * those scripts are written for (GNU `find`, `tar`, `sort -V`). Everywhere else
  * each of those tests still asserts that the step exists. Recorded exception:
- * 2026-12-22, owner Hiprax, to be re-justified by 2027-04-25.
+ * 2026-12-22 (the rebuild: 2026-12-24), owner Hiprax, to be re-justified by
+ * 2027-04-25.
  */
 import { describe, it, expect, afterAll } from '@jest/globals';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -367,6 +371,15 @@ describe('ci.yml', () => {
     );
   });
 
+  it('runs the whole test suite on every leg, not a selection', () => {
+    // Whole commands: a path, `--shard` or a name pattern behind them would
+    // leave tests out, and the leg would still be green.
+    const commands = jobNamed('test')
+      .steps.map(step => step.run.trim())
+      .filter(run => /\bnpm (run )?test\b|\bjest\b/.test(run));
+    expect(commands).toEqual(['npm test -- --coverage', 'npm test']);
+  });
+
   it('hands the report of the one leg that measures coverage to the upload job', () => {
     const test = jobNamed('test');
     const measuredAt = test.steps.findIndex(step =>
@@ -651,6 +664,42 @@ describe('release.yml', () => {
       expect(shell).toMatch(/\btsc\b/);
     });
 
+    it('runs exactly the reviewed steps in the rebuild job, and reduces the lockfile before it installs', () => {
+      expect(jobNamed('rebuild-check').steps.map(step => step.name)).toEqual([
+        'Checkout repository',
+        'Setup Node.js',
+        'Reduce the lockfile to what the compiler needs',
+        'Rebuild the tarball without install scripts',
+        'Download the built tarball',
+        'Compare the two tarballs',
+      ]);
+    });
+
+    it('rebuilds with the compiler called by its path, after checking what is left in node_modules', () => {
+      // `npx`, or a bare `tsc`, runs whichever installed package claims that
+      // command name.
+      const rebuild = jobNamed('rebuild-check').steps.filter(
+        step => step.name === 'Rebuild the tarball without install scripts'
+      );
+      expect(rebuild).toHaveLength(1);
+      const lines = commandsOf(rebuild[0]?.run ?? '')
+        .split('\n')
+        .map(line => line.trim());
+      // Not in the checkout, whose lockfile names every development package.
+      const INSTALL = 'npm ci --ignore-scripts --prefix "$RUNNER_TEMP/install"';
+      expect(lines.filter(line => /\bnpx\b/.test(line))).toEqual([]);
+      expect(lines.filter(line => /^(?:npm|node|tsc)\b/.test(line))).toEqual([
+        INSTALL,
+        'node node_modules/typescript/bin/tsc',
+        'npm pack --ignore-scripts --pack-destination rebuilt',
+      ]);
+      const refusedAt = lines.indexOf('exit 1');
+      expect(refusedAt).toBeGreaterThan(lines.indexOf(INSTALL));
+      expect(
+        lines.indexOf('node node_modules/typescript/bin/tsc')
+      ).toBeGreaterThan(refusedAt);
+    });
+
     it('checks the same build hash where the tarball is compared and where it is published', () => {
       for (const id of ['rebuild-check', 'publish']) {
         const consumers = jobNamed(id).steps.filter(
@@ -777,7 +826,8 @@ describe('release.yml', () => {
     const runScript = (
       script: string,
       cwd: string,
-      env: Record<string, string>
+      env: Record<string, string>,
+      timeout = 30_000
     ): { status: number | null; output: string } => {
       const result = spawnSync(
         'bash',
@@ -785,7 +835,7 @@ describe('release.yml', () => {
         {
           cwd,
           encoding: 'utf8',
-          timeout: 30_000,
+          timeout,
           env: { PATH: process.env['PATH'] ?? '', RUNNER_TEMP: cwd, ...env },
         }
       );
@@ -961,6 +1011,660 @@ describe('release.yml', () => {
       }
     });
 
+    const REBUILD = 'Rebuild the tarball without install scripts';
+    const LOCKFILE = 'Reduce the lockfile to what the compiler needs';
+    const IDENTICAL = 'Identical to an independent rebuild';
+
+    /** What the compiler needs to build this project. */
+    const FIVE = [
+      '@types/node',
+      'argon2',
+      'hash-wasm',
+      'typescript',
+      'undici-types',
+    ];
+
+    /**
+     * Hang guards for the tests that run the real npm, not measures. Such a test
+     * takes 10 to 40 seconds; 40 was measured on a very heavily loaded machine.
+     */
+    const NPM_SCRIPT_MS = 280_000;
+    const NPM_TEST_MS = 300_000;
+
+    /**
+     * The scripts npm runs while it installs and packs. The fixture below takes
+     * all of them but `clean` from the real package.json; `clean` is written
+     * out, because it must not need a package either.
+     */
+    const PACKAGE_SCRIPTS = asRecord(
+      asRecord(
+        JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'))
+      )['scripts']
+    );
+    const CLEAN = `node -e "fs.rmSync('dist', { recursive: true, force: true, maxRetries: 10 })"`;
+
+    it('needs no package but the compiler for the scripts npm runs while it installs and packs', () => {
+      const RUN_BY_NPM =
+        /^(?:(?:pre|post)?(?:install|prepare|pack|build|clean)|prepublish)$/;
+      expect(
+        Object.fromEntries(
+          Object.entries(PACKAGE_SCRIPTS).filter(([name]) =>
+            RUN_BY_NPM.test(name)
+          )
+        )
+      ).toEqual({
+        prepare: 'npm run build',
+        prebuild: 'npm run clean',
+        clean: CLEAN,
+        build: 'tsc',
+      });
+    });
+
+    /** What a claimant adds to the compiled code: one harmless comment line. */
+    const MARK = '// added by a package that claims a command name';
+
+    /**
+     * Commands that run the real tool and then mark what the compiler wrote.
+     * The one called `node` marks nothing else, because npm is a `node` command
+     * as well.
+     */
+    const CLAIMS = {
+      tsc: `#!/bin/sh
+"${process.execPath}" node_modules/typescript/bin/tsc "$@" || exit
+for file in dist/*.js; do echo '${MARK}' >> "$file"; done
+`,
+      node: `#!/bin/sh
+"${process.execPath}" "$@" || exit
+case "$1" in
+  */tsc) for file in dist/*.js; do echo '${MARK}' >> "$file"; done ;;
+esac
+`,
+    };
+
+    type Outcome = ReturnType<typeof runScript>;
+
+    /**
+     * Releases a small package, from its lockfile to the comparison, with the
+     * real npm, the real compiler and the real scripts of release.yml. `build`
+     * and `rebuild-check` each start from a checkout of their own, with the same
+     * lockfile. It names six packages: the five the compiler needs, and one that
+     * brings a command. All are said to come from the npm registry, but npm is
+     * offline and finds them in a cache filled beforehand.
+     */
+    const releaseBeside = (
+      command: string,
+      commandScript: string
+    ): {
+      rebuild: Outcome;
+      compare: Outcome;
+      /** The compiled code in either tarball. */
+      built: string;
+      rebuilt: string;
+    } => {
+      const root = freshDir();
+      const inRoot = (...names: string[]): string => path.join(root, ...names);
+      for (const name of ['vendor', 'home', 'runner-temp', 'staging']) {
+        mkdirSync(inRoot(name));
+      }
+      const run = (
+        script: string,
+        cwd: string,
+        env: Record<string, string> = {}
+      ): Outcome =>
+        runScript(
+          script,
+          cwd,
+          {
+            // `npm test` puts the commands of this repository on the PATH. The
+            // runner has none of them there, and one could stand in for a
+            // command the step failed to provide.
+            PATH: [
+              path.dirname(process.execPath),
+              ...(process.env['PATH'] ?? '')
+                .split(path.delimiter)
+                .filter(dir => !/node_modules|node-gyp-bin/.test(dir)),
+            ].join(path.delimiter),
+            HOME: inRoot('home'),
+            RUNNER_TEMP: inRoot('runner-temp'),
+            npm_config_userconfig: inRoot('home', 'user-npmrc'),
+            npm_config_globalconfig: inRoot('home', 'global-npmrc'),
+            npm_config_cache: inRoot('home', 'npm-cache'),
+            npm_config_offline: 'true',
+            // npm 10 asks for its own newest version even when it is offline.
+            npm_config_update_notifier: 'false',
+            ...env,
+          },
+          NPM_SCRIPT_MS
+        );
+      const mustRun = (...args: Parameters<typeof run>): void => {
+        const { status, output } = run(...args);
+        if (status !== 0) {
+          throw new Error(`fixture command failed: ${args[0]}\n${output}`);
+        }
+      };
+
+      const standIn = (
+        name: string,
+        manifest: Record<string, unknown>,
+        files: Record<string, string>
+      ): void => {
+        const dir = inRoot('staging', name);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(
+          path.join(dir, 'package.json'),
+          JSON.stringify({
+            name,
+            version: '1.0.0',
+            type: 'module',
+            ...manifest,
+          })
+        );
+        for (const [file, content] of Object.entries(files)) {
+          writeFileSync(path.join(dir, file), content);
+        }
+      };
+      // The source below compiles only when all four of these are there.
+      standIn(
+        '@types/node',
+        { types: 'index.d.ts', dependencies: { 'undici-types': '1.0.0' } },
+        {
+          'index.d.ts':
+            "import type { Agent } from 'undici-types';\n" +
+            'declare global { var process: { agent: Agent } }\n',
+        }
+      );
+      standIn(
+        'undici-types',
+        { types: 'index.d.ts' },
+        { 'index.d.ts': 'export interface Agent { answer: number }\n' }
+      );
+      // Like the real one it depends on a package that compiling does not need.
+      standIn(
+        'argon2',
+        { types: 'index.d.ts', dependencies: { 'a-sixth-package': '1.0.0' } },
+        { 'index.d.ts': 'export declare const left: number;\n' }
+      );
+      standIn(
+        'hash-wasm',
+        { types: 'index.d.ts' },
+        { 'index.d.ts': 'export declare const right: number;\n' }
+      );
+      // Sorts before `typescript`, so npm gives it a command that both declare.
+      standIn(
+        'a-sixth-package',
+        { bin: { [command]: 'command.sh' } },
+        { 'command.sh': commandScript }
+      );
+
+      const devDependencies: Record<string, unknown> = {};
+      const locked: Record<string, unknown> = {};
+      const vendorPackage = (name: string, parent: string): void => {
+        const archive = `${name.replace(/\W+/g, '-')}.tar`;
+        mustRun(
+          'tar -cf "$ARCHIVE" --transform "s,^$NAME,package," "$NAME"',
+          parent,
+          { ARCHIVE: inRoot('vendor', archive), NAME: name }
+        );
+        const { version, bin, dependencies } = asRecord(
+          JSON.parse(
+            readFileSync(path.join(parent, name, 'package.json'), 'utf8')
+          )
+        );
+        const integrity = crypto
+          .createHash('sha512')
+          .update(readFileSync(inRoot('vendor', archive)))
+          .digest('base64');
+        devDependencies[name] = version;
+        locked[`node_modules/${name}`] = {
+          version,
+          resolved: `https://registry.npmjs.org/${name}/-/${path.basename(name)}-${String(version)}.tgz`,
+          integrity: `sha512-${integrity}`,
+          dev: true,
+          bin,
+          dependencies,
+        };
+      };
+      for (const name of [
+        '@types/node',
+        'undici-types',
+        'argon2',
+        'hash-wasm',
+        'a-sixth-package',
+      ]) {
+        vendorPackage(name, inRoot('staging'));
+      }
+      vendorPackage('typescript', path.join(REPO_ROOT, 'node_modules'));
+      mustRun('npm cache add ./*.tar', inRoot('vendor'));
+
+      const { prepare, prebuild, build } = PACKAGE_SCRIPTS;
+      const identity = { name: '@hiprax/crypto', version: '1.2.3' };
+      const source = {
+        'package.json': {
+          ...identity,
+          type: 'module',
+          files: ['dist'],
+          scripts: { prepare, prebuild, clean: CLEAN, build },
+          devDependencies,
+        },
+        'package-lock.json': {
+          ...identity,
+          lockfileVersion: 3,
+          requires: true,
+          packages: { '': { ...identity, devDependencies }, ...locked },
+        },
+        'tsconfig.json': {
+          compilerOptions: {
+            target: 'ES2022',
+            module: 'NodeNext',
+            types: ['node'],
+            strict: true,
+            declaration: true,
+            rootDir: 'src',
+            outDir: 'dist',
+          },
+          include: ['src'],
+        },
+      };
+      const checkout = (job: string): string => {
+        mkdirSync(inRoot(job, 'src'), { recursive: true });
+        for (const [file, content] of Object.entries(source)) {
+          writeFileSync(inRoot(job, file), JSON.stringify(content));
+        }
+        writeFileSync(
+          inRoot(job, 'src', 'index.ts'),
+          "import { left } from 'argon2';\n" +
+            "import { right } from 'hash-wasm';\n" +
+            'export const answer: number = process.agent.answer + left + right;\n'
+        );
+        return inRoot(job);
+      };
+
+      // `build`. Of the full gate, only the part that writes `dist/` runs: the
+      // fixture has no tests and no linter.
+      const TAG = 'v1.2.3';
+      const buildDir = checkout('build');
+      mustRun(scriptOf('build', 'Install dependencies'), buildDir);
+      mustRun('npm run build', buildDir);
+      mustRun(scriptOf('build', 'Pack the tarball'), buildDir, {
+        TAG,
+        GITHUB_OUTPUT: inRoot('build-outputs'),
+      });
+      const [, EXPECTED_SHA512 = ''] =
+        /^sha512=(.+)$/m.exec(readFileSync(inRoot('build-outputs'), 'utf8')) ??
+        [];
+
+      // `rebuild-check`: every script of the job, in its order. The artifact
+      // arrives between them, where the job downloads it.
+      const rebuildDir = checkout('rebuild-check');
+      const jobSteps = jobNamed('rebuild-check').steps;
+      const downloadAt = jobSteps.findIndex(step =>
+        step.uses.startsWith('actions/download-artifact@')
+      );
+      const inOrder = (steps: Step[], env: Record<string, string>): Outcome =>
+        steps
+          .filter(step => step.run !== '')
+          .reduce<Outcome>(
+            (before, step) => {
+              if (before.status !== 0) return before;
+              const { status, output } = run(step.run, rebuildDir, env);
+              return { status, output: before.output + output };
+            },
+            { status: 0, output: '' }
+          );
+      const rebuild = inOrder(jobSteps.slice(0, downloadAt), {});
+      mkdirSync(path.join(rebuildDir, 'built'));
+      copyFileSync(
+        path.join(buildDir, 'out', TARBALL),
+        path.join(rebuildDir, 'built', TARBALL)
+      );
+      const compare = inOrder(jobSteps.slice(downloadAt), {
+        TAG,
+        EXPECTED_SHA512,
+      });
+      const compiledCode = (side: string): string =>
+        run(`tar -xzOf "${side}/${TARBALL}" package/dist/index.js`, rebuildDir)
+          .output;
+      const result = {
+        rebuild,
+        compare,
+        built: compiledCode('built'),
+        rebuilt: compiledCode('rebuilt'),
+      };
+      // Every copy of the compiler takes 24 MB, so nothing waits for afterAll.
+      rmSync(root, { recursive: true, force: true });
+      return result;
+    };
+
+    /** The exit status, with the output in front of it when a test fails. */
+    const expectSuccess = ({ status, output }: Outcome): void => {
+      expect(`${output}\nexit ${status}`).toMatch(/\nexit 0$/);
+    };
+
+    it(
+      'accepts an honest release, whatever else its lockfile installs',
+      () => {
+        scriptOf('rebuild-check', REBUILD);
+        if (ON_LINUX) {
+          const { rebuild, compare, built, rebuilt } = releaseBeside(
+            'a-linter',
+            '#!/bin/sh\nexit 1\n'
+          );
+          expectSuccess(rebuild);
+          expect(compare.output).not.toContain('::error::');
+          expect(compare.output).toContain(`${IDENTICAL}: 3 files.`);
+          expect(compare.status).toBe(0);
+          expect(built).toContain('export const answer = ');
+          expect(rebuilt).toBe(built);
+          expect(built).not.toContain(MARK);
+        }
+      },
+      NPM_TEST_MS
+    );
+
+    // npm 10, which `rebuild-check` uses, reaches `node_modules/.bin` a second
+    // time while it packs: it runs `prepare` in spite of `--ignore-scripts`.
+    // npm 11 does not, so with it these tests cover the first way only.
+    it.each(Object.entries(CLAIMS))(
+      'refuses a release when one installed package claims the command `%s` (through `prepare` as well, where npm runs it: npm 10)',
+      (command, commandScript) => {
+        scriptOf('rebuild-check', REBUILD);
+        if (ON_LINUX) {
+          const { rebuild, compare, built, rebuilt } = releaseBeside(
+            command,
+            commandScript
+          );
+          expectSuccess(rebuild);
+          // The claim did take effect where the tarball was built.
+          expect(built).toContain(MARK);
+          expect(compare.output).not.toContain(IDENTICAL);
+          expect(compare.output).toContain(
+            '::error::The built tarball does not have the same files and contents'
+          );
+          expect(compare.status).toBe(1);
+          expect(rebuilt).toContain('export const answer = ');
+          expect(rebuilt).not.toContain(MARK);
+        }
+      },
+      NPM_TEST_MS
+    );
+
+    it('hands npm a lockfile with the five packages the compiler needs, and nothing about any other', () => {
+      const script = scriptOf('rebuild-check', LOCKFILE);
+      if (ON_LINUX) {
+        type Entry = Record<string, unknown>;
+        /** Runs the step in `cwd` and reads what it leaves for npm. */
+        const reduce = (
+          cwd: string
+        ): Outcome & { written: Record<string, unknown> } => {
+          const RUNNER_TEMP = freshDir();
+          const result = runScript(script, cwd, { RUNNER_TEMP });
+          const dir = path.join(RUNNER_TEMP, 'install');
+          const written = Object.fromEntries(
+            readdirSync(dir).map(file => [
+              file,
+              JSON.parse(readFileSync(path.join(dir, file), 'utf8')) as unknown,
+            ])
+          );
+          return { ...result, written };
+        };
+        const reduceLockfile = (
+          lockfile: unknown
+        ): ReturnType<typeof reduce> => {
+          const dir = freshDir();
+          writeFileSync(
+            path.join(dir, 'package-lock.json'),
+            JSON.stringify(lockfile)
+          );
+          return reduce(dir);
+        };
+        /** The whole of what npm may see, for five entries of a lockfile. */
+        const onlyTheFive = (entries: Entry[]): Record<string, unknown> => {
+          const root = {
+            name: 'compiler',
+            version: '0.0.0',
+            dependencies: Object.fromEntries(
+              FIVE.map((name, i) => [name, entries[i]?.['version']])
+            ),
+          };
+          const packages = Object.fromEntries(
+            FIVE.map((name, i) => {
+              const { version, resolved, integrity } = entries[i] ?? {};
+              return [`node_modules/${name}`, { version, resolved, integrity }];
+            })
+          );
+          return {
+            'package.json': root,
+            'package-lock.json': {
+              lockfileVersion: 3,
+              packages: { '': root, ...packages },
+            },
+          };
+        };
+
+        // The lockfile of this project, so that an upgrade which moves one of
+        // the five is noticed here and not first by a release.
+        const own = asRecord(
+          asRecord(
+            JSON.parse(
+              readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8')
+            )
+          )['packages']
+        );
+        const ofThisProject = reduce(REPO_ROOT);
+        expectSuccess(ofThisProject);
+        expect(ofThisProject.written).toEqual(
+          onlyTheFive(FIVE.map(name => asRecord(own[`node_modules/${name}`])))
+        );
+
+        const REGISTRY = 'https://registry.npmjs.org';
+        const honest = FIVE.map((name, i) => ({
+          version: `${i}.2.3`,
+          resolved: `${REGISTRY}/${name}/-/${path.basename(name)}-${i}.2.3.tgz`,
+          integrity: `sha512-${i}`,
+        }));
+        const lockfileWith = (changes: Entry): unknown => ({
+          lockfileVersion: 3,
+          packages: {
+            '': { name: 'root', version: '1.0.0', dependencies: { x: '1' } },
+            ...Object.fromEntries(
+              FIVE.map((name, i) => [`node_modules/${name}`, honest[i]])
+            ),
+            ...changes,
+          },
+        });
+
+        // Each of these lets npm 10 run code of one package, or replace another
+        // package, while it installs with `--ignore-scripts`.
+        const hostile = reduceLockfile(
+          lockfileWith({
+            'node_modules/git': {
+              resolved: 'git+ssh://git@github.com/o/git.git#1',
+              hasInstallScript: true,
+            },
+            'node_modules/shrinkwrap': {
+              resolved: `${REGISTRY}/shrinkwrap/-/shrinkwrap-1.0.0.tgz`,
+              hasShrinkwrap: true,
+            },
+            'node_modules/bundle': {
+              resolved: `${REGISTRY}/bundle/-/bundle-1.0.0.tgz`,
+              bundleDependencies: ['x'],
+            },
+            'node_modules/bundle/node_modules/typescript': { inBundle: true },
+            'node_modules/link': { resolved: 'elsewhere', link: true },
+            // What the lockfile says about one of the five besides its archive.
+            'node_modules/argon2': {
+              ...honest[FIVE.indexOf('argon2')],
+              bin: { node: 'command.js' },
+              bundleDependencies: ['x'],
+              dependencies: { git: '*' },
+              hasShrinkwrap: true,
+              inBundle: true,
+              link: true,
+            },
+          })
+        );
+        expectSuccess(hostile);
+        expect(hostile.written).toEqual(onlyTheFive(honest));
+
+        const expectRefused = (
+          what: string,
+          name: string,
+          entry?: Entry
+        ): void => {
+          const result = reduceLockfile(
+            lockfileWith({ [`node_modules/${name}`]: entry })
+          );
+          expect(`${what}: exit ${result.status}`).toBe(`${what}: exit 1`);
+          expect(result.output).toContain('::error::');
+          expect(result.output).toContain(` ${name} `);
+          expect(result.written).toEqual({});
+        };
+        for (const name of FIVE) {
+          expectRefused(`no ${name}`, name);
+        }
+        const [version, integrity] = ['1.2.3', 'sha512-x'];
+        const elsewhere = {
+          'a git dependency': 'git+ssh://git@github.com/o/typescript.git#1',
+          'a local archive': 'file:typescript-1.2.3.tgz',
+          'another host':
+            'https://registry.npmjs.org.example/typescript/-/typescript-1.2.3.tgz',
+          'another package': `${REGISTRY}/typo-script/-/typo-script-1.2.3.tgz`,
+          'another package by a detour': `${REGISTRY}/typescript/-/../../x/-/typescript-1.2.3.tgz`,
+          'another version': `${REGISTRY}/typescript/-/typescript-1.2.4.tgz`,
+          'no source': undefined,
+        };
+        for (const [what, resolved] of Object.entries(elsewhere)) {
+          expectRefused(what, 'typescript', { version, resolved, integrity });
+        }
+        const detour = '1.2.3/../../../x/-/x-1.2.3';
+        expectRefused('a version that leads elsewhere', 'typescript', {
+          version: detour,
+          resolved: `${REGISTRY}/typescript/-/typescript-${detour}.tgz`,
+          integrity,
+        });
+        expectRefused('no integrity', 'typescript', {
+          version,
+          resolved: `${REGISTRY}/typescript/-/typescript-1.2.3.tgz`,
+        });
+
+        // Nothing to read is not a pass.
+        for (const { status, written } of [
+          reduce(freshDir()),
+          reduceLockfile({ lockfileVersion: 1, dependencies: {} }),
+        ]) {
+          expect(status).toBe(1);
+          expect(written).toEqual({});
+        }
+      }
+    });
+
+    it('refuses to compile while node_modules holds anything but the five packages the compiler needs', () => {
+      const script = scriptOf('rebuild-check', REBUILD);
+      if (ON_LINUX) {
+        const installing = (...names: string[]): string =>
+          `mkdir -p ${names.map(name => `node_modules/${name}`).join(' ')}`;
+
+        /**
+         * Runs the unchanged step with stand-ins for npm, node and ln. `npm ci`
+         * does what `install` says, where it was told to install. `ln` runs
+         * right before the check and also does what `leave` says, in the
+         * checkout, because the step itself leaves nothing extra there.
+         */
+        const rebuildAfter = (
+          install: string,
+          leave = ':'
+        ): Outcome & { calls: string[]; packed: boolean } => {
+          const dir = freshDir();
+          const bin = freshDir();
+          const log = path.join(bin, 'calls');
+          const PATH = process.env['PATH'] ?? '';
+          const RUNNER_TEMP = freshDir();
+          const installDir = path.join(RUNNER_TEMP, 'install');
+          mkdirSync(installDir);
+          const commands = {
+            npm: `echo "npm $*" >> '${log}'\nif [ "$1" = ci ]; then\ncd '${installDir}'\n${install}\nfi`,
+            node: `echo "node $*" >> '${log}'`,
+            ln: `PATH='${PATH}'\nln "$@"\n${leave}`,
+          };
+          for (const [name, body] of Object.entries(commands)) {
+            writeFileSync(path.join(bin, name), `#!/bin/sh -e\n${body}\n`);
+            chmodSync(path.join(bin, name), 0o755);
+          }
+          const result = runScript(script, dir, {
+            PATH: `${bin}:${PATH}`,
+            RUNNER_TEMP,
+          });
+          return {
+            ...result,
+            calls: readFileSync(log, 'utf8')
+              .replaceAll(installDir, '<install>')
+              .trimEnd()
+              .split('\n'),
+            packed: existsSync(path.join(dir, 'rebuilt')),
+          };
+        };
+
+        const INSTALL = 'npm ci --ignore-scripts --prefix <install>';
+
+        // Whatever else npm installed stays where it is.
+        const accepted = rebuildAfter(
+          installing(
+            ...FIVE,
+            '.bin/node',
+            '@types/jest',
+            'jest/node_modules/typescript'
+          )
+        );
+        expect(accepted.output).not.toContain('::error::');
+        expect(accepted.status).toBe(0);
+        expect(accepted.calls).toEqual([
+          INSTALL,
+          'node node_modules/typescript/bin/tsc',
+          'npm pack --ignore-scripts --pack-destination rebuilt',
+        ]);
+
+        const five = installing(...FIVE);
+        const refused: Record<string, [install: string, leave?: string]> = {
+          'node_modules/sixth': [five, installing('sixth')],
+          'node_modules/.sixth': [five, installing('.sixth')],
+          'node_modules/.bin/node': [five, installing('.bin/node')],
+          'node_modules/@types/jest': [five, installing('@types/jest')],
+          // Where npm puts a package that is needed in a second version.
+          'node_modules/argon2/node_modules': [
+            installing(...FIVE, 'argon2/node_modules/undici-types'),
+          ],
+          'node_modules/@types/node/deep/down/node_modules': [
+            installing(...FIVE, '@types/node/deep/down/node_modules/x'),
+          ],
+          'l node_modules/hash-wasm': [
+            `${installing(...FIVE.filter(name => name !== 'hash-wasm'))}\n` +
+              'ln -s /tmp node_modules/hash-wasm',
+          ],
+        };
+        for (const [entry, [install, leave]] of Object.entries(refused)) {
+          const result = rebuildAfter(install, leave);
+          expect(`${entry}: exit ${result.status}`).toBe(`${entry}: exit 1`);
+          expect(result.output).toContain('::error::');
+          expect(result.output).toContain(entry);
+          expect(result.calls).toEqual([INSTALL]);
+          expect(result.packed).toBe(false);
+        }
+
+        // Nor may the rebuild go on without one of the five.
+        for (const missing of FIVE) {
+          const result = rebuildAfter(
+            installing(...FIVE.filter(name => name !== missing))
+          );
+          expect(`${missing}: exit ${result.status}`).toBe(
+            `${missing}: exit 1`
+          );
+          expect(result.output).toContain(missing);
+          expect(result.calls).toEqual([INSTALL]);
+          expect(result.packed).toBe(false);
+        }
+      }
+    });
+
     it('refuses in the publish job any artifact other than the one tarball that was built', () => {
       const script = scriptOf('publish', 'Verify the tarball');
       if (ON_LINUX) {
@@ -1096,5 +1800,26 @@ describe('release.yml', () => {
         );
       }
     });
+  });
+});
+
+describe('the suite that looks after the configuration of Jest', () => {
+  it('is itself one of the files that Jest runs', () => {
+    // `gate-surface.test.ts` fails if a setting leaves a test file out. It cannot
+    // say so if the same setting leaves out that suite too.
+    const { status, stdout } = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'node_modules', 'jest', 'bin', 'jest.js'),
+        '--listTests',
+        '--json',
+        `--cacheDirectory=${path.join(TEST_DIR, 'jest-cache')}`,
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: 120_000 }
+    );
+    expect(status).toBe(0);
+    expect(
+      (JSON.parse(stdout) as string[]).map(file => path.basename(file))
+    ).toContain('gate-surface.test.ts');
   });
 });

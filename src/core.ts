@@ -148,10 +148,8 @@ const PBKDF2_LEGACY_ITERATIONS = 100000;
 /**
  * Minimum length that allows a password to bypass character-category
  * requirements. Passwords meeting this length are accepted regardless of
- * character composition, which aligns with NIST SP 800-63B (which deprecates
- * composition rules in favour of length) and lets users rely on
- * XKCD-style passphrases (e.g. "correct horse battery staple longer") that
- * have very high entropy from word choice alone.
+ * character composition, so that users can rely on passphrases of several
+ * randomly chosen words. {@link isValidPassword} says what that leaves unchecked.
  */
 const PASSPHRASE_MIN_LENGTH = 20;
 
@@ -288,6 +286,192 @@ function readOption<T extends object, K extends keyof T>(
   return undefined;
 }
 
+/**
+ * Matches a surrogate that is not half of a valid pair. The `u` flag makes the
+ * two halves of a pair one character, so they do not match. No `g` flag here or
+ * below: `test` would then remember where it stopped.
+ */
+const LONE_SURROGATE = /\p{Surrogate}/u;
+
+/**
+ * Matches more than 128 characters in a row that join the one before them.
+ *
+ * Every character in front of which normalising cannot split a string is one of
+ * these: a combining mark (many cost nothing, but counting them all is simple and
+ * safe), or one of 50 letters that compose with the character before them, namely
+ * the Hangul vowels U+1161 to U+1175, the Hangul final consonants U+11A8 to U+11C2,
+ * and the vowel signs U+16D67 and U+16D68 of Kirat Rai. This is the list of Unicode
+ * 17. A test compares it with the `normalize` of the runtime, because a later
+ * version can add letters. Both classes must name the same ones.
+ *
+ * It looks for a run only where one starts, so each character is read once or
+ * twice. Without the first group it would try again at every one, which takes
+ * longer on runs of 128 than the normalisation this protects. A lookbehind would
+ * say the same, but Safari before 16.4 has none.
+ */
+const TOO_MANY_COMBINING_MARKS =
+  /(?:^|[^\p{M}\u1161-\u1175\u11A8-\u11C2\u{16D67}\u{16D68}])[\p{M}\u1161-\u1175\u11A8-\u11C2\u{16D67}\u{16D68}]{129}/u;
+
+/**
+ * Refuse a password that must not reach `normalize('NFC')`. The whole check takes
+ * time proportional to the length.
+ *
+ * - A lone surrogate has no UTF-8 form. Every encoder writes U+FFFD for it, so
+ *   passwords that differ only there would derive the same key.
+ * - Normalising sorts and composes each run of characters that join the one before
+ *   them, combining marks above all, on the calling thread and in time that can
+ *   grow with the square of the run. 100 KB can take seconds.
+ *
+ * A module function, because the constructor needs it before `this` is complete
+ * and must not call a method that a subclass can replace.
+ *
+ * @param name - what the message calls the value. It never contains the value.
+ */
+function assertNormalizable(
+  password: string,
+  name: 'Password' | 'defaultPassphrase'
+): void {
+  if (LONE_SURROGATE.test(password)) {
+    throw new CryptoError(
+      `${name} is not well-formed Unicode: it contains a lone surrogate, half ` +
+        'of a UTF-16 pair. Encoded, it is the same as U+FFFD, so different ' +
+        'passwords would give one key. For data sealed under such a password, ' +
+        'see "Passwords that are refused" in the README.',
+      CryptoErrorType.INVALID_INPUT,
+      'PASSWORD_NOT_WELL_FORMED'
+    );
+  }
+  if (TOO_MANY_COMBINING_MARKS.test(password)) {
+    throw new CryptoError(
+      `${name} has more than 128 characters in a row that join the one before ` +
+        'them, such as combining marks. Normalising them can take very long. For ' +
+        'data sealed under such a password, see "Passwords that are refused" in ' +
+        'the README.',
+      CryptoErrorType.INVALID_INPUT,
+      'PASSWORD_TOO_MANY_COMBINING_MARKS'
+    );
+  }
+}
+
+/**
+ * The name of every constructor option. The type makes a missing one, and one
+ * that does not exist, a compile error.
+ */
+const OPTION_NAMES: Readonly<
+  Record<keyof Required<CryptoManagerOptions>, true>
+> = Object.freeze({
+  memoryCost: true,
+  timeCost: true,
+  parallelism: true,
+  aad: true,
+  defaultPassphrase: true,
+  legacyMode: true,
+  pbkdf2Iterations: true,
+  legacyPbkdf2Iterations: true,
+  skipPasswordValidation: true,
+  legacyHeaderAad: true,
+  strictEncoding: true,
+  keyCommitment: true,
+  requireKeyCommitment: true,
+  decryptKdfLimits: true,
+});
+
+/** Option names shorter than this, such as `aad`, have unrelated neighbours. */
+const MIN_LENGTH_FOR_ONE_EDIT = 5;
+
+/** `name` without the differences between `legacyMode` and `LEGACY_MODE`. */
+function foldName(name: string): string {
+  return name.toLowerCase().replace(/[-_]/g, '');
+}
+
+/** Do the two differ by at most one inserted, removed or replaced character? */
+function isWithinOneEdit(a: string, b: string): boolean {
+  if (Math.abs(a.length - b.length) > 1) {
+    return false;
+  }
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) {
+    start++;
+  }
+  // What is left when the common start and the common end are taken away.
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  return endA - start <= 1 && endB - start <= 1;
+}
+
+/**
+ * Is `key`, which is not `name`, that option name with a mistake in it? Either it
+ * is the same name in another spelling, or it is one character away from it.
+ *
+ * Exported for `validatePath` in `utils.ts`, not for users of the package: no
+ * entry point re-exports it.
+ */
+export function isNearlyOptionName(key: string, name: string): boolean {
+  return (
+    foldName(key) === foldName(name) ||
+    (name.length >= MIN_LENGTH_FOR_ONE_EDIT && isWithinOneEdit(key, name))
+  );
+}
+
+/**
+ * Is `key` the field in which a class keeps the option `name`? That is the same
+ * name with underscores before or after it, while the option itself comes from a
+ * getter: `_memoryCost` behind `get memoryCost()`. The getter is looked up, not
+ * called, because every option is read once. A plain value under the name does
+ * not count: a typing mistake over inherited defaults must stay one.
+ *
+ * `format-core.ts` holds the same function, for the reason {@link readOption}
+ * gives. Keep the two identical.
+ */
+function isFieldBehindGetter(
+  source: object,
+  key: string,
+  name: string
+): boolean {
+  if (key.replaceAll('_', '') !== name || !key.includes(name)) {
+    return false;
+  }
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    const found = Object.getOwnPropertyDescriptor(holder, name);
+    if (found !== undefined) {
+      return Object.hasOwn(found, 'get') && found.get !== undefined;
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return false;
+}
+
+/**
+ * Refuse an own key that is nearly the name of an option. Nothing else notices
+ * `requireKeycommitment`: the manager would work, without the protection.
+ *
+ * Any other unknown name is ignored, because 1.x callers pass objects that carry
+ * settings of their own. Values are not read, and the message names only the keys.
+ */
+function assertOptionNames(supplied: CryptoManagerOptions): void {
+  for (const key of Object.keys(supplied)) {
+    if (Object.hasOwn(OPTION_NAMES, key)) {
+      continue;
+    }
+    const meant = Object.keys(OPTION_NAMES).find(name =>
+      isNearlyOptionName(key, name)
+    );
+    if (meant !== undefined && !isFieldBehindGetter(supplied, key, meant)) {
+      throw new CryptoError(
+        `Unknown option ${JSON.stringify(key)}. Did you mean "${meant}"? An ` +
+          'option under a wrong name would have no effect.',
+        CryptoErrorType.INVALID_INPUT,
+        'UNKNOWN_OPTION'
+      );
+    }
+  }
+}
+
 /** Every constructor option, always present as an OWN key. */
 type ManagerOptionsSnapshot = {
   readonly [K in keyof Required<CryptoManagerOptions>]:
@@ -325,6 +509,87 @@ function snapshotOptions(
 }
 
 /**
+ * Give `manager` its own `defaultPassphrase` property, `undefined` when it holds
+ * none. The passphrase lives in a closure behind a non-enumerable accessor, so
+ * printing, serialising or copying a manager does not show it, while subclasses
+ * and a `Proxy` around the manager still read it as a plain property.
+ *
+ * - The property is always defined. Without an own one, a `defaultPassphrase`
+ *   planted on `Object.prototype` would be used as the passphrase.
+ * - The descriptor has no prototype, because an inherited `value` or `writable`
+ *   beside a getter makes `defineProperty` throw.
+ * - It is configurable, because the setter defines it again and because a
+ *   subclass may declare a field of this name.
+ * - The setter defines the property again on the object that was written to, as
+ *   a write to a plain property does. A shared variable would let a write to a
+ *   frozen manager, or to an object that inherits from this one, change the
+ *   passphrase held here.
+ */
+function holdPassphrase(manager: object, passphrase: string | undefined): void {
+  Object.defineProperty(
+    manager,
+    'defaultPassphrase',
+    Object.assign(Object.create(null) as PropertyDescriptor, {
+      enumerable: false,
+      configurable: true,
+      get: (): string | undefined => passphrase,
+      set(this: object, next: string | undefined): void {
+        holdPassphrase(this, next);
+      },
+    })
+  );
+}
+
+/** What every typed array of this realm inherits from. It has no name of its own. */
+const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(
+  Uint8Array.prototype
+) as object;
+
+/**
+ * Whether `value` is a `Uint8Array` (or a `Buffer`), of this realm or another one,
+ * such as an iframe. The built-in getter that is called here reads the kind from
+ * the array itself, so another realm, a subclass or a changed `Symbol.toStringTag`
+ * does not mislead it. For a value that is no typed array it gives `undefined`.
+ */
+function isUint8Array(value: unknown): value is Uint8Array {
+  return (
+    Reflect.get(TYPED_ARRAY_PROTOTYPE, Symbol.toStringTag, value) ===
+    'Uint8Array'
+  );
+}
+
+/**
+ * Copy the caller's plaintext. Call it after all checks and before the first
+ * `await`: the caller's code runs while a key is derived and may reuse or transfer
+ * the array meanwhile, and then something else would be sealed without an error.
+ * The caller of this function clears the copy.
+ *
+ * It must stay `new Uint8Array(data)`, which throws for an array whose memory is
+ * gone. Such an array reports the length 0, and `Buffer.from` makes an empty buffer
+ * of it, which would be sealed as an empty message. `data.slice()` of a `Buffer` is
+ * no copy, so clearing it would wipe the caller's data.
+ *
+ * @throws CryptoError `INVALID_INPUT` / `INVALID_DATA` if the memory is gone. An
+ *   error of another kind, a lack of memory, is passed on.
+ */
+function takePlaintext(data: Uint8Array): Uint8Array {
+  try {
+    return new Uint8Array(data);
+  } catch (error) {
+    // By name, because `instanceof` depends on the realm the error is from.
+    if ((error as Error).name !== 'TypeError') {
+      throw error;
+    }
+    throw new CryptoError(
+      'Data cannot be read: its ArrayBuffer was transferred to another owner or made smaller',
+      CryptoErrorType.INVALID_INPUT,
+      'INVALID_DATA',
+      { cause: error }
+    );
+  }
+}
+
+/**
  * Pure (static) password-strength validator. Does NOT depend on any
  * `CryptoCore` instance state — it is a deterministic function of the
  * password string alone. Extracted to module scope so that the
@@ -334,11 +599,9 @@ function snapshotOptions(
  *
  * Acceptance rules (a password is valid if EITHER condition holds):
  *
- *  1. **Passphrase rule (NIST SP 800-63B style):** at least
- *     {@link PASSPHRASE_MIN_LENGTH} (20) characters, regardless of
- *     character composition. This accepts XKCD-style multi-word
- *     passphrases that are well-known to have high entropy from word
- *     choice alone but lack uppercase / digit / special-char categories.
+ *  1. **Passphrase rule:** at least {@link PASSPHRASE_MIN_LENGTH} (20)
+ *     characters, regardless of character composition. This accepts passphrases
+ *     of several words, which lack uppercase / digit / special-char categories.
  *
  *  2. **Composition rule (legacy):** at least
  *     {@link PASSWORD_MIN_LENGTH} (8) characters, AND contains at least one
@@ -349,6 +612,16 @@ function snapshotOptions(
  *
  * Non-string input or `null`/`undefined` returns `false`.
  *
+ * **`true` does not say that the password is hard to guess.** Twenty times `a` and
+ * `Password1!` meet a rule each. NIST SP 800-63B, which asks for length instead of
+ * composition rules, also requires a comparison with a list of commonly used,
+ * expected and compromised passwords. This library does not do that for you: check
+ * a password that a person chose against such a list before you use it here.
+ *
+ * It is not an answer about the form either. A password with a lone surrogate, or
+ * with more than 128 combining marks or letters that join the one before them in a
+ * row, is refused when a key is derived.
+ *
  * @param password - The password to validate.
  * @returns `true` iff the password meets either acceptance rule.
  */
@@ -357,7 +630,7 @@ export function isValidPassword(password: string): boolean {
     return false;
   }
 
-  // NIST passphrase style: long enough to skip character-category checks.
+  // Passphrase rule: long enough to skip character-category checks.
   if (password.length >= PASSPHRASE_MIN_LENGTH) {
     return true;
   }
@@ -386,7 +659,8 @@ export function isValidPassword(password: string): boolean {
 //
 // The container is a SEPARATE wire format from the v1 text/file ciphertext: it
 // reuses the 22-byte "HPCR" header SHAPE but stamps version 0x02, and it does
-// NOT touch the v0/v1 encrypt/decrypt paths (`encryptBytes`/`decryptBytes`).
+// NOT touch the v0, v1 and v3 encrypt/decrypt paths
+// (`encryptBytes`/`decryptBytes`).
 // It seals a payload under a two-layer key hierarchy (an Argon2id
 // key-encryption-key wraps a random data-encryption-key), encrypts a
 // confidential metadata block (filename/mime/size + the plaintext SHA-256)
@@ -879,6 +1153,12 @@ export abstract class CryptoCore {
    * immutable and GC-managed, so the library cannot scrub this value with
    * `secureClear` (which only zero-fills byte-array allocations).
    *
+   * **Not shown by default:** the property is a non-enumerable accessor, so
+   * printing, serialising or copying the manager leaves it out. Reading it
+   * returns it, and so does `util.inspect` with both `showHidden` and
+   * `getters`. A field of this name declared by a subclass can replace the
+   * accessor, and is then printed like any other field.
+   *
    * **Lifetime:** the passphrase stays resident in process memory for the
    * full lifetime of this instance, plus an unbounded GC tail for any
    * internal V8 string copies created along the way. Long-lived managers
@@ -888,13 +1168,14 @@ export abstract class CryptoCore {
    * password explicitly to each encrypt/decrypt call rather than relying
    * on `defaultPassphrase`.
    */
-  protected readonly defaultPassphrase?: string;
+  declare protected readonly defaultPassphrase?: string;
   protected readonly legacyMode: LegacyMode;
   protected readonly pbkdf2Iterations: number;
   protected readonly legacyPbkdf2Iterations: number;
   /**
    * When true, AES-GCM AAD for v1 ciphertexts uses just `this.aad` (the
-   * v1.0.0 behaviour). Default false — the AAD includes the on-disk v1
+   * v1.0.0 behaviour), when this manager encrypts as well as when it
+   * decrypts. Default false — the AAD includes the on-disk v1
    * header bytes, so any tampering with the header (including the
    * reserved-byte regions) flips the GCM tag and decryption fails.
    */
@@ -930,7 +1211,8 @@ export abstract class CryptoCore {
   /**
    * @param suppliedOptions - user-supplied manager options (validated here).
    *   Read once into a snapshot; a value inherited only from
-   *   `Object.prototype` is ignored.
+   *   `Object.prototype` is ignored. An own key that nearly matches the name of
+   *   an option is refused with `UNKNOWN_OPTION`.
    * @param engine - the runtime cryptographic engine.
    * @param defaultProfile - the runtime's default Argon2id cost profile,
    *   used when the corresponding `options` field is omitted (Node injects
@@ -951,7 +1233,8 @@ export abstract class CryptoCore {
       decryptKdfLimits: ResolvedDecryptKdfLimits;
     }
   ) {
-    // The only read of the caller's object. Everything below uses the snapshot.
+    assertOptionNames(suppliedOptions);
+    // The only read of the caller's values. Everything below uses the snapshot.
     const options = snapshotOptions(suppliedOptions);
 
     this.engine = engine;
@@ -1111,7 +1394,10 @@ export abstract class CryptoCore {
     //
     // Callers who need to decrypt legacy data encrypted under a weak
     // password can opt out via `skipPasswordValidation: true`. This flag
-    // does NOT bypass NFC normalisation in the KDF paths.
+    // does NOT bypass NFC normalisation in the KDF paths, nor the check in
+    // front of it, which is made here as well so that it does not wait for the
+    // first call. With the flag, a value that is not a string is refused at use.
+    let heldPassphrase: string | undefined;
     if (
       options.defaultPassphrase !== undefined &&
       options.defaultPassphrase !== ''
@@ -1130,8 +1416,12 @@ export abstract class CryptoCore {
           'WEAK_PASSWORD'
         );
       }
-      this.defaultPassphrase = options.defaultPassphrase;
+      if (typeof options.defaultPassphrase === 'string') {
+        assertNormalizable(options.defaultPassphrase, 'defaultPassphrase');
+      }
+      heldPassphrase = options.defaultPassphrase;
     }
+    holdPassphrase(this, heldPassphrase);
 
     // Argon2id parameters. `type` is hardcoded to the numeric Argon2id
     // identifier (`2`) rather than read from a runtime engine module so that
@@ -1184,6 +1474,16 @@ export abstract class CryptoCore {
         'INVALID_AAD'
       );
     }
+    // Two contexts that differ only in a lone surrogate would be the same one.
+    if (options.aad !== undefined && LONE_SURROGATE.test(options.aad)) {
+      throw new CryptoError(
+        'aad is not well-formed Unicode: it contains a lone surrogate, half of ' +
+          'a UTF-16 pair, which would be encoded as U+FFFD. For data sealed ' +
+          'with such an aad, see "Passwords that are refused" in the README.',
+        CryptoErrorType.INVALID_INPUT,
+        'INVALID_AAD'
+      );
+    }
 
     // Use custom AAD or default. UTF-8-encode to a Uint8Array (isomorphic
     // replacement for `Buffer.from(aadString, 'utf8')`; byte-identical).
@@ -1194,7 +1494,8 @@ export abstract class CryptoCore {
     // Callers needing to decrypt legacy v1.0.0 ciphertexts can opt back in
     // to the bound-aad-only format via `legacyHeaderAad: true`. Note this
     // affects v1 ciphertexts only — v0 ciphertexts always use `this.aad`
-    // alone (they have no header to bind).
+    // alone (they have no header to bind) — and that it affects the v1
+    // ciphertexts this manager writes, not only those it reads.
     this.legacyHeaderAad = options.legacyHeaderAad === true;
 
     // Refused rather than read as "off": a caller who passes `'true'` asked for
@@ -1406,6 +1707,23 @@ export abstract class CryptoCore {
    */
   public getDecryptKdfLimits(): ResolvedDecryptKdfLimits {
     return { ...this.decryptKdfLimits };
+  }
+
+  /**
+   * Get the two key-commitment options in force on this instance, for example to
+   * check at start-up that a service refuses ciphertexts without a commitment.
+   *
+   * Returns a new object each time, so changing it does not change the manager.
+   * Containers and the low-level `decryptData` apply neither option.
+   */
+  public getCommitmentPolicy(): {
+    keyCommitment: boolean;
+    requireKeyCommitment: boolean;
+  } {
+    return {
+      keyCommitment: this.keyCommitment,
+      requireKeyCommitment: this.requireKeyCommitment,
+    };
   }
 
   /**
@@ -1821,7 +2139,8 @@ export abstract class CryptoCore {
    *   still decrypts.
    * @returns the derived key bytes (`keyLength` bytes)
    * @throws CryptoError if derivation fails (`INVALID_PASSWORD`,
-   *   `INVALID_SALT`, `ARGON2_NOT_AVAILABLE`, or `KEY_DERIVATION_FAILED`)
+   *   `INVALID_SALT`, a code of {@link normalizePassword},
+   *   `ARGON2_NOT_AVAILABLE`, or `KEY_DERIVATION_FAILED`)
    */
   private async deriveKeyBytes(
     password: string,
@@ -1850,13 +2169,8 @@ export abstract class CryptoCore {
       const parallelism =
         overrides?.parallelism ?? this.argon2Options.parallelism;
 
-      // Apply Unicode NFC normalisation so visually-identical passwords
-      // produce the same key regardless of how the input method composed
-      // them (e.g. precomposed `é` U+00E9 vs `e` + combining acute). NFC is
-      // the canonical W3C recommendation for text-on-the-wire and matches
-      // the Node subclass's `deriveKey`/`deriveKeySync` behaviour. The
-      // engine hashes the exact string it is handed (engine contract).
-      const normalizedPassword = password.normalize('NFC');
+      // The engine hashes the exact string it is handed (engine contract).
+      const normalizedPassword = this.normalizePassword(password);
 
       const key = await this.engine.deriveArgon2id(normalizedPassword, salt, {
         memoryCost,
@@ -1895,13 +2209,17 @@ export abstract class CryptoCore {
    * both runtimes share one wire format and one code path.
    *
    * @param data - plaintext bytes (the empty `Uint8Array` is accepted and
-   *   produces a valid authenticated ciphertext; only non-`Uint8Array`
-   *   inputs are rejected). The caller's buffer is NOT mutated or scrubbed.
+   *   produces a valid authenticated ciphertext; an input that is not a
+   *   `Uint8Array`, or whose memory is gone, is rejected). They are
+   *   copied before this method returns its promise, so the caller may reuse the
+   *   buffer at once. It is NOT mutated or scrubbed; the copy is.
    * @param password - encryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @returns the ciphertext bytes
-   * @throws CryptoError on invalid input, weak password, or an engine failure
+   * @throws CryptoError on invalid input, weak password, or an engine failure.
+   *   An array whose memory was transferred away, or that no longer fits its
+   *   resized buffer, gives `INVALID_DATA`, before any key derivation
    * @throws CryptoError `INVALID_INPUT` / `DATA_TOO_LARGE_FOR_GCM` if
    *   `data.length` exceeds `MAX_GCM_PLAINTEXT_BYTES` (NIST SP 800-38D
    *   section 5.2.1.1). Checked before any key derivation; no opt-out.
@@ -1934,8 +2252,13 @@ export abstract class CryptoCore {
       );
     }
 
+    let plaintext: Uint8Array | null = null;
     let key: Uint8Array | null = null;
     try {
+      // `deriveKeyBytes` checks this too, but a refused password needs no copy.
+      assertNormalizable(finalPassword, 'Password');
+      plaintext = takePlaintext(data);
+
       // Generate salt and IV.
       const salt = this.engine.randomBytes(this.saltLength);
       const iv = this.engine.randomBytes(this.ivLength);
@@ -1948,7 +2271,13 @@ export abstract class CryptoCore {
           KDF_ID_ARGON2ID,
           FORMAT_VERSION_COMMITTED
         );
-        const sealed = await this.sealCommitted(key, header, salt, iv, data);
+        const sealed = await this.sealCommitted(
+          key,
+          header,
+          salt,
+          iv,
+          plaintext
+        );
         this.secureClear(key);
         return sealed;
       }
@@ -1964,16 +2293,14 @@ export abstract class CryptoCore {
       const { ciphertext, tag } = await this.engine.aeadEncrypt(
         key,
         iv,
-        data,
+        plaintext,
         this.aadForV1(header)
       );
 
       // Combine: header + salt + iv + tag + ciphertext (TEXT layout).
       const combined = concatBytes(header, salt, iv, tag, ciphertext);
 
-      // Scrub the derived key now that the ciphertext is assembled. `data`
-      // (the caller's plaintext) is deliberately NOT scrubbed — the caller
-      // owns that buffer.
+      // Scrub the derived key now that the ciphertext is assembled.
       this.secureClear(key);
 
       return combined;
@@ -1990,6 +2317,11 @@ export abstract class CryptoCore {
         'ENCRYPTION_FAILED',
         { cause: error }
       );
+    } finally {
+      // Our copy only: `data` belongs to the caller.
+      if (plaintext !== null) {
+        this.secureClear(plaintext);
+      }
     }
   }
 
@@ -2003,7 +2335,14 @@ export abstract class CryptoCore {
    * commitment before anything is decrypted. With `requireKeyCommitment`, only v3
    * is accepted.
    *
-   * @param data - the ciphertext bytes. NOT mutated or scrubbed.
+   * @param data - the ciphertext bytes. NOT mutated or scrubbed. Unlike the
+   *   plaintext of {@link encryptBytes} they are not copied, and they are read
+   *   again after the key derivation, so leave them alone until the promise has
+   *   settled. A change in the meantime can make the call fail. If a whole other
+   *   ciphertext is written there during the key derivation, it does fail: the key
+   *   belongs to the first one. In the browser they must not lie in a
+   *   `SharedArrayBuffer` or a resizable `ArrayBuffer`: Web Crypto refuses both
+   *   (`DECRYPTION_FAILED`).
    * @param password - decryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
@@ -2241,7 +2580,8 @@ export abstract class CryptoCore {
    * as `TEXT_ENCRYPTION_FAILED` (defence in depth — {@link encryptBytes}
    * already maps engine failures to `CryptoError`).
    *
-   * @param text - text to encrypt
+   * @param text - text to encrypt. A lone surrogate in it, for example from an
+   *   emoji that was cut in half, has no UTF-8 form and comes back as U+FFFD
    * @param password - encryption password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
@@ -2533,16 +2873,21 @@ export abstract class CryptoCore {
    * Use this method as defence in depth, not as a guarantee that secret
    * material has been forensically scrubbed from the process.
    *
-   * The parameter is widened from `Buffer` to `Uint8Array` (backward
-   * compatible — every `Buffer` IS a `Uint8Array`) and the guard is
-   * `instanceof Uint8Array` (NOT `Buffer.isBuffer`) so a plain `Uint8Array`
-   * — e.g. browser key material — is actually scrubbed rather than silently
-   * skipped.
+   * Every `Uint8Array` is cleared: a `Buffer`, a plain one, and one that was
+   * made in another realm (an iframe, a `vm` context), for which `instanceof` is
+   * false. Anything else is ignored, a `Proxy` of an array included. So is an
+   * array that cannot reach its data any more, because its memory was transferred
+   * to another owner or its buffer was made smaller: clear the data there.
    *
    * @param buffer - byte array to clear
    */
   public secureClear(buffer: Uint8Array): void {
-    if (buffer && buffer instanceof Uint8Array) {
+    // An array that cannot reach its data any more has the length 0, and `fill`
+    // throws for it. The built-in getter again: `length` can be overridden.
+    if (
+      isUint8Array(buffer) &&
+      Reflect.get(TYPED_ARRAY_PROTOTYPE, 'length', buffer) !== 0
+    ) {
       buffer.fill(0);
     }
   }
@@ -2584,12 +2929,36 @@ export abstract class CryptoCore {
   }
 
   /**
+   * Turn a password into the string a key is derived from. The only gate in
+   * front of a key derivation, and the only place that normalises a password:
+   * every method that derives a key calls this first.
+   *
+   * Unicode NFC gives passwords that look the same the same key, however the
+   * input method composed them: a precomposed `é` (U+00E9), or `e` with a
+   * combining acute accent. It is the form most input methods produce and the
+   * W3C recommends for text. Two kinds of password are refused before that, on
+   * decryption too: see {@link assertNormalizable}. `encryptBytes` and
+   * `encryptContainer` make that check on the password as it was given before they
+   * copy the data, so an override cannot make them accept one that is refused.
+   *
+   * @param password - a non-empty string, see {@link resolvePassword}
+   * @returns the password in NFC
+   * @throws CryptoError `INVALID_INPUT` / `PASSWORD_NOT_WELL_FORMED` if it
+   *   contains a lone surrogate, or `PASSWORD_TOO_MANY_COMBINING_MARKS` if it has
+   *   more than 128 combining marks or letters that join the one before them in a
+   *   row. The message never contains it.
+   */
+  protected normalizePassword(password: string): string {
+    assertNormalizable(password, 'Password');
+    return password.normalize('NFC');
+  }
+
+  /**
    * Validate password strength.
    *
    * A password is accepted if EITHER:
    *
-   *  - it is at least 20 characters long (NIST SP 800-63B passphrase
-   *    style — length alone provides sufficient entropy), OR
+   *  - it is at least 20 characters long, whatever it is made of, OR
    *  - it is at least 8 characters long AND contains at least one
    *    uppercase letter, one lowercase letter, one digit, and one
    *    non-alphanumeric character (any character outside `[A-Za-z0-9]`).
@@ -2597,6 +2966,13 @@ export abstract class CryptoCore {
    * Implementation delegates to the module-level {@link isValidPassword}
    * helper so the constructor can validate `defaultPassphrase` before
    * `this` is fully initialised.
+   *
+   * `true` does not say that the password is hard to guess: `Password1!` meets the
+   * second rule. No method refuses a password because it is commonly used or
+   * compromised; NIST SP 800-63B requires a comparison with a list of such
+   * passwords. It is not an answer about the form either: a password with a lone
+   * surrogate, or with more than 128 combining marks or letters that join the one
+   * before them in a row, is refused when a key is derived.
    *
    * @param password - Password to validate
    * @returns True if password meets either acceptance rule
@@ -2695,6 +3071,8 @@ export abstract class CryptoCore {
     }
     const bytes = utf8Encode(value);
     if (bytes.length > MAX_META_STRING_BYTES) {
+      // The caller of this method never gets to see them.
+      this.secureClear(bytes);
       throw new CryptoError(
         `Container metadata ${field} is too large ` +
           `(max ${MAX_META_STRING_BYTES} UTF-8 bytes, got ${bytes.length})`,
@@ -2717,8 +3095,10 @@ export abstract class CryptoCore {
    *     data-encryption-key (DEK); the DEK encrypts the metadata and payload.
    *  2. **Confidential metadata.** The optional `filename`/`mime` (plus the
    *     derived `size` and the plaintext SHA-256) are packed into a metadata
-   *     block that is itself encrypted under the DEK — none of it appears in
-   *     cleartext anywhere in the output bytes.
+   *     block that is itself encrypted under the DEK, so their contents do not
+   *     appear in cleartext anywhere in the output bytes. Two lengths are visible
+   *     without the password: the exact size of the payload, and the length of
+   *     `filename` and `mime` taken together.
    *  3. **End-to-end integrity.** The SHA-256 of the plaintext is embedded and
    *     re-verified on decrypt ({@link decryptContainer} throws
    *     `CONTAINER_INTEGRITY_FAILED` on mismatch), on top of the per-segment
@@ -2728,21 +3108,28 @@ export abstract class CryptoCore {
    * segments (DEK-wrap, metadata, payload), so tampering with the version, KDF
    * parameters, or any reserved byte flips every tag. The container is an
    * in-memory format (no streaming): in Node,
-   * `writeFileSync(out, await cm.encryptContainer(readFileSync(inp), pw, meta))`;
+   * `writeFileSync(out, await cm.encryptContainer(readFileSync(inp), password, meta))`;
    * in the browser, wrap the result in a `Blob`.
    *
    * @param data - plaintext bytes to seal (the empty array is accepted; the
-   *   caller's buffer is not mutated or scrubbed)
+   *   caller's buffer is not mutated or scrubbed). Copied before this method
+   *   returns its promise, as in {@link encryptBytes}
    * @param password - password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
-   * @param meta - optional `{ filename?, mime? }`; stored confidentially
+   * @param meta - optional `{ filename?, mime? }`; stored confidentially. A lone
+   *   surrogate in either comes back as U+FFFD, as in {@link encryptText}
    * @returns the v2 container bytes
-   * @throws CryptoError on invalid input (`INVALID_DATA`), a missing/weak
-   *   password (`INVALID_PASSWORD` / `WEAK_PASSWORD`), invalid metadata types
+   * @throws CryptoError on invalid input (`INVALID_DATA`, also for an array
+   *   whose memory is gone, as in {@link encryptBytes}), a missing/weak
+   *   password (`INVALID_PASSWORD` / `WEAK_PASSWORD`), one that is refused before
+   *   it is normalised (`PASSWORD_NOT_WELL_FORMED` /
+   *   `PASSWORD_TOO_MANY_COMBINING_MARKS`), invalid metadata types
    *   (`INVALID_CONTAINER_META`), oversized metadata/payload
    *   (`CONTAINER_METADATA_TOO_LARGE` / `CONTAINER_DATA_TOO_LARGE`), or an
-   *   engine failure (`CONTAINER_ENCRYPTION_FAILED`).
+   *   engine failure (`CONTAINER_ENCRYPTION_FAILED`). In Node that includes a
+   *   payload of more than `2 ** 31 - 2` bytes, the most Node passes to a cipher
+   *   in one call.
    */
   public async encryptContainer(
     data: Uint8Array,
@@ -2765,6 +3152,13 @@ export abstract class CryptoCore {
         'WEAK_PASSWORD'
       );
     }
+
+    // Read before the size is checked: a getter runs the caller's code, which could
+    // make the array larger. No getter of the metadata runs from here to the copy.
+    const metaInput = meta ?? {};
+    const filename = readOption(metaInput, 'filename');
+    const mime = readOption(metaInput, 'mime');
+
     // No separate AES-GCM size guard is needed here: the container's own
     // MAX_CONTAINER_DATA_SIZE (0xffffffff, 4 GiB — the width of the u32 size
     // field in the metadata block) sits far below the NIST SP 800-38D
@@ -2778,22 +3172,22 @@ export abstract class CryptoCore {
       );
     }
 
-    // Validate + encode the optional metadata strings up front (before any
-    // key derivation), so bad metadata fails fast.
-    const metaInput = meta ?? {};
-    const filenameBytes = this.encodeContainerMetaField(
-      readOption(metaInput, 'filename'),
-      'filename'
-    );
-    const mimeBytes = this.encodeContainerMetaField(
-      readOption(metaInput, 'mime'),
-      'mime'
-    );
-
+    let filenameBytes: Uint8Array | undefined;
+    let mimeBytes: Uint8Array | undefined;
+    let plaintext: Uint8Array | null = null;
     let kek: Uint8Array | null = null;
     let dek: Uint8Array | null = null;
     let metaPlain: Uint8Array | null = null;
     try {
+      // Validate + encode the optional metadata strings up front (before any
+      // key derivation), so bad metadata fails fast.
+      filenameBytes = this.encodeContainerMetaField(filename, 'filename');
+      mimeBytes = this.encodeContainerMetaField(mime, 'mime');
+
+      // `deriveKeyBytes` checks this too, but a refused password needs no copy.
+      assertNormalizable(finalPassword, 'Password');
+      plaintext = takePlaintext(data);
+
       const salt = this.engine.randomBytes(CONTAINER_SALT_LENGTH);
       // KEK from the password (Argon2id, instance params).
       kek = await this.deriveKeyBytes(finalPassword, salt);
@@ -2821,9 +3215,9 @@ export abstract class CryptoCore {
 
       // 2) Encrypt the metadata block (filename/mime/size + plaintext SHA-256)
       //    under the DEK. Everything here is confidential.
-      const sha256 = await this.engine.sha256(data);
+      const sha256 = await this.engine.sha256(plaintext);
       metaPlain = serializeV2Meta({
-        size: data.length,
+        size: plaintext.length,
         sha256,
         filename: filenameBytes,
         mime: mimeBytes,
@@ -2843,7 +3237,12 @@ export abstract class CryptoCore {
 
       // 3) Encrypt the payload under the DEK.
       const dataIv = this.engine.randomBytes(CONTAINER_IV_LENGTH);
-      const encData = await this.engine.aeadEncrypt(dek, dataIv, data, aad);
+      const encData = await this.engine.aeadEncrypt(
+        dek,
+        dataIv,
+        plaintext,
+        aad
+      );
 
       const container = concatBytes(
         header,
@@ -2860,8 +3259,7 @@ export abstract class CryptoCore {
         encData.tag
       );
 
-      // Scrub the secret key material and the cleartext metadata block. The
-      // caller's `data` is left untouched (caller owns it).
+      // Scrub the secret key material and the cleartext metadata block.
       this.secureClear(kek);
       this.secureClear(dek);
       this.secureClear(metaPlain);
@@ -2886,6 +3284,10 @@ export abstract class CryptoCore {
         { cause: error }
       );
     } finally {
+      // Our copy only: `data` belongs to the caller.
+      if (plaintext !== null) {
+        this.secureClear(plaintext);
+      }
       // The encoded copies of the caller's metadata strings.
       if (filenameBytes !== undefined) {
         this.secureClear(filenameBytes);
@@ -2918,18 +3320,19 @@ export abstract class CryptoCore {
    * (`CONTAINER_INTEGRITY_FAILED`). Both codes appear only after the password
    * has unlocked the container.
    *
-   * Version isolation: a v0/v1 blob (no "HPCR" magic, or a version byte other
-   * than 0x02) is rejected by the pure header parse before any key derivation
-   * runs, so `decryptContainer` never accepts a non-container.
+   * Version isolation: a v0, v1 or v3 blob (no "HPCR" magic, or a version byte
+   * other than 0x02) is rejected by the pure header parse before any key
+   * derivation runs, so `decryptContainer` never accepts a non-container.
    *
-   * @param container - the v2 container bytes
+   * @param container - the v2 container bytes. Not copied and read again after
+   *   the key derivation, as in {@link decryptBytes}
    * @param password - password; omit it or pass `undefined` to use
    *   the configured default passphrase (`''`, `null` and non-strings are
    *   refused with `INVALID_PASSWORD`)
    * @returns `{ data, meta }` — the plaintext bytes and their
    *   `{ filename?, mime?, size }` metadata. Whoever sealed the container chose
-   *   `filename` and `mime`; they are returned unchanged, so do not use them in a
-   *   path as they are (see {@link ContainerMetadata})
+   *   `filename` and `mime`; they are returned as they were sealed, so do not use
+   *   them in a path as they are (see {@link ContainerMetadata})
    * @throws CryptoError on a non-container / foreign-version input (see
    *   {@link parseV2Container}), a wrong password or changed encrypted data
    *   (`DECRYPTION_FAILED`), a malformed metadata block
@@ -2951,8 +3354,8 @@ export abstract class CryptoCore {
     const finalPassword = this.resolvePassword(password);
 
     // Pure, DoS-bounded structural parse. Throws a typed CryptoError (and
-    // rejects any v0/v1 blob) BEFORE any Argon2id work — so a malformed or
-    // foreign-version input can never trigger a KDF computation.
+    // rejects any v0, v1 or v3 blob) BEFORE any Argon2id work — so a malformed
+    // or foreign-version input can never trigger a KDF computation.
     const parsed = parseV2Container(container);
 
     // Refuse a container header demanding more KDF work than this manager

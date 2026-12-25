@@ -77,7 +77,7 @@ const LOW_COST = { memoryCost: 2 ** 14, timeCost: 1, parallelism: 1 } as const;
 /** Test-only low PBKDF2 iteration count, so the sync path stays fast. */
 const LOW_PBKDF2_ITERATIONS = 1000;
 
-/** 28 characters — accepted by the NIST passphrase rule (>= 20 chars). */
+/** 28 characters — accepted by the passphrase rule (>= 20 chars). */
 const PASSWORD = 'correct horse battery staple';
 
 /** v1 TEXT wire layout `[header:22][salt:32][iv:12][tag:16][ciphertext]`. */

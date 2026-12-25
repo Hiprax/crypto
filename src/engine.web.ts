@@ -162,30 +162,62 @@ function webRandomBytes(length: number): Uint8Array {
 }
 
 /**
+ * Settles when the derivation that was asked for last has ended, and always with
+ * `undefined`, so that it keeps no key.
+ */
+let hashWasmQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Run `derive` when all derivations asked for before have ended, whether they
+ * succeeded or failed. The caller gets the result, or the error, of its own.
+ *
+ * Without the queue, all derivations that were started together held their full
+ * memory at the same time. The Node engine has the same queue for `hash-wasm`; its
+ * comment (`queueHashWasm` in `engine.node.ts`) has the measurements. In Chromium
+ * the memory of a finished derivation is freed by the garbage collector, sometimes
+ * only after a few more: 24 of 128 MiB took 1.7 GiB one after another, and 3.1 GiB
+ * together.
+ */
+function queueHashWasm(derive: () => Promise<Uint8Array>): Promise<Uint8Array> {
+  const result = hashWasmQueue.then(derive);
+  hashWasmQueue = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
+
+/**
  * {@link CryptoEngine.deriveArgon2id} — derive a raw Argon2id key via the
- * lazily-loaded `hash-wasm`. The caller has already NFC-normalised `password`
- * (engine contract), so this hashes the exact string it is given. `hash-wasm`
- * reads a `Uint8Array` salt respecting its `byteOffset`, so a subarray view
- * (as the core passes on decrypt) derives the same key as a compacted copy.
+ * lazily-loaded `hash-wasm`, one at a time (see {@link queueHashWasm}). The
+ * caller has already NFC-normalised `password` (engine contract), so this hashes
+ * the exact string it is given.
+ *
+ * The salt is copied before anything is awaited. When decrypting it is a view of
+ * the caller's ciphertext, and the caller's code runs while the module loads and
+ * while the call waits for its turn.
  */
 async function webDeriveArgon2id(
   password: string,
   salt: Uint8Array,
   params: Argon2DeriveParams
 ): Promise<Uint8Array> {
+  const ownSalt = new Uint8Array(salt);
   const argon2id = await loadArgon2id();
-  return argon2id({
-    password,
-    salt,
-    iterations: params.timeCost,
-    parallelism: params.parallelism,
-    memorySize: params.memoryCost,
-    hashLength: params.hashLength,
-    outputType: 'binary',
-    // Stated as absent so that `hash-wasm` cannot pick it up from a polluted
-    // `Object.prototype` and silently derive a different key.
-    secret: undefined,
-  });
+  return queueHashWasm(() =>
+    argon2id({
+      password,
+      salt: ownSalt,
+      iterations: params.timeCost,
+      parallelism: params.parallelism,
+      memorySize: params.memoryCost,
+      hashLength: params.hashLength,
+      outputType: 'binary',
+      // Stated as absent so that `hash-wasm` cannot pick it up from a polluted
+      // `Object.prototype` and silently derive a different key.
+      secret: undefined,
+    })
+  );
 }
 
 /**
@@ -261,11 +293,14 @@ function importHmacKey(
  *
  * The engine contract hands us `Uint8Array` (`Uint8Array<ArrayBufferLike>`,
  * which also admits a `SharedArrayBuffer` backing), but `subtle`'s typed
- * parameters exclude `SharedArrayBuffer`. Every buffer reaching this engine
- * originates from the pure codec / format layer or the core's `randomBytes`
- * and is backed by a plain `ArrayBuffer`, never a `SharedArrayBuffer`, so the
- * narrowing is sound. This is a purely compile-time adjustment for the TS 5.7+
- * generic TypedArray types — it emits nothing and copies nothing.
+ * parameters exclude `SharedArrayBuffer`. When encrypting, every buffer that
+ * reaches this engine is backed by a plain `ArrayBuffer`: the core copies the
+ * caller's plaintext and makes the rest itself. When decrypting, some of them,
+ * such as the IV, are views of the caller's ciphertext. If that lies in a
+ * `SharedArrayBuffer` or a resizable `ArrayBuffer`, Web Crypto refuses it with a
+ * `TypeError`, which the core reports as `DECRYPTION_FAILED`.
+ * This is a purely compile-time adjustment for the TS 5.7+ generic TypedArray
+ * types — it emits nothing and copies nothing.
  */
 function asBufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   return bytes as Uint8Array<ArrayBuffer>;

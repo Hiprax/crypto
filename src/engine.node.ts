@@ -8,15 +8,22 @@
  *     (Node >= 24.7.0) → pure-WASM `hash-wasm`. Relocated here from
  *     `crypto-manager.ts` so the shared core can reach it through the engine
  *     abstraction. `crypto-manager.ts` still imports {@link loadArgon2}
- *     directly for its existing `deriveKey` method (kept byte-identical) and
+ *     directly for its `deriveKey` method and
  *     re-exports the two `__…ForTesting` hooks plus
  *     {@link Argon2Provider}/{@link Argon2Hasher} so existing test imports from
  *     `./crypto-manager` continue to resolve unchanged.
  *  2. **`nodeEngine`** — the concrete {@link CryptoEngine} backed by
  *     `node:crypto` (AES-256-GCM, SHA-256, HMAC, CSPRNG) and the Argon2id loader.
  *  3. **The AES-256-GCM helpers** — {@link createGcmCipher},
- *     {@link createGcmDecipher} and {@link openGcm}, which `crypto-manager.ts`
- *     uses too.
+ *     {@link createGcmDecipher}, {@link sealGcm} and {@link openGcm}, which
+ *     `crypto-manager.ts` uses too, as it does {@link withPasswordBytes}.
+ *
+ * **Never return a value, or leave a key, a password or a plaintext, in memory
+ * from `Buffer.from` (of an array or a string), `Buffer.concat` or
+ * `Buffer.allocUnsafe`.** Node cuts small results of these out of one block that
+ * all code in the process shares. Whoever holds any Buffer from that block can
+ * read the rest through `.buffer`, and `structuredClone` or `postMessage` of it
+ * sends the whole block along. `Buffer.alloc` and `new Uint8Array` do not use it.
  *
  * The `argon2`/`hash-wasm` imports stay lazy (dynamic `import()` inside the
  * loader functions) so constructing a manager or using only the sync PBKDF2
@@ -32,6 +39,9 @@ import type {
   CipherGCMTypes,
   DecipherGCM,
 } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { isPromise } from 'node:util/types';
+import { utf8Encode } from './codec.js';
 import { CryptoError, CryptoErrorType } from './types.js';
 import type { CryptoEngine } from './engine.js';
 
@@ -216,16 +226,16 @@ type Argon2LoadAttempt = { readonly hasher: Promise<Argon2Hasher> };
  *   1. Concurrent first-callers should share one `await import('argon2')`
  *      — without coalescing, N parallel `encryptText` calls would each
  *      fire their own dynamic import.
- *   2. Transient load failures (e.g. a temporary FS permission glitch on
- *      Windows during a build-tool install) should not permanently
- *      disable async crypto for the lifetime of the process.
+ *   2. A load in which all three providers failed should not disable async
+ *      crypto for the lifetime of the process.
  *
  * Storing the in-flight attempt satisfies (1) — concurrent callers see
  * the same attempt and await its promise. Clearing the slot on rejection
  * (see `loadArgon2` below) satisfies (2) — the next caller after a failure
  * starts a fresh load. On success the attempt stays cached forever, so
  * subsequent callers pay only an `await` of an already-settled promise
- * (no re-import).
+ * (no re-import). A slower provider that answered because the native package
+ * failed is a success too, and stays: {@link loadArgon2} says what that means.
  */
 let argon2ModuleCache: Argon2LoadAttempt | null = null;
 
@@ -299,7 +309,10 @@ export async function __peekArgon2ProviderForTesting(): Promise<Argon2Provider |
  * Unlike the `@internal` `__peekArgon2ProviderForTesting`, this **forces**
  * resolution rather than reporting `null` for an untouched cache, which is what
  * makes it usable as a start-up assertion. It shares the module-level cache, so
- * calling it costs one lazy load for the process and nothing thereafter.
+ * calling it costs one lazy load for the process and nothing thereafter, and its
+ * answer holds until the process ends. A native package that fails to load is tried
+ * again before the next provider is asked, but only for about an eighth of a second
+ * and after one of a few known errors ({@link loadArgon2}).
  *
  * @returns the resolved provider tag: `'native'` (the `argon2` addon),
  *   `'node'` (the runtime's built-in `crypto.argon2`), or `'wasm'`
@@ -312,19 +325,158 @@ export async function getArgon2Provider(): Promise<Argon2Provider> {
   return hasher.provider;
 }
 
+/** `parts` one after another, in memory that nothing else uses. */
+function joinOwned(...parts: Uint8Array[]): Buffer {
+  const joined = Buffer.alloc(
+    parts.reduce((length, part) => length + part.length, 0)
+  );
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  return joined;
+}
+
 /**
  * Copy a derived key out of the buffer a provider returned, then zero that
  * buffer. The callers clear only the copy they are given, so without this the
  * key would stay readable in the provider's own output.
  */
 function takeKey(provided: Uint8Array): Buffer {
-  const key = Buffer.from(provided);
+  const key = joinOwned(provided);
   provided.fill(0);
   return key;
 }
 
 /**
- * Perform the actual dynamic import of the `argon2` native module and
+ * Hand a password to `derive` as its UTF-8 bytes and zero them when `derive` has
+ * returned or thrown or, if it returns a promise, when that has settled.
+ *
+ * Node encodes a password it is given as a string with `Buffer.from`, which
+ * leaves it in the shared block (see the top of this file). The bytes are the
+ * same, so the key is too.
+ *
+ * Only PBKDF2 gets its password this way. The Argon2 adapters below pass the
+ * string on, and each of the three providers then encodes it in the shared block
+ * and leaves it there (README "Memory Security").
+ */
+export function withPasswordBytes<T>(
+  password: string,
+  derive: (bytes: Uint8Array) => T
+): T {
+  const bytes = utf8Encode(password);
+  const clear = (): void => {
+    bytes.fill(0);
+  };
+  let settlesLater = false;
+  try {
+    const result = derive(bytes);
+    if (isPromise(result)) {
+      settlesLater = true;
+      return result.finally(clear) as T;
+    }
+    return result;
+  } finally {
+    if (!settlesLater) {
+      clear();
+    }
+  }
+}
+
+/**
+ * System errors that can pass by themselves: no free file descriptor, a file in
+ * use, an interrupted call, a timeout.
+ */
+const PASSING_LOAD_ERRORS: ReadonlySet<unknown> = new Set([
+  'EMFILE',
+  'ENFILE',
+  'EAGAIN',
+  'EBUSY',
+  'EINTR',
+  'ETIMEDOUT',
+]);
+
+/**
+ * How the message of `node-gyp-build` begins when it has found no binary. It says
+ * the same, without a code, when it could not read the folder, whatever the
+ * reason was.
+ */
+const NO_BUILD_FOUND = 'No native build was found';
+
+/** The waits before the second and before the third try, in milliseconds. */
+const LOAD_RETRY_DELAYS_MS = [25, 100] as const;
+
+/**
+ * Whether loading the native package may succeed a moment after it failed with
+ * `error`. Only own properties count, so a polluted `Object.prototype` cannot
+ * make an error without a code look like a failure that passes.
+ */
+function mayPass(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  const own = (key: 'code' | 'message'): unknown =>
+    Object.hasOwn(error, key)
+      ? (error as Record<string, unknown>)[key]
+      : undefined;
+  const message = own('message');
+  return (
+    PASSING_LOAD_ERRORS.has(own('code')) ||
+    (typeof message === 'string' && message.startsWith(NO_BUILD_FOUND))
+  );
+}
+
+/** The part of the `argon2` package that is used, however it was loaded. */
+type NativePackage = {
+  hash?: Argon2Module['hash'];
+  default?: { hash?: Argon2Module['hash'] };
+};
+
+/**
+ * Load the `argon2` package and, after a failure that {@link mayPass}, try twice
+ * more. {@link importArgon2Hasher} would otherwise fall back to another provider,
+ * which then answers for the life of the process.
+ *
+ * The first error alone decides. While descriptors are short, the next tries fail
+ * with errors that look permanent: when Node cannot open a `package.json`, it
+ * reports the package as missing (Node 22) or that file as invalid (24 and 26).
+ * For the same reason a shortage that strikes there FIRST is not recognised, and
+ * neither is one that strikes when the binary is linked (`ERR_DLOPEN_FAILED`).
+ *
+ * The later tries use `require`: Node keeps an `import()` whose package threw while
+ * it ran, and importing it again gives the same error without running it.
+ * `createRequire` is called inside the `try`: where `import.meta.url` is missing, as
+ * in some bundles, it throws, and that must not replace the first error either.
+ */
+async function loadNativePackage(): Promise<NativePackage> {
+  try {
+    // Dynamic ESM import. argon2 ships as CJS, so the imported namespace's
+    // `default` property is the actual module object (Node's CJS-ESM
+    // interop).
+    return (await import('argon2')) as NativePackage;
+  } catch (firstError) {
+    if (mayPass(firstError)) {
+      for (const delay of LOAD_RETRY_DELAYS_MS) {
+        await new Promise(resolve => globalThis.setTimeout(resolve, delay));
+        try {
+          const required = createRequire(import.meta.url)('argon2') as {
+            hash?: Argon2Module['hash'];
+          };
+          // The shape `import()` gives, with `default` as an own property: the
+          // module object itself would inherit one from a polluted prototype.
+          return { default: required };
+        } catch {
+          // Try again, or report the first error.
+        }
+      }
+    }
+    throw firstError;
+  }
+}
+
+/**
+ * Load the `argon2` native module ({@link loadNativePackage}) and
  * normalise the CJS/ESM interop, then adapt the result to the unified
  * {@link Argon2Hasher} interface.
  *
@@ -334,14 +486,9 @@ function takeKey(provided: Uint8Array): Buffer {
  * whether the WASM fallback also fails).
  */
 async function importNativeArgon2(): Promise<Argon2Hasher> {
-  // Dynamic ESM import. argon2 ships as CJS, so the imported namespace's
-  // `default` property is the actual module object (Node's CJS-ESM
-  // interop). Fall back to the namespace itself in case a future argon2
-  // release ships native ESM.
-  const mod = (await import('argon2')) as {
-    hash?: Argon2Module['hash'];
-    default?: { hash?: Argon2Module['hash'] };
-  };
+  // The API is on `default`. Fall back to the namespace itself in case a future
+  // argon2 release ships native ESM.
+  const mod = await loadNativePackage();
   // `.default` FIRST — that is the shape the real, CJS-published package has,
   // so the happy path is byte-for-byte what it always was. But select it only
   // when its `hash` is genuinely CALLABLE: a truthiness test alone accepts a
@@ -460,6 +607,38 @@ function importNodeBuiltinArgon2(): Argon2Hasher {
 }
 
 /**
+ * Settles when the `hash-wasm` derivation that was asked for last has ended, and
+ * always with `undefined`, so that it keeps no key. It belongs to the module and
+ * not to the adapter, because a provider that is loaded anew gets a new adapter.
+ */
+let hashWasmQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Run `derive` when all `hash-wasm` derivations asked for before have ended,
+ * whether they succeeded or failed. The caller gets the result, or the error, of
+ * its own.
+ *
+ * Each derivation allocates its full memory cost before it computes, so without
+ * the queue all that were started together held theirs at the same time: twelve
+ * at 512 MiB, the most the default decrypt limits accept, took 6.1 GiB. One after
+ * another they take 0.6 GiB on Node 22 and 24. On Node 26 they still take 6.1 GiB:
+ * V8 does not count the memory of a finished derivation there, and keeps it until
+ * some garbage collection. `hash-wasm` has no way to release it sooner.
+ *
+ * Only the number of derivations at work is limited, not the number that wait.
+ * The other two providers need no queue: they run on the thread pool of libuv,
+ * which has four threads by default. `engine.web.ts` has a queue of its own.
+ */
+function queueHashWasm(derive: () => Promise<Buffer>): Promise<Buffer> {
+  const result = hashWasmQueue.then(derive);
+  hashWasmQueue = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
+
+/**
  * Perform the actual dynamic import of the `hash-wasm` module and adapt it
  * to the unified {@link Argon2Hasher} interface.
  *
@@ -467,7 +646,8 @@ function importNodeBuiltinArgon2(): Argon2Hasher {
  * what the native argon2 package calls `timeCost`, and `memorySize` for
  * what native calls `memoryCost`. Output type `'binary'` returns a raw
  * `Uint8Array` of `hashLength` bytes (no encoded prefix), which we wrap in
- * a Buffer to match the native-provider return type.
+ * a Buffer to match the native-provider return type. The hasher works on one
+ * derivation at a time, see {@link queueHashWasm}.
  *
  * Returns a hasher tagged `provider: 'wasm'`; rejects with a raw `Error`
  * on import failure OR on a module that loads but exposes no callable
@@ -499,19 +679,20 @@ async function importHashWasmArgon2(): Promise<Argon2Hasher> {
   }
   return {
     provider: 'wasm',
-    hash: async (password, options): Promise<Buffer> => {
-      const out = await resolved.argon2id({
-        password,
-        salt: options.salt,
-        iterations: options.timeCost,
-        parallelism: options.parallelism,
-        memorySize: options.memoryCost,
-        hashLength: options.hashLength,
-        outputType: 'binary',
-        ...NO_OPTIONAL_INPUTS,
-      });
-      return takeKey(out);
-    },
+    hash: (password, options): Promise<Buffer> =>
+      queueHashWasm(async () => {
+        const out = await resolved.argon2id({
+          password,
+          salt: options.salt,
+          iterations: options.timeCost,
+          parallelism: options.parallelism,
+          memorySize: options.memoryCost,
+          hashLength: options.hashLength,
+          outputType: 'binary',
+          ...NO_OPTIONAL_INPUTS,
+        });
+        return takeKey(out);
+      }),
   };
 }
 
@@ -627,8 +808,7 @@ async function importArgon2Hasher(): Promise<Argon2Hasher> {
 /**
  * Lazily load an Argon2id hasher (native preferred, then Node's built-in
  * `crypto.argon2`, then the hash-wasm fallback) using an in-flight-promise
- * pattern that coalesces concurrent first-callers and lets transient failures
- * recover on the next call.
+ * pattern that coalesces concurrent first-callers and keeps no failed load.
  *
  * Behaviour:
  *
@@ -641,10 +821,22 @@ async function importArgon2Hasher(): Promise<Argon2Hasher> {
  *     cache, await its promise, and either all resolve to the same module
  *     or all reject with the same error. No duplicate `await import`.
  *   - Caller after a previous failure: cache is `null`, so this call
- *     behaves exactly like a first-time call. Transient failures (e.g.
- *     temporary FS permission errors during a parallel build-tool install)
- *     can recover on the next attempt rather than being stuck for the
- *     process lifetime.
+ *     behaves like a first-time call.
+ *
+ * What a passing failure costs depends on how long it lasts:
+ *
+ *   - The native package fails for up to about an eighth of a second, with an
+ *     error that {@link loadNativePackage} recognises: the same load tries it
+ *     again and gets it.
+ *   - It fails for longer, or with another error, and a later provider loads:
+ *     that provider answers until the process is restarted. A service that cares
+ *     asks {@link getArgon2Provider} at start-up.
+ *   - All three fail: nothing is kept, and every call loads again. If the native
+ *     error is a recognised one, every call also waits for its two later tries,
+ *     125 ms. A package that was missing or unreadable is found once it is there.
+ *     One that threw while it ran is not run again by `import()`; the native
+ *     package still comes back through the later tries if its error is a
+ *     recognised one, `hash-wasm` does not.
  *
  * The cache-clear step uses a "compare-and-swap" pattern: only clear if
  * the slot still holds *our* attempt. This function fills the slot only
@@ -712,19 +904,23 @@ function nodeRandomBytes(length: number): Uint8Array {
  * NFC-normalised `password` (engine contract), so this hashes the exact string
  * it is given. All three providers produce exactly `hashLength` bytes for these
  * parameters.
+ *
+ * The salt is copied before anything is awaited. When decrypting it is a view of
+ * the caller's ciphertext, and the caller's code runs while the provider loads.
  */
 async function nodeDeriveArgon2id(
   password: string,
   salt: Uint8Array,
   params: Argon2DeriveParams
 ): Promise<Uint8Array> {
+  const ownSalt = Buffer.from(salt);
   const hasher = await loadArgon2();
   return hasher.hash(password, {
     memoryCost: params.memoryCost,
     timeCost: params.timeCost,
     parallelism: params.parallelism,
     hashLength: params.hashLength,
-    salt: Buffer.from(salt),
+    salt: ownSalt,
   });
 }
 
@@ -765,14 +961,26 @@ export function createGcmDecipher(
 }
 
 /**
+ * Encrypt `plaintext` and return the ciphertext in memory of its own.
+ *
+ * In GCM `final()` returns no bytes, and the `update()` buffer itself, which
+ * shares its memory with nothing, is returned without a copy. Should it ever
+ * return some, the two parts are joined.
+ */
+export function sealGcm(cipher: CipherGCM, plaintext: Uint8Array): Buffer {
+  const body = cipher.update(plaintext);
+  const rest = cipher.final();
+  return rest.length === 0 ? body : joinOwned(body, rest);
+}
+
+/**
  * Decrypt `ciphertext` and verify the tag already set on `decipher`, leaving
  * the plaintext in the returned buffer only.
  *
  * `update()` hands out plaintext before the tag has been checked, so when
- * `final()` rejects it, that buffer is zeroed before the error leaves here. In
- * GCM `final()` returns no bytes, and the `update()` buffer itself is returned
- * without a copy. Should it ever return some, the two parts are joined and then
- * zeroed.
+ * `final()` rejects it, that buffer is zeroed before the error leaves here. As in
+ * {@link sealGcm} it is otherwise returned without a copy, or, should `final()`
+ * ever return bytes, joined with them; then both parts are zeroed.
  */
 export function openGcm(decipher: DecipherGCM, ciphertext: Uint8Array): Buffer {
   const body = decipher.update(ciphertext);
@@ -786,7 +994,7 @@ export function openGcm(decipher: DecipherGCM, ciphertext: Uint8Array): Buffer {
   if (rest.length === 0) {
     return body;
   }
-  const plaintext = Buffer.concat([body, rest]);
+  const plaintext = joinOwned(body, rest);
   body.fill(0);
   rest.fill(0);
   return plaintext;
@@ -804,7 +1012,7 @@ async function nodeAeadEncrypt(
 ): Promise<{ ciphertext: Uint8Array; tag: Uint8Array }> {
   const cipher = createGcmCipher(key, iv);
   cipher.setAAD(aad);
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const ciphertext = sealGcm(cipher, plaintext);
   const tag = cipher.getAuthTag();
   return { ciphertext, tag };
 }

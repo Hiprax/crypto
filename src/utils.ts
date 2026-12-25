@@ -4,6 +4,8 @@ import path from 'node:path';
 import type { ValidationResult, FileInfo, RetryConfig } from './types.js';
 import { CryptoError, CryptoErrorType } from './types.js';
 import { isValidBase64url } from './codec.js';
+import { isNearlyOptionName } from './core.js';
+import { isNeverRetry, isProgressThrow } from './progress-mark.js';
 
 /**
  * Read one option from a caller-supplied object, ignoring a value that exists
@@ -28,6 +30,22 @@ function readOption<T extends object, K extends keyof T>(
 }
 
 /**
+ * Does `source` have `key`, as its own property or from any prototype but
+ * `Object.prototype`? {@link readOption} cannot tell a value of `undefined` from
+ * an option nobody set, and here the difference matters.
+ */
+function hasOption(source: object, key: string): boolean {
+  let holder: object | null = source;
+  while (holder !== null && holder !== Object.prototype) {
+    if (Object.hasOwn(holder, key)) {
+      return true;
+    }
+    holder = Object.getPrototypeOf(holder) as object | null;
+  }
+  return false;
+}
+
+/**
  * A name that Windows gives to a device in every directory, alone or followed by
  * spaces and an extension. `\u00b9`, `\u00b2` and `\u00b3` are the superscript
  * digits, which Windows accepts in place of 1, 2 and 3.
@@ -45,8 +63,35 @@ function isUnsafeWindowsName(name: string): boolean {
   );
 }
 
+/**
+ * `text` with the letters `A` to `Z` in lower case and everything else unchanged.
+ *
+ * Windows ignores the case of other letters too, but by a table that depends on
+ * the file system and is not that of `toLowerCase`. That one turns the Kelvin sign
+ * U+212A into `k`, for example, and so makes two different directories equal.
+ */
+function foldAsciiCase(text: string): string {
+  return text.replace(/[A-Z]+/g, letters => letters.toLowerCase());
+}
+
 /** The longest file name NTFS stores, in UTF-16 units (`string.length`). */
 const MAX_FILENAME_LENGTH = 255;
+
+/**
+ * The longest file name most file systems on Linux store, in bytes of UTF-8. A name
+ * never has more UTF-16 units than bytes, so it fits on Windows and macOS as well.
+ */
+const MAX_FILENAME_BYTES = 255;
+
+/** The start of `text`, at most `limit` bytes of UTF-8, without half a character. */
+function cutToBytes(text: string, limit: number): string {
+  // `encodeInto` stops before the first character that does not fit.
+  const { read } = new TextEncoder().encodeInto(
+    text,
+    new Uint8Array(Math.max(0, limit))
+  );
+  return text.slice(0, read);
+}
 
 /** The start of `text`, at most `limit` UTF-16 units, without half a character. */
 function cutText(text: string, limit: number): string {
@@ -89,7 +134,8 @@ function fitFilename(name: string, limit: number): string {
  * hood, which returns `{ isValid: true }` when the path resolves to a
  * file the current process can open for reading. The check is purely
  * filesystem-level — it does NOT verify file content, MIME type, or
- * format integrity.
+ * format integrity. It accepts a directory as well: if only a regular file will
+ * do, ask `fs.stat` for `isFile()`.
  *
  * **Symlink behaviour:** `fs.access` follows symlinks (it operates on
  * the resolved target, not the link itself — POSIX `access(2)`
@@ -101,13 +147,10 @@ function fitFilename(name: string, limit: number): string {
  * by an untrusted source that turns out to be a symlink to
  * `/etc/shadow` (POSIX) or `C:\Windows\System32\config\SAM` (Windows)
  * will still report valid as long as the calling process has read
- * access to the target. Callers that need to defend against
- * symlink-based privilege escalation must additionally `fs.lstat` the
- * path, reject symlinks (or call `fs.realpath` and re-verify the
- * resolved target against an `allowedRoot`), and treat the resolved
- * path as the canonical input. The same caveat applies to
- * {@link validatePath} — see its JSDoc for the analogous note on
- * syntactic-only path validation.
+ * access to the target. To keep a path inside a directory, resolve it once
+ * with `fs.realpath`, check the result, and open that resolved path, as
+ * {@link validatePath} describes. `fs.lstat` is no substitute: it looks only at
+ * the last part of a path and misses a link in one of the directories before it.
  *
  * @param filePath - Path to the file
  * @returns Promise that resolves to validation result
@@ -146,9 +189,19 @@ export interface ValidatePathOptions {
    * rejected. Comparison is segment-aware so e.g. an `allowedRoot` of
    * `/etc/sec` does NOT match an input of `/etc/secret`.
    *
+   * To ask for no containment, leave the option out. If it is present and not a
+   * non-empty string, every path is refused, `undefined` included: a root taken
+   * from an environment variable that is not set must not switch the check off.
+   * Every path is refused as well if this option is missing and another one has
+   * nearly its name (`allowdRoot`, `ALLOWED_ROOT`).
+   *
+   * On Windows the letters `A` to `Z` match in either case. Any other letter must
+   * have the same case in the path and in the root. Otherwise the path is
+   * refused, even if Windows would open the same directory.
+   *
    * NOTE: This is a syntactic / resolved-string check. It does NOT
    * defend against symlink-based escapes — see the JSDoc on
-   * {@link ValidationResult} for details.
+   * {@link validatePath} for what to do about them.
    */
   allowedRoot?: string;
 }
@@ -182,21 +235,44 @@ export interface ValidatePathOptions {
  *   and catches within-drive cross-traversal that the literal-`..`
  *   check on its own cannot detect (because `path.normalize` collapses
  *   internal `..` cancel-outs to a clean path).
+ * - refuses every path if `options` is anything but an object or `undefined` (an
+ *   array or a function is refused too), or if its `allowedRoot` is present and is
+ *   not a non-empty string. A root that is `undefined`, `null` or `''` counts as
+ *   present, because a caller who names a root wants the check.
+ *   This also applies to `paths.map(validatePath)`, where `map` passes the index
+ *   as `options`: write `paths.map(p => validatePath(p))`.
+ * - refuses every path as well if there is no `allowedRoot` but an own key that is
+ *   nearly that name: in other case, with `-` or `_`, or with one character inserted, removed
+ *   or replaced (`allowdRoot`). Any other unknown key is ignored, and so are two
+ *   mistakes in one name or two swapped letters: then no containment is checked.
  *
  * IMPORTANT: This function does NOT touch the filesystem. It cannot
- * detect or prevent traversal via filesystem **symlinks**. Callers
- * that need symlink-aware containment checks must additionally call
- * `fs.realpath`/`fs.realpathSync` on the resolved path and re-verify
- * the result against their allowed root.
+ * detect or prevent traversal via filesystem **symlinks**. If the path can
+ * contain one, resolve it once with `fs.realpath`, check the result against the
+ * allowed root (resolved in the same way), and open THAT resolved path.
+ *
+ * Never open the original path after such a check. `link/../file` is read as text
+ * here, and also by `fs.realpath` with a callback and `fs.realpathSync`: there it
+ * means `file`. Linux and macOS follow the link first, and `..` then leads to the
+ * directory above its target. So both checks can say "inside" about a path that
+ * opens a file outside. README "Input Validation" has a complete example, also
+ * for a file that does not exist yet.
+ *
+ * It accepts some paths that can surprise:
+ *
+ * - a name that starts with `-`. A command-line program can take it for an option,
+ *   so put `./` or the directory in front of it;
+ * - on Windows, a network path such as `\\server\share\file`, whose use contacts
+ *   that server, and a device path such as `\\.\pipe\name`. An `allowedRoot` that
+ *   is an ordinary directory refuses both.
  *
  * It does not reject invisible or bidirectional Unicode characters either. They
  * do not change which file is opened, only how the path looks. To make a file
  * name out of a string somebody else chose, use {@link sanitizeFilename}.
  *
  * @param filePath - Path to validate
- * @param options - Optional validation options. If omitted the
- *                  function behaves identically to the legacy
- *                  single-argument call.
+ * @param options - Optional validation options. If omitted or `undefined`,
+ *                  or without an `allowedRoot`, no containment is checked.
  * @returns Validation result
  */
 export function validatePath(
@@ -292,13 +368,29 @@ export function validatePath(
     };
   }
 
+  if (options === undefined) {
+    return { isValid: true };
+  }
+  // A caller who passes something here asks for containment. What cannot be read
+  // is refused: read as "no containment", every path would be valid.
+  if (
+    typeof options !== 'object' ||
+    options === null ||
+    Array.isArray(options)
+  ) {
+    return {
+      isValid: false,
+      error: 'options must be an object such as { allowedRoot }',
+    };
+  }
+
   // If an allowedRoot was supplied, enforce resolved-prefix containment.
   // This catches within-drive cross-traversal (e.g. `C:\Users\..\Windows`
   // starting from an `allowedRoot` of `C:\Users`) which the literal-`..`
   // check on its own cannot detect because `path.normalize` collapses
   // internal `..` cancel-outs to a clean path.
-  const root = readOption(options ?? {}, 'allowedRoot');
-  if (root !== undefined) {
+  const root = readOption(options, 'allowedRoot');
+  if (root !== undefined || hasOption(options, 'allowedRoot')) {
     if (typeof root !== 'string' || root.length === 0) {
       return {
         isValid: false,
@@ -334,12 +426,13 @@ export function validatePath(
     const normalizedInput = stripTrailingSep(resolvedInput);
     const normalizedRoot = stripTrailingSep(resolvedRoot);
 
-    // On Windows the filesystem is case-insensitive — compare in a
-    // case-insensitive manner so `C:\Users` matches `c:\users`. On
-    // POSIX, paths are case-sensitive so we keep the comparison as-is.
+    // Windows ignores case, so `C:\Users` has to match `c:\users`. Only the
+    // letters A to Z are treated that way: a root that differs in another letter
+    // is refused, because the two may be different directories. On POSIX every
+    // letter counts as it is.
     const isWin = process.platform === 'win32';
-    const cmpInput = isWin ? normalizedInput.toLowerCase() : normalizedInput;
-    const cmpRoot = isWin ? normalizedRoot.toLowerCase() : normalizedRoot;
+    const cmpInput = isWin ? foldAsciiCase(normalizedInput) : normalizedInput;
+    const cmpRoot = isWin ? foldAsciiCase(normalizedRoot) : normalizedRoot;
 
     // Segment-aware prefix match: resolved input must either be equal
     // to the resolved root, or start with the resolved root followed
@@ -361,6 +454,22 @@ export function validatePath(
         error: 'Path is outside the allowed root',
       };
     }
+    return { isValid: true };
+  }
+
+  // No root was named. A name that is nearly right means that the caller did ask
+  // for one, and nothing else would say that it is not checked. Any other name is
+  // ignored, as in the constructor, and beside a real root a mistake does no harm.
+  const misspelled = Object.keys(options).find(key =>
+    isNearlyOptionName(key, 'allowedRoot')
+  );
+  if (misspelled !== undefined) {
+    return {
+      isValid: false,
+      error:
+        `Unknown option ${JSON.stringify(misspelled)}. Did you mean ` +
+        '"allowedRoot"? Without it no containment would be checked.',
+    };
   }
 
   return { isValid: true };
@@ -407,7 +516,9 @@ export function generateRandomString(length: number = 32): string {
  * The unit ladder caps at TB — values larger than 1024 TB are reported
  * in TB (e.g. `formatFileSize(1024 ** 5) === '1024 TB'`).
  *
- * `formatFileSize(0)` returns `'0 Bytes'` (zero is a legitimate size).
+ * `formatFileSize(0)` returns `'0 Bytes'` (zero is a legitimate size). A fraction
+ * of a byte, for example an average, is in `Bytes` too:
+ * `formatFileSize(0.5) === '0.5 Bytes'`. The amount is rounded to two decimals.
  *
  * Upper bound: any input strictly greater than `Number.MAX_SAFE_INTEGER`
  * (`2 ** 53 - 1`, ≈ 9 PB) throws `FILE_SIZE_TOO_LARGE`. JavaScript
@@ -468,9 +579,10 @@ export function formatFileSize(bytes: number): string {
 
   const k = 1024;
   const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(
-    Math.floor(Math.log(bytes) / Math.log(k)),
-    sizes.length - 1
+  // Below one byte the logarithm is negative, and there is no smaller unit.
+  const i = Math.max(
+    0,
+    Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1)
   );
 
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
@@ -538,7 +650,7 @@ export function isTextFile(filePath: string): boolean {
  *
  * Use it on a name before it becomes part of a path, above all on the `filename`
  * and `mime` that `decryptContainer` returns: whoever sealed the container chose
- * them, and they are returned unchanged. In this order, it:
+ * them, and they are returned as they were sealed. In this order, it:
  *
  * 1. replaces the characters `<>:"/\|?*` and each run of white space with `_`,
  *    then every other control character (`\p{Cc}`) and format character
@@ -615,20 +727,26 @@ export function sanitizeFilename(filename: string): string {
  * extension-based tooling.
  *
  * The constructed basename is also passed through {@link sanitizeFilename}
- * before being re-joined with the directory, so the result is
- * guaranteed to be at most 255 characters. For very long input names
+ * before being re-joined with the directory. It has at most 255 bytes in
+ * UTF-8, because most file systems on Linux count bytes: a name of 80 Chinese
+ * characters already has 240. For very long input names
  * (e.g. `'a'.repeat(300) + '.txt'`) the `name` portion is shortened
- * FIRST so the meaningful tail of the basename —
+ * FIRST, between two characters, so the meaningful tail of the basename —
  * `_${timestamp}_${rand}${suffix}${ext}` — is retained; without that,
  * `sanitizeFilename` would cut the timestamp + random discriminator and
  * break the uniqueness/sortability guarantees. If the suffix and the
- * extension do not fit together, the longer of the two is cut (and the
+ * extension do not fit together, the one with more bytes is cut (and the
  * other as well if it is too long by itself), never the timestamp or the
- * random part. The directory portion is
- * unaffected — only the constructed basename is sanitised, so a
- * legitimate caller-supplied directory path containing characters that
- * `sanitizeFilename` would replace (`/`, `\`, etc.) is preserved
- * verbatim.
+ * random part.
+ *
+ * The directory is not sanitised, so it keeps its separators and every other
+ * character that `sanitizeFilename` would replace. It is not kept verbatim
+ * either: `path.join` puts the result together and normalises it, so
+ * `a/../b/f.txt` gives a path in `b`. If `link` is a symbolic link, the file
+ * `link/../f.txt` can lie in another directory than the backup path then names.
+ * Resolve such a path first, with `realpath` from `node:fs/promises` or with
+ * `fs.realpathSync.native`: `fs.realpathSync`, and `fs.realpath` with a callback,
+ * read `link/..` as text too.
  *
  * @param originalPath - Original file path
  * @param suffix - Suffix to add (default: '.backup')
@@ -648,24 +766,27 @@ export function createBackupPath(
   const rand = crypto.randomBytes(3).toString('hex');
 
   // Shorten here, so that `sanitizeFilename` never has to: it cuts the part
-  // before the extension, which ends in the timestamp and the random part. One
-  // unit stays free for the `_` it puts before a reserved name such as `CON.a`.
-  const limit = MAX_FILENAME_LENGTH - 1;
+  // before the extension, which ends in the timestamp and the random part. All
+  // lengths are bytes. What the sanitizer replaces does not get longer, except by
+  // the `_` before a reserved name such as `CON.a`: one byte stays free for that.
+  const limit = MAX_FILENAME_BYTES - 1;
   const stamp = `_${timestamp}_${rand}`;
   // If the suffix and the extension do not both fit, the longer one is cut. A dot
   // at the end of the suffix would form `..` with the extension.
-  const room = limit - stamp.length;
+  const room = limit - Buffer.byteLength(stamp);
+  const suffixBytes = Buffer.byteLength(suffix);
+  const extBytes = Buffer.byteLength(ext);
   const ending =
-    suffix.length >= ext.length
-      ? dropFinalDots(cutText(suffix, Math.max(0, room - ext.length))) + ext
-      : dropFinalDots(suffix) + cutText(ext, Math.max(0, room - suffix.length));
+    suffixBytes >= extBytes
+      ? dropFinalDots(cutToBytes(suffix, room - extBytes)) + ext
+      : dropFinalDots(suffix) + cutToBytes(ext, room - suffixBytes);
   const tail = `${stamp}${ending}`;
-  const shortenedName = cutText(name, Math.max(0, limit - tail.length));
+  const shortenedName = cutToBytes(name, limit - Buffer.byteLength(tail));
 
   // The outer cut only matters when suffix and ext are each too long. We sanitise the
   // basename ONLY — the directory keeps its original separators
   // (sanitizeFilename would replace `/` and `\` with `_`).
-  const rawBasename = cutText(`${shortenedName}${tail}`, limit);
+  const rawBasename = cutToBytes(`${shortenedName}${tail}`, limit);
   const sanitisedBasename = sanitizeFilename(rawBasename);
 
   return path.join(dir, sanitisedBasename);
@@ -685,6 +806,9 @@ export function isValidBase64(str: string): boolean {
     // Check if it's valid base64
     const decoded = Buffer.from(str, 'base64');
     const reEncoded = decoded.toString('base64');
+    // `str` may be an encoded key, and `Buffer.from` puts a short one into memory
+    // that Node shares between small Buffers.
+    decoded.fill(0);
     return str === reEncoded;
   } catch {
     return false;
@@ -704,8 +828,22 @@ export function isValidBase64Url(str: string): boolean {
   return isValidBase64url(str);
 }
 
+/** Write the UTF-16 code units of `value`, low byte first, into `target`. */
+function writeCodeUnits(value: string, target: Uint8Array): void {
+  for (let i = 0; i < value.length; i++) {
+    const unit = value.charCodeAt(i);
+    target[2 * i] = unit & 0xff;
+    target[2 * i + 1] = unit >>> 8;
+  }
+}
+
 /**
  * Secure string comparison (constant time)
+ *
+ * Compares the strings as they are, one UTF-16 code unit after the other: no
+ * Unicode normalisation, and two different lone surrogates are different. How
+ * long the call takes depends on the lengths, not on where the strings differ.
+ *
  * @param a - First string
  * @param b - Second string
  * @returns True if strings are equal
@@ -715,17 +853,27 @@ export function secureStringCompare(a: string, b: string): boolean {
     return false;
   }
 
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
+  // Arrays of its own, not `Buffer.from`: that writes a short string into memory
+  // which later buffers share, and nothing clears it there.
+  const unitsA = new Uint8Array(2 * a.length);
+  const unitsB = new Uint8Array(2 * b.length);
+  try {
+    writeCodeUnits(a, unitsA);
+    writeCodeUnits(b, unitsB);
 
-  if (bufA.length !== bufB.length) {
-    // Compare against a dummy buffer to avoid timing leaks on length
-    const dummy = Buffer.alloc(bufA.length);
-    crypto.timingSafeEqual(bufA, dummy);
-    return false;
+    if (unitsA.length !== unitsB.length) {
+      // `timingSafeEqual` needs equal lengths. Comparing `a` with zeros instead
+      // keeps the work the same for every string of one length, but the lengths
+      // themselves still show in the time.
+      crypto.timingSafeEqual(unitsA, new Uint8Array(unitsA.length));
+      return false;
+    }
+
+    return crypto.timingSafeEqual(unitsA, unitsB);
+  } finally {
+    unitsA.fill(0);
+    unitsB.fill(0);
   }
-
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 /**
@@ -768,7 +916,13 @@ export function createProgressBar(
 
 /**
  * Sleep for a specified number of milliseconds
- * @param ms - Milliseconds to sleep
+ *
+ * A timer holds at most `2 ** 31 - 1` ms, about 25 days. For a longer time there is
+ * no wait at all: the promise resolves after 1 ms, and Node prints a
+ * `TimeoutOverflowWarning`. Sleep in several steps instead. A negative number and
+ * `NaN` also resolve after 1 ms.
+ *
+ * @param ms - Milliseconds to sleep, from 0 to `2 ** 31 - 1`
  * @returns Promise that resolves after the specified time
  */
 export function sleep(ms: number): Promise<void> {
@@ -798,39 +952,88 @@ const TRANSIENT_ERROR_CODES: ReadonlySet<unknown> = new Set([
 ]);
 
 /**
+ * Codes of the file methods that say a second call would do harm: the output may
+ * be half written, or it is complete and only the temp file is left.
+ */
+const NEVER_RETRY_CODES: ReadonlySet<unknown> = new Set([
+  'OUTPUT_COPY_INCOMPLETE',
+  'TEMP_FILE_NOT_REMOVED',
+]);
+
+/**
+ * A property of something that was thrown, read like an option, so a polluted
+ * `Object.prototype` supplies nothing. `undefined` if there is none, or if it
+ * cannot be read: JavaScript throws any value, also `null`, or an object with a
+ * getter that throws. What goes wrong here must not replace the failure itself.
+ */
+function propertyOf(thrown: unknown, key: string): unknown {
+  try {
+    return readOption(thrown as Record<string, unknown>, key);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Is this a `CryptoError`, of this copy of the package or of any other?
+ *
+ * Two versions in one dependency tree, or two bundles, have a class each, and an
+ * error that crossed a thread, a realm or JSON has none, so `instanceof` alone
+ * would take their errors for unrelated ones. The class of every copy sets the name
+ * `CryptoError` and a code that is a string; that is enough. An error posted from a
+ * worker loses both and cannot be recognised, see "Decrypting PBKDF2-format
+ * ciphertext without blocking" in README.
+ */
+function isCryptoError(thrown: unknown): boolean {
+  try {
+    if (thrown instanceof CryptoError) {
+      return true;
+    }
+  } catch {
+    // An object that cannot be inspected, such as a revoked `Proxy`.
+    return false;
+  }
+  return (
+    propertyOf(thrown, 'name') === 'CryptoError' &&
+    typeof propertyOf(thrown, 'code') === 'string'
+  );
+}
+
+/**
  * Default retry policy used by {@link retryWithBackoff} when the
  * caller does not supply an explicit `shouldRetry` predicate.
  *
- * A `CryptoError` is retried only on evidence that the same call can succeed
- * later: its `cause` is one of the {@link TRANSIENT_ERROR_CODES}, or no Argon2id
- * provider could be loaded (the loader tries again on the next call, and
- * trying is cheap). Every other `CryptoError`, whatever its type, is taken to
- * have a fixed reason. Repeating it repeats the cost, and a wrong password costs
- * a full key derivation each time, which an attacker who controls the input
- * could use.
+ * A `CryptoError` ({@link isCryptoError}) is retried only on evidence that the same
+ * call can succeed later: its `cause` is one of the {@link TRANSIENT_ERROR_CODES},
+ * or no Argon2id provider could be loaded (the loader tries again on the next call,
+ * which costs little: at most about an eighth of a second of waiting). Every other
+ * `CryptoError`, whatever its type, is taken to have a fixed reason. Repeating it
+ * repeats the cost, and a wrong password costs a full key derivation each time,
+ * which an attacker who controls the input could use.
  *
- * An error that is not a `CryptoError` says nothing about its reason, usually
- * comes from the caller's own code, and is retried.
+ * Anything else says nothing about its reason, usually comes from the caller's own
+ * code, and is retried. There are two exceptions. One is a value with one of the
+ * {@link NEVER_RETRY_CODES}: the errors of this copy with these codes are marked as
+ * well (see `progress-mark.ts`), but its marks do not know those of another copy.
+ * The other is what a progress callback threw, and {@link retryWithBackoff} decides
+ * that by the mark.
  *
- * Only the direct cause counts. `cause` and `code` are read like options, so a
- * polluted `Object.prototype` cannot make every failure look transient.
+ * Only the direct cause counts.
  *
- * @param error - The error captured from the most recent attempt
- * @returns `true` if the error should trigger another retry attempt,
+ * @param thrown - What the most recent attempt threw, as it was thrown
+ * @returns `true` if it should trigger another retry attempt,
  *          `false` if `retryWithBackoff` should give up immediately.
  */
-function defaultShouldRetry(error: Error): boolean {
-  if (!(error instanceof CryptoError)) {
+function defaultShouldRetry(thrown: unknown): boolean {
+  const code = propertyOf(thrown, 'code');
+  if (NEVER_RETRY_CODES.has(code)) {
+    return false;
+  }
+  if (!isCryptoError(thrown) || code === 'ARGON2_NOT_AVAILABLE') {
     return true;
   }
-  if (error.code === 'ARGON2_NOT_AVAILABLE') {
-    return true;
-  }
-  const cause = readOption(error, 'cause');
-  return (
-    typeof cause === 'object' &&
-    cause !== null &&
-    TRANSIENT_ERROR_CODES.has(readOption(cause as { code?: unknown }, 'code'))
+  return TRANSIENT_ERROR_CODES.has(
+    propertyOf(propertyOf(thrown, 'cause'), 'code')
   );
 }
 
@@ -898,7 +1101,8 @@ function toError(thrown: unknown): Error {
  * delay grows exponentially with each subsequent failure), but never more
  * than `2 ** 31 - 1`, the longest delay a timer can hold. If every
  * attempt fails, the last captured error is re-thrown. A thrown value that is
- * not an `Error` counts as one: it becomes the `cause` of a new `Error`.
+ * not an `Error` counts as one: it becomes the `cause` of a new `Error` (by
+ * default not after a cancel, see below).
  *
  * Every setting is read and checked once, before the first call; changing
  * `config` while the retries run has no effect.
@@ -907,9 +1111,30 @@ function toError(thrown: unknown): Error {
  * the `CryptoError`s, only those with a `cause` whose `code` is `EAGAIN`,
  * `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT`, and
  * `ARGON2_NOT_AVAILABLE`. Every other one, such as a wrong password, damaged
- * data, a refused setting or a full disk, is re-thrown at once. To decide
- * yourself, pass `config.shouldRetry`; `() => true` retries everything, and then
- * a wrong password costs one key derivation per attempt.
+ * data, a refused setting or a full disk, is re-thrown at once.
+ *
+ * A value counts as a `CryptoError` also if it only looks like one: its `name` is
+ * `CryptoError` and its `code` is a string. That covers the errors of another copy
+ * of this package. It does not cover an error that a worker thread sent with
+ * `postMessage`, which arrives without both: rebuild it as README shows.
+ *
+ * Never repeated by default, whatever the `cause`: `OUTPUT_COPY_INCOMPLETE` and
+ * `TEMP_FILE_NOT_REMOVED`, because the output may already have been written to.
+ *
+ * **A cancelled call is not repeated.** If the progress callback of a file method
+ * cancelled it, the loop ends, and what the file method failed with is re-thrown
+ * as it is (see `ProgressCallback`), also if it is not an `Error`. Repeating the
+ * call would override the cancel and, if that came after a file had been encrypted
+ * in place, encrypt it once more. The value is recognised by identity, and only by
+ * the copy of this package whose file method was cancelled. So the call is repeated
+ * if `fn` puts it into an error of its own, if it uses the file method of another
+ * copy, or if it waits itself for the promise of an async callback and that rejects
+ * with a primitive.
+ *
+ * To decide yourself, pass `config.shouldRetry`, which replaces all of this. It
+ * may return a promise, and an error of its own ends the loop. `() => true`
+ * retries everything, cancelled calls included, and then a wrong password costs
+ * one key derivation per attempt.
  *
  * @param fn - Function to retry. Must return a promise.
  * @param config - Retry configuration. Defaults to
@@ -919,7 +1144,7 @@ function toError(thrown: unknown): Error {
  * @throws `CryptoError(INVALID_INPUT, 'INVALID_RETRY_CONFIG')`, without calling
  *         `fn`, if a setting is missing or invalid.
  * @throws The last captured error if all retries fail or if the error is not
- *         one to retry.
+ *         one to retry, or what `config.shouldRetry` threw or rejected with.
  */
 export async function retryWithBackoff<T>(
   fn: () => Promise<T>,
@@ -931,8 +1156,19 @@ export async function retryWithBackoff<T>(
     try {
       return await fn();
     } catch (thrown) {
+      // The default policy judges the value as it was thrown: `toError` may put it
+      // into a new error, which has neither its mark nor its name and code.
+      const byDefault = shouldRetry === defaultShouldRetry;
+      if (byDefault && (isProgressThrow(thrown) || isNeverRetry(thrown))) {
+        throw thrown;
+      }
       const error = toError(thrown);
-      if (attempt === maxRetries || !shouldRetry(error, attempt)) {
+      if (
+        attempt === maxRetries ||
+        !(byDefault
+          ? defaultShouldRetry(thrown)
+          : await shouldRetry(error, attempt))
+      ) {
         throw error;
       }
       await sleep(Math.min(baseDelay * 2 ** attempt, MAX_TIMER_DELAY_MS));
@@ -968,24 +1204,118 @@ export async function getFileInfo(filePath: string): Promise<FileInfo> {
 }
 
 /**
+ * The highest score of a password that {@link repeatedBlockLength} or
+ * {@link isCommonPassword} recognises.
+ */
+const MAX_WEAK_SCORE = 2;
+
+/** The longest block {@link repeatedBlockLength} looks for, in UTF-16 units. */
+const MAX_REPEATED_BLOCK = 10;
+
+/**
+ * Some of the first passwords anyone tries, in lower case and without what people
+ * put behind them. Each one ends in a letter; {@link isCommonPassword} needs that.
+ */
+const COMMON_PASSWORDS: readonly string[] = [
+  'password',
+  'passw0rd',
+  'qwerty',
+  'qwertyuiop',
+  'letmein',
+  'welcome',
+  'admin',
+  'administrator',
+  'iloveyou',
+  'monkey',
+  'dragon',
+  'sunshine',
+  'princess',
+  'football',
+  'baseball',
+  'master',
+  'shadow',
+  'superman',
+  'batman',
+  'trustno',
+  'login',
+  'secret',
+  'changeme',
+  'starwars',
+  'abc',
+];
+
+/**
+ * The length of the shortest block that gives the whole password when it is
+ * repeated: at least two complete copies, and possibly the start of one more. 0 if
+ * there is none of up to {@link MAX_REPEATED_BLOCK} units.
+ *
+ * A string repeats every `length` units if it starts with what is left of it after
+ * the first `length`. One comparison for each length, so the time grows in
+ * proportion to the password, which may come from a request.
+ */
+function repeatedBlockLength(password: string): number {
+  for (
+    let length = 1;
+    length <= MAX_REPEATED_BLOCK && 2 * length <= password.length;
+    length++
+  ) {
+    if (password.startsWith(password.slice(length))) {
+      return length;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Is this one of the {@link COMMON_PASSWORDS}, in any case and with any digits,
+ * signs and spaces behind its last letter?
+ *
+ * The rest is searched for a letter only behind a word that fits, which is at most
+ * twice (`qwerty` and `qwertyuiop`, for example), so the time grows in proportion
+ * to the password. An expression such as `/\P{L}+$/u` would start again at every
+ * character.
+ */
+function isCommonPassword(password: string): boolean {
+  return COMMON_PASSWORDS.some(
+    common =>
+      password.slice(0, common.length).toLowerCase() === common &&
+      !/\p{L}/u.test(password.slice(common.length))
+  );
+}
+
+/**
  * Validate password strength with detailed feedback.
  *
  * `isValid` is computed from the same two acceptance rules as
- * `isValidPassword` in `crypto-manager.ts` — a password is accepted if
- * EITHER:
+ * `isValidPassword` in `core.ts`: a password is accepted if EITHER:
  *
- *  1. **Passphrase rule (NIST SP 800-63B style):** length ≥ 20, regardless
- *     of character composition.
- *  2. **Composition rule:** length ≥ 8 AND contains at least one uppercase
+ *  1. **Passphrase rule:** length >= 20, regardless of character composition.
+ *  2. **Composition rule:** length >= 8 AND contains at least one uppercase
  *     letter, one lowercase letter, one digit, and one non-alphanumeric
  *     character (`[^A-Za-z0-9]`).
  *
- * `score` (0–5) and `feedback` are **advisory** — they surface stylistic
- * weaknesses such as repeated-character patterns that `isValid` intentionally
- * ignores. A password may have `isValid: true` while still carrying a
- * `feedback` entry (e.g. "Avoid repeated characters") or a score below 5.
- * UI code should gate on `isValid` and use `score` / `feedback` for
- * guidance only.
+ * **Neither rule says that a password is hard to guess.** Twenty times `a` and
+ * `Password1!` meet a rule each. NIST SP 800-63B, which asks for length instead of
+ * composition rules, also requires a comparison with a list of commonly used,
+ * expected and compromised passwords. This library does not do that for you: check
+ * a password that a person chose against such a list yourself.
+ *
+ * `score` (0-5) and `feedback` are **advisory**: they show weaknesses that
+ * `isValid` ignores on purpose, so a password can have `isValid: true` and still a
+ * `feedback` entry (e.g. "Avoid repeated characters") or a score below 5. Decide
+ * with `isValid`, and use `score` and `feedback` for guidance only.
+ *
+ * The score is at most 2, with an entry in `feedback`, for a password of any length
+ * that is
+ *
+ *  - one block of 1 to 10 UTF-16 units, repeated: at least two complete copies, and
+ *    possibly the start of one more (`abcabcabc`), or
+ *  - one of 25 very common passwords, in any case and with any digits, signs and
+ *    spaces behind its last letter (`Password2025!`).
+ *
+ * Nothing else caps the score: not a sequence such as `abcdefgh`, not a common
+ * password with something in front of it, and none beyond those 25. A score of 5
+ * therefore does not mean that the password is strong.
  *
  * The "special character" check accepts any character outside the
  * alphanumeric class (`[^A-Za-z0-9]`), broader than the previous narrow
@@ -994,7 +1324,7 @@ export async function getFileInfo(filePath: string): Promise<FileInfo> {
  *
  * @param password - Password to validate
  * @returns Object with `isValid` (mirrors `isValidPassword` exactly),
- *          `score` (advisory, 0–5), and `feedback` (advisory strings)
+ *          `score` (advisory, 0-5), and `feedback` (advisory strings)
  */
 export function validatePasswordStrength(password: string): {
   isValid: boolean;
@@ -1012,14 +1342,25 @@ export function validatePasswordStrength(password: string): {
     };
   }
 
-  // NIST SP 800-63B style: a long passphrase is accepted on length alone.
-  // Score 5 (the cap) and emit no negative feedback so callers can
-  // confidently treat the result as valid.
+  const blockLength = repeatedBlockLength(password);
+  const patterns: string[] = [];
+  if (blockLength === 1) {
+    patterns.push('Avoid using the same character repeatedly');
+  } else if (blockLength > 1) {
+    patterns.push('Avoid repeating the same group of characters');
+  }
+  if (isCommonPassword(password)) {
+    patterns.push('Avoid common passwords');
+  }
+  const maxScore = patterns.length === 0 ? 5 : MAX_WEAK_SCORE;
+
+  // The passphrase rule of `isValidPassword`: accepted whatever it is made of, so
+  // there is no advice about character categories, only about the two patterns.
   if (password.length >= 20) {
     return {
       isValid: true,
-      score: 5,
-      feedback: [],
+      score: maxScore,
+      feedback: patterns,
     };
   }
 
@@ -1086,14 +1427,14 @@ export function validatePasswordStrength(password: string): {
     feedback.push('Avoid repeated characters');
   }
 
-  if (/^(.)\1+$/.test(password)) {
+  if (blockLength === 1) {
     score -= 2;
-    feedback.push('Avoid using the same character repeatedly');
   }
+  feedback.push(...patterns);
 
   return {
     isValid,
-    score: Math.max(0, Math.min(5, score)),
+    score: Math.max(0, Math.min(maxScore, score)),
     feedback,
   };
 }
@@ -1108,7 +1449,8 @@ export function generateUUID(): string {
 
 /**
  * Hash a string using SHA-256
- * @param input - String to hash
+ * @param input - String to hash, encoded as UTF-8. A lone surrogate has no UTF-8
+ *   form and is hashed as U+FFFD
  * @returns SHA-256 hash as hex string
  * @throws CryptoError (`INVALID_INPUT` / `INVALID_INPUT`) if `input` is not a string
  */

@@ -1,12 +1,12 @@
 /**
  * Pure, runtime-agnostic byte/string codecs for @hiprax/crypto.
  *
- * This module depends on nothing but `Uint8Array`, `TextEncoder`, and
- * `TextDecoder`, so the exact same code runs unchanged in Node and the
- * browser (no Node global, no Node builtin). Every function is
- * byte-for-byte compatible with the equivalent Node byte-buffer operation,
- * with one limit for `base64urlToBytes`, stated there: newer versions of Node
- * read a character above U+00FF differently.
+ * This module depends on nothing but `Uint8Array`, `TextEncoder`,
+ * `TextDecoder` and this library's own error class, so the exact same code runs
+ * unchanged in Node and the browser (no Node global, no Node builtin). Every
+ * function is byte-for-byte compatible with the equivalent Node byte-buffer
+ * operation, with one limit for `base64urlToBytes`, stated there: newer versions
+ * of Node read a character above U+00FF differently.
  *
  *   - `bytesToBase64url(b)`  === `<node-buffer>.from(b).toString('base64url')`
  *   - `base64urlToBytes(s)`  === `new Uint8Array(<node-buffer>.from(s, 'base64url'))`
@@ -24,7 +24,12 @@
  * remains a strict CANONICAL check: it returns `true` for exactly the strings
  * {@link bytesToBase64url} can emit (it is now a single structural scan rather
  * than a decode-then-re-encode round trip, but the accepted set is identical).
+ *
+ * `bytesToBase64url`, `bytesToHex` and `concatBytes` refuse a value that is not a
+ * byte array with `CryptoError` (`INVALID_INPUT` / `INVALID_BYTES`).
  */
+
+import { CryptoError, CryptoErrorType } from './types.js';
 
 /** URL-safe base64 alphabet; index 0..63 maps to the sextet value. */
 const B64URL_CHARS =
@@ -106,6 +111,35 @@ const B64_ENCODE_CHUNK_QUANTA = 2048;
 const B64_ENCODE_CHUNK = B64_ENCODE_CHUNK_QUANTA * 4;
 
 /**
+ * The length of a byte array, or a `CryptoError` if `bytes` is not one.
+ *
+ * TypeScript refuses such a value, but these helpers are public and JavaScript
+ * callers reach them too. The value that matters is an `ArrayBuffer`, which is what
+ * `crypto.subtle.digest` returns. It has no `length`, so the loops below would not
+ * see a single byte and every digest would give the same result.
+ *
+ * Any object with a usable `length` passes: a `Uint8Array` of any realm, a Node
+ * byte buffer, a plain array of bytes. The elements are not looked at, so the
+ * check costs the same for every size, and an array of larger numbers, such as a
+ * `Uint16Array`, is still read element by element and not byte by byte.
+ */
+function byteLengthOf(bytes: Uint8Array): number {
+  const value: unknown = bytes;
+  if (typeof value === 'object' && value !== null) {
+    const { length } = value as { length?: unknown };
+    if (Number.isInteger(length) && (length as number) >= 0) {
+      return length as number;
+    }
+  }
+  // The value is not part of the message, because it can be a secret.
+  throw new CryptoError(
+    'Expected a byte array such as a Uint8Array. For an ArrayBuffer, pass new Uint8Array(buffer)',
+    CryptoErrorType.INVALID_INPUT,
+    'INVALID_BYTES'
+  );
+}
+
+/**
  * Flush the first `count` code units of `scratch` into a string.
  *
  * `String.fromCharCode.apply` accepts any array-like of numbers at runtime and
@@ -141,9 +175,11 @@ function flushCharCodes(scratch: Uint16Array, count: number): string {
  *
  * @param bytes - input bytes
  * @returns URL-safe base64 string with no padding
+ * @throws CryptoError (`INVALID_INPUT` / `INVALID_BYTES`) if `bytes` is not a byte
+ *         array, for example an `ArrayBuffer`, a `DataView` or a string
  */
 export function bytesToBase64url(bytes: Uint8Array): string {
-  const len = bytes.length;
+  const len = byteLengthOf(bytes);
   if (len === 0) {
     return '';
   }
@@ -455,16 +491,19 @@ const HEX_ENCODE_CHUNK_BYTES = 1024;
  *     fractional and non-finite elements keep producing exactly the strings
  *     they did.
  *
- * The one deliberate difference from the old loop: `bytes.length` is read
- * once. An array-like whose length mutates mid-iteration would be seen
- * differently, which no `Uint8Array` can do and which the sibling
- * {@link bytesToBase64url} already assumes.
+ * Two deliberate differences from the old loop. A value that is not a byte array
+ * is refused, see {@link byteLengthOf}. And `bytes.length` is read once: an
+ * array-like whose length mutates mid-iteration would be seen differently, which
+ * no `Uint8Array` can do and which the sibling {@link bytesToBase64url} already
+ * assumes.
  *
  * @param bytes - input bytes
  * @returns lowercase hex string
+ * @throws CryptoError (`INVALID_INPUT` / `INVALID_BYTES`) if `bytes` is not a byte
+ *         array, for example an `ArrayBuffer`, a `DataView` or a string
  */
 export function bytesToHex(bytes: Uint8Array): string {
-  const len = bytes.length;
+  const len = byteLengthOf(bytes);
   let out = '';
   let chunk = '';
   let pending = 0;
@@ -522,11 +561,13 @@ export function utf8Decode(bytes: Uint8Array): string {
  *
  * @param parts - byte arrays to join, in order
  * @returns a new `Uint8Array` containing every part's bytes
+ * @throws CryptoError (`INVALID_INPUT` / `INVALID_BYTES`) if one of the parts is
+ *         not a byte array, for example an `ArrayBuffer`, a `DataView` or a string
  */
 export function concatBytes(...parts: Uint8Array[]): Uint8Array {
   let total = 0;
   for (const part of parts) {
-    total += part.length;
+    total += byteLengthOf(part);
   }
   const out = new Uint8Array(total);
   let offset = 0;

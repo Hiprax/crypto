@@ -477,9 +477,9 @@ describe('Argon2id cross-provider known-answer parity (real providers, no mocks)
     // supplement character, a three-byte CJK character and a four-byte astral
     // emoji, which is a surrogate PAIR in UTF-16 and therefore where a
     // code-unit-versus-code-point confusion surfaces first. An unpaired
-    // surrogate is deliberately NOT used: that is the one input where encoders
-    // legitimately differ in how they substitute U+FFFD, so pinning it would
-    // be over-specification rather than hardening. It carries no compatibility
+    // surrogate is deliberately NOT used: the managers refuse such a password,
+    // and `password-gate.test.ts` checks what the providers make of one, for
+    // data that older versions sealed. It carries no compatibility
     // characters either, so it distinguishes NFC from NFD but NOT from NFKC;
     // the library's normalisation TARGET is pinned in `crypto-manager.test.ts`.
     //

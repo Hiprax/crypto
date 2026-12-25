@@ -134,8 +134,16 @@ export interface DecryptKdfLimits {
    * `MEDIUM` tier is only 32 768 work); and, more importantly, a floor is in
    * direct tension with the ceilings beside it, because enforcing a minimum
    * forces a full Argon2id derivation on *your* server for every request an
-   * attacker sends. Application-level rate limiting remains the primary
-   * defence for that scenario.
+   * attacker sends. Limiting that load is up to the application (rate limiting).
+   *
+   * **A floor does not replace a ceiling**, and neither replaces a good
+   * passphrase. A manager that decrypts untrusted input with a passphrase it
+   * holds needs a random one of at least 128 bits, both floors, and all five
+   * ceilings at its own cost: `maxMemoryCost: memoryCost`, `maxTimeCost: timeCost`,
+   * `maxParallelism: parallelism`, `maxWork: memoryCost * timeCost` and
+   * `maxPbkdf2Iterations: pbkdf2Iterations`. `maxWork` alone does not bound the
+   * number of threads. The README section "Deployment rule: a held passphrase
+   * facing untrusted input" has the whole rule.
    *
    * **A floor binds headerless input too, since v1.9.0.** A v0 ciphertext
    * carries no header, so there are no attacker-supplied parameters to police
@@ -187,7 +195,11 @@ export interface CryptoManagerOptions {
   timeCost?: number;
   /** Argon2 parallelism (default: 1) */
   parallelism?: number;
-  /** Custom AAD (Additional Authenticated Data) */
+  /**
+   * Custom AAD (Additional Authenticated Data). A lone surrogate in it is
+   * refused with `INVALID_AAD`: it would be encoded as U+FFFD, and two different
+   * contexts would be the same one.
+   */
   aad?: string;
   /**
    * Default passphrase to use when the `password` argument of an
@@ -201,10 +213,10 @@ export interface CryptoManagerOptions {
    * told apart from an omitted argument and selects the default. Use a second
    * manager without a `defaultPassphrase` for those calls.
    *
-   * **Memory-retention caveat (defence-in-depth gap).** The library stores
-   * this value on the instance as `this.defaultPassphrase: string`. V8
-   * strings are immutable and GC-managed; the library cannot scrub them
-   * with `secureClear` (which only zero-fills `Buffer`-backed allocations).
+   * **Memory-retention caveat (defence-in-depth gap).** The library holds
+   * this value for the instance, behind the accessor `defaultPassphrase`, as
+   * a string. V8 strings are immutable and GC-managed; the library cannot
+   * scrub them with `secureClear` (which only zero-fills byte arrays).
    * As a consequence, a `CryptoManager` instance constructed with a
    * `defaultPassphrase` keeps a copy of that passphrase resident in process
    * memory for the entire lifetime of the instance — and V8 may have
@@ -213,7 +225,9 @@ export interface CryptoManagerOptions {
    *
    * The threat-model implication is documented in the README "Threat Model"
    * section under "Memory hygiene for buffer-resident secrets" and in
-   * SECURITY.md. For long-lived processes that handle sensitive data,
+   * SECURITY.md. By default, printing, serialising or copying the manager does
+   * not show the passphrase; the README "Password Requirements" section names
+   * the exceptions. For long-lived processes that handle sensitive data,
    * **prefer passing the password explicitly to each encrypt/decrypt call**
    * rather than configuring a `defaultPassphrase` — that keeps the
    * password's V8-string lifetime bounded by the call frame rather than
@@ -221,6 +235,12 @@ export interface CryptoManagerOptions {
    *
    * Setting `defaultPassphrase: ''` is treated as "not set" and is
    * NOT stored.
+   *
+   * A passphrase with a lone surrogate (`PASSWORD_NOT_WELL_FORMED`), or with more
+   * than 128 combining marks or letters that join the one before them in a row
+   * (`PASSWORD_TOO_MANY_COMBINING_MARKS`), is refused at construction, as every
+   * method refuses such a password. The README section "Passwords that are
+   * refused" names the letters and tells how to open old data sealed under one.
    */
   defaultPassphrase?: string;
   /**
@@ -244,8 +264,11 @@ export interface CryptoManagerOptions {
    * value baked into every v0 sync ciphertext produced by versions of this
    * library prior to 0.11.0. Override this only if you have legacy data that
    * was produced with a non-default iteration count. Must be a positive
-   * integer. Has no effect on v1 and v3 ciphertexts (which carry the
-   * iteration count embedded in their header).
+   * integer.
+   *
+   * v1 and v3 ciphertexts are decrypted at the count in their header, never at
+   * this one. But if `decryptKdfLimits` leaves out `maxPbkdf2Iterations`, that
+   * ceiling is at least this value, so one above 2,000,000 can raise it.
    */
   legacyPbkdf2Iterations?: number;
   /**
@@ -259,32 +282,33 @@ export interface CryptoManagerOptions {
    * `encryptBytes`, `encryptContainer`, `encryptFile` and the sync siblings
    * still enforce the strength rules on whatever password they end up using. It
    * also does NOT affect Unicode normalisation: passwords are still
-   * NFC-normalised before key derivation regardless of this flag.
+   * NFC-normalised before key derivation regardless of this flag, and one with a
+   * lone surrogate, or too many combining marks or joining letters in a row, is
+   * still refused.
    */
   skipPasswordValidation?: boolean;
   /**
-   * **Backward-compat shim for v1 ciphertexts produced by @hiprax/crypto
-   * v1.0.0.** Defaults to `false` (current and recommended behaviour).
+   * **Reads v1 ciphertexts that @hiprax/crypto v1.0.0 wrote.** Defaults to
+   * `false`, which is right for everything else.
    *
-   * Background: v1.0.0 introduced the v1 ciphertext format but did NOT bind
-   * the v1 header bytes to the AES-GCM Additional Authenticated Data
-   * (AAD). v1.1.0 (this release) closes that gap by including the
-   * on-disk header bytes verbatim in the AAD passed to
-   * `cipher.setAAD` / `decipher.setAAD`. The fix changes the AAD value
-   * used for v1 ciphertexts, so v1 ciphertexts produced by v1.0.0 will
-   * NOT decrypt under the new default.
+   * v1.0.0 did not bind the header of a v1 ciphertext to the AES-GCM
+   * authentication tag. Since v1.1.0 the header bytes are part of the Additional
+   * Authenticated Data (AAD), so data written by v1.0.0 does not open by default.
+   * With `true`, the AAD of v1 ciphertexts is `aad` alone, as in v1.0.0.
    *
-   * Set this option to `true` to opt back in to the v1.0.0 AAD format
-   * (just `aad`, no header bytes) so legacy ciphertexts continue to
-   * decrypt. v0 (legacy unversioned) ciphertexts are unaffected by this
-   * option — they always use `aad` only, since they have no header to
-   * bind. This option only affects v1 ciphertexts.
+   * **The option also applies when the manager encrypts.** While it is on, every
+   * v1 ciphertext this manager WRITES has an unauthenticated header too, and a
+   * manager without the option refuses it. The reverse holds as well: a manager
+   * with the option refuses v1 data written without it. No single manager opens
+   * both kinds, so changing the option on an existing manager makes the v1 data it
+   * has written unreadable to it.
    *
-   * Recommendation: leave this `false` for any new code. Use it only as a
-   * temporary migration aid — re-encrypt your data under v1.1.0+ to get
-   * the integrity-bound headers, then turn the flag back off. Documented
-   * regression-test name for callers wiring this in:
-   * `legacyHeaderAad: backward-compat decrypt of v1.0.0 ciphertexts`.
+   * So a migration needs two managers: one with the option that only decrypts,
+   * and one without it that encrypts. The README section "Migration: v1.0.0 →
+   * v1.1.0" shows the code. Do not encrypt with a manager that has it on.
+   *
+   * Only v1 ciphertexts are affected. A v0 ciphertext has no header to bind, and
+   * the header of a v3 ciphertext or a container is always authenticated.
    */
   legacyHeaderAad?: boolean;
   /**
@@ -353,10 +377,18 @@ export interface CryptoManagerOptions {
    * {@link DecryptKdfLimits} for the threat this closes, the per-field
    * defaults, and why an omitted ceiling widens to this instance's own cost.
    *
-   * Omit it and the runtime defaults apply, which is the secure configuration;
-   * the option exists to tighten the budget for a service exposed to untrusted
-   * ciphertext, or to raise it deliberately in order to read a third party's
-   * unusually expensive data.
+   * Omit it and the runtime defaults apply. They keep a header from asking for the
+   * most the format can express, but they accept far more than the default cost: up
+   * to 512 MiB, or `2 ** 22` KiB-passes, for one message in Node. So set lower
+   * ceilings whenever others choose what you decrypt.
+   *
+   * **A service that decrypts untrusted input with a passphrase it holds should set
+   * all five ceilings, and both floors, to this manager's own cost.** `maxWork`
+   * alone does not bound the number of threads. See the README section "Deployment
+   * rule: a held passphrase facing untrusted input".
+   *
+   * Raise a ceiling only to read a third party's unusually expensive data that you
+   * trust.
    */
   decryptKdfLimits?: DecryptKdfLimits;
 }
@@ -397,7 +429,21 @@ export interface EncryptionParameters {
 // `npm run check:types:browser` is the gate that keeps this module Node-free.
 
 /**
- * File encryption progress callback
+ * A function the file methods call to report how far they are.
+ *
+ * **To cancel, throw.** The file method then fails with exactly the value that
+ * was thrown; a primitive, such as a string, arrives as the `cause` of an `Error`.
+ * Nothing is written to the output path, with one exception: the last event comes
+ * after the output is in place, so a throw there cannot undo it.
+ * `retryWithBackoff` of the same copy of this package does not repeat a cancelled
+ * call by default.
+ *
+ * **An async function is accepted, but not waited for.** If it rejects,
+ * `encryptFile` and `decryptFile` are cancelled as by a throw, provided they see
+ * the rejection before they rename the temp file. A later rejection is ignored,
+ * and so is every rejection in `encryptFileSync` and `decryptFileSync`, which
+ * cannot see one before they return. To cancel for certain, throw from a function
+ * that is not async.
  */
 export interface ProgressCallback {
   (bytesProcessed: number, totalBytes: number): void;
@@ -436,14 +482,22 @@ export interface RetryConfig {
    * default policy: a `CryptoError` is retried only when its `cause` has
    * the `code` `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or
    * `ETIMEDOUT`, or when its own `code` is `ARGON2_NOT_AVAILABLE`; every
-   * error that is not a `CryptoError` is retried. A predicate replaces that
-   * policy completely: `() => true` retries everything, a wrong password
-   * included.
+   * error that is not a `CryptoError` is retried, except after a cancel by
+   * a progress callback. A value whose `name` is `CryptoError` and whose `code`
+   * is a string counts as a `CryptoError` too, for example one of another copy
+   * of this package. Never retried, whatever the `cause`, is an error with
+   * the code `OUTPUT_COPY_INCOMPLETE` or `TEMP_FILE_NOT_REMOVED`, because the
+   * output may already have been written to. A predicate replaces that policy
+   * completely: `() => true` retries everything, a wrong password, a cancelled
+   * call and these two codes included.
+   *
+   * It may return a promise, which is waited for. If the predicate itself throws
+   * or rejects, that error ends the loop and goes to the caller.
    *
    * If the function threw something that is not an `Error`, `error` is a new
    * `Error` with the thrown value as its `cause`.
    */
-  shouldRetry?: (error: Error, attempt: number) => boolean;
+  shouldRetry?: (error: Error, attempt: number) => boolean | Promise<boolean>;
 }
 
 /**
@@ -457,9 +511,9 @@ export interface RetryConfig {
  * does NOT detect or prevent traversal via filesystem **symlinks**:
  * a path like `/safe/dir/symlinkToEtc` with no `..` segments will pass
  * validation regardless of where the symlink resolves to. Callers that
- * need symlink-aware containment checks must additionally call
- * `fs.realpath`/`fs.realpathSync` on the resolved path and re-verify
- * the result against their allowed root.
+ * need symlink-aware containment checks must resolve the path once with
+ * `fs.realpath`, check the result against their allowed root, and open that
+ * resolved path, never the original one: the JSDoc of `validatePath` says why.
  */
 export interface ValidationResult {
   isValid: boolean;
@@ -479,8 +533,9 @@ export interface FileInfo {
 /**
  * Optional metadata a caller may attach to a v2 encryption container
  * (`encryptContainer`). Both fields are optional and, when present, are
- * encrypted alongside the payload — they never appear in cleartext anywhere
- * in the container bytes. `size` is NOT accepted here: it is derived from the
+ * encrypted alongside the payload, so their contents never appear in cleartext
+ * anywhere in the container bytes. The length of the two taken together is
+ * visible without the password. `size` is NOT accepted here: it is derived from the
  * data length at encryption time and returned in {@link ContainerMetadata}.
  */
 export interface ContainerMetadataInput {
@@ -497,9 +552,10 @@ export interface ContainerMetadataInput {
  * cross-checked against the decrypted payload during the integrity verify).
  *
  * Whoever sealed the container chose `filename` and `mime`, and both are returned
- * unchanged. Authenticated means that nobody altered them since, not that they are
- * safe to use: `filename` can be `../../x`, `CON` or hold control characters. Pass
- * a value through `sanitizeFilename` (Node build) before it names a file.
+ * as they were sealed (a lone surrogate was sealed as U+FFFD). Authenticated means
+ * that nobody altered them since, not that they are safe to use: `filename` can be
+ * `../../x`, `CON` or hold control characters. Pass a value through
+ * `sanitizeFilename` (Node build) before it names a file.
  */
 export interface ContainerMetadata {
   /** Filename as the producer wrote it, if any. Not safe to use as a path. */
@@ -576,6 +632,22 @@ export enum CryptoErrorType {
 export class CryptoError extends Error {
   public readonly type: CryptoErrorType;
   public readonly code: string;
+
+  /**
+   * Set by the file methods of the Node build if their temporary file is left
+   * behind: its path, relative if the output path was. Usually it could not be
+   * deleted, or somebody has moved it away from there, and it has been emptied if
+   * that was possible. But with the code `OUTPUT_COPY_INCOMPLETE` it was kept on
+   * purpose and is the only complete copy of the data, so do not delete it before
+   * you have used it.
+   *
+   * Absent in every other case, and never set on a v3 authentication failure or
+   * on what your own progress callback threw. Not enumerable, so `JSON.stringify`
+   * leaves it out. README "Output files" has the details.
+   */
+  // `declare`, because a real field would put an enumerable `undefined` on every
+  // error.
+  declare public readonly leftoverPath?: string;
 
   constructor(
     message: string,

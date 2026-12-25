@@ -111,6 +111,11 @@ treated as security incidents:
   blob that causes disproportionate CPU, memory, thread or event-loop
   consumption _before_ authentication is in scope, and is bounded by the
   wire-format caps together with the per-instance `decryptKdfLimits` budget.
+  The same is true of a password: normalising a long run of combining marks, or of
+  letters that join the one before them, can take quadratic time, so a password with
+  more than 128 of these in a row is refused before that
+  (`PASSWORD_TOO_MANY_COMBINING_MARKS`; README "Passwords that are refused" names the
+  letters), and the remaining work grows in proportion to its length.
   This is distinct from the large-input exclusion below: the concern is
   amplification relative to input size, not cost proportional to it.
 - **Guessing amplification from the construction.** AES-GCM is not
@@ -136,8 +141,12 @@ treated as security incidents:
   by design: Unicode spellings of one password with the same NFC form (every
   method), and, in the synchronous methods only, passwords that PBKDF2 itself does
   not tell apart, such as one with and without a NUL character at its end (see
-  `README.md`, "Key-committing format (v3)"). The low-level `decryptData` and containers are not covered by these
-  options; for containers see "Containers and key commitment" below.
+  `README.md`, "Key-committing format (v3)"). Passwords that differ only in a lone
+  surrogate are not an exception, although every encoder would write the same bytes
+  for them: every method that derives a key refuses a password with one
+  (`PASSWORD_NOT_WELL_FORMED`), when it encrypts and when it decrypts. The two
+  key-commitment options do not cover the low-level `decryptData` and containers;
+  for containers see "Containers and key commitment" below.
 - **Path handling.** In scope: a path that `validatePath` accepts although its
   documented rules exclude it, for example one that resolves outside
   `allowedRoot`; a string that `sanitizeFilename` turns into a name that leaves
@@ -145,12 +154,14 @@ treated as security incidents:
   other than the paths it was given, its temp file and the directories it has to
   create. Documented behaviour, and not a vulnerability: `encryptFile`,
   `decryptFile` and their synchronous forms use both paths exactly as they are
-  given. They do not check them, they follow symbolic links on the way, and they
-  create missing output directories. `validatePath` looks only at the text of a
+  given. Apart from refusing an input that is not a regular file and an output
+  that is a pipe, a socket or a device, they do not check them, they follow
+  symbolic links on the way, and they create missing output directories. `validatePath` looks only at the text of a
   path and does not see symbolic links. An application that takes a path from
-  someone else has to check it first; `README.md` "Input Validation" shows how.
-  That `decryptContainer` returns the file name and MIME type exactly as the
-  sender wrote them is documented behaviour too.
+  someone else has to check it first, and then open the path it has checked and not
+  the original one; `README.md` "Input Validation" shows how.
+  That `decryptContainer` returns the file name and MIME type as the sender sealed
+  them, without making them safe, is documented behaviour too.
 - **Exposure of decrypted files.** A decrypted file, or the temp file it is
   written to, that other local users can read contrary to the rules in "Files
   written by the library" below.
@@ -186,21 +197,25 @@ just through the normal channel:
   threadpool when the resolved provider is the native addon or the runtime's
   built-in, so concurrency control and rate limiting are yours; and when the
   resolved provider is `hash-wasm` the async paths do not use that pool at all
-  but derive on the calling thread, blocking the event loop for the duration
+  but derive on the calling thread, one key after another, blocking the event loop
+  for the duration
   (measured 694 ms at the 128 MiB default and 6,309 ms at the Node decrypt
   budget's ceiling, with zero timer ticks in both). Since both Argon2id packages
   are optional and a failed native build does not fail an install, a deployment
   can be in that state silently; `getArgon2Provider()` reports which provider
   answered so a service can refuse to start on the blocking one.
 - **Vulnerabilities in transitive dev dependencies.** Issues in `jest`,
-  `eslint`, `rimraf`, `typescript` etc. that only affect the development
+  `eslint`, `typescript` etc. that only affect the development
   toolchain and not the published package are tracked through GitHub Issues
   and `npm audit`. If a transitive dep ends up shipped in `dist/`, it
   becomes in scope.
 - **Brute-force / password-guessing attacks against weak passwords.** The
-  library validates password strength on encryption (see README "Password
-  Requirements"), but if a caller bypasses that or chooses a weak password,
-  the resulting ciphertext is no stronger than the password. This is a
+  library checks a password against two simple rules on encryption (see README
+  "Password Requirements"). A common password such as `Password1!` can meet them,
+  and the library does not refuse it: comparing passwords with a list of known
+  ones is left to the application. If a
+  caller bypasses the rules or chooses a weak password that meets them, the
+  resulting ciphertext is no stronger than the password. This is a
   limitation of the underlying construction, not a bug. The exclusion covers
   guessing one password per attempt at the cost the configured KDF policy
   intends; a way to test several passwords with one attempt, such as the AEAD
@@ -241,9 +256,9 @@ reports and audits can reference it directly.
    HMAC-SHA-256, which the key-committing format v3 uses to make its encryption key
    and its commitment from the KDF output, is one of the standards that stay.
    Grover's algorithm yields only a quadratic speedup that parallelizes
-   poorly and is gate-depth limited — NIST's own FAQ states it will provide
-   "little or no advantage in attacking AES". The browser build introduces
-   **no new primitive**: it uses the same AES-256-GCM, Argon2id, HMAC-SHA-256, and SHA-256
+   poorly and is gate-depth limited — NIST's own FAQ considers it "quite likely"
+   that it "will provide little or no advantage in attacking AES". The browser
+   build introduces **no new primitive**: it uses the same AES-256-GCM, Argon2id, HMAC-SHA-256, and SHA-256
    (via Web Crypto and WebAssembly `hash-wasm`) over the same wire format, so
    this posture applies unchanged across runtimes. The only cross-runtime
    difference is the Argon2id default memory cost (32 MiB in the browser vs
@@ -398,7 +413,9 @@ please call that out explicitly in the report.
 - **Default passphrase**: none. If you configure a `defaultPassphrase`, every
   method that encrypts or decrypts with a password uses it when the password is
   omitted or `undefined`. An empty string, `null` or any other unusable value is refused
-  with `INVALID_PASSWORD`. A missing JSON property arrives as `undefined`, so a
+  with `INVALID_PASSWORD`. A password or `defaultPassphrase` with a lone surrogate, or
+  with more than 128 combining marks or joining letters in a row, is refused with
+  `PASSWORD_NOT_WELL_FORMED` or `PASSWORD_TOO_MANY_COMBINING_MARKS`. A missing JSON property arrives as `undefined`, so a
   manager that holds a default passphrase must not be given passwords that come
   from callers: a request without one would be answered with yours. Use a second
   manager without a default for those (`README.md`, "Using Default Passphrase").
@@ -421,8 +438,9 @@ please call that out explicitly in the report.
   three here, and never fewer than two); two of the six are literally among the
   nine and the rest are neighbours chosen to reach the same corners, including
   the `timeCost` and `parallelism` values `@types/node` documents as out of
-  range while this library permits them. Either way, which one answers is a performance and
-  packaging question and has **no effect on the strength or the portability
+  range while this library permits them. Either way, which one answers is a question
+  of speed, availability and packaging (`hash-wasm` blocks the calling thread, see
+  "Out of Scope") and has **no effect on the strength or the portability
   of a ciphertext**. There is deliberately no way to select one:
   interchangeable providers make a switch a way to choose a slower one and
   nothing else. Two consequences are worth stating for a threat model.
@@ -446,10 +464,38 @@ please call that out explicitly in the report.
   `maxWork: 2 ** 20`, while `maxTimeCost`, `maxParallelism` and
   `maxPbkdf2Iterations` are identical to Node's. It is tighter because its only
   Argon2id provider blocks the calling thread and enforces no memory ceiling of
-  its own. Note that the Node ceilings bound ONE invocation: with the four-slot
-  libuv threadpool the process worst case is four concurrent derivations. Each omitted ceiling widens to the instance's own configured cost, so
+  its own. Note that the ceilings bound ONE derivation. How many are at work at the
+  same time depends on the provider: the native addon and Node's built-in run on
+  the libuv threadpool, so at most four by default, and `hash-wasm` runs one at a
+  time, in Node and in the browser (since v1.11.0; each worker thread and each
+  installed copy of the package counts for itself). Neither limits how many calls
+  are waiting, and each of those keeps its data in memory or, in the file methods, a
+  file open, so a limit on requests is yours to set. Nor does one at a time always mean the memory of one: on Node 26,
+  and for a while in Chromium, a finished `hash-wasm` derivation keeps its memory
+  until a garbage collection. Each omitted ceiling widens to the instance's own configured cost, so
   a manager can always decrypt its own output, unless you set a ceiling below that
   cost or a floor above it. The optional `minWork` / `minPbkdf2Iterations` floors default to off.
+  The defaults accept far more than the default cost, so set lower ceilings if others
+  choose what you decrypt. A service that decrypts input
+  from others with a passphrase it holds should set all five ceilings and both floors to
+  the manager's own cost (`README.md`, "Deployment rule: a held passphrase facing
+  untrusted input").
+- **Refused at the call or at construction, with no option to turn it off** (new in
+  1.11.0, all of type `INVALID_INPUT`): a password, `defaultPassphrase` or `aad` with
+  a lone surrogate (`PASSWORD_NOT_WELL_FORMED`, for `aad` `INVALID_AAD`); a password
+  or `defaultPassphrase` with more than 128 combining marks or joining letters in a
+  row (`PASSWORD_TOO_MANY_COMBINING_MARKS`); an option name that is nearly right
+  (`UNKNOWN_OPTION`); a field of `decryptKdfLimits` that is not the name of a limit,
+  and an incomplete table or header parameters for `assertKdfWithinDecryptLimits`
+  (`INVALID_DECRYPT_KDF_LIMITS`); a `progress` argument that is not a function
+  (`INVALID_PROGRESS`); `bytesToHex`, `bytesToBase64url` or `concatBytes` given a
+  string, a function, or anything without a whole, non-negative `length`, such as an
+  `ArrayBuffer` (`INVALID_BYTES`); data for `encryptBytes` or `encryptContainer` whose
+  memory was transferred away (`INVALID_DATA`). The low-level `encryptData` does not
+  notice such data and encrypts an empty message. A pipe,
+  a socket or a device at the output path of a file method is refused with
+  `OUTPUT_FILE_NOT_REGULAR` (type `FILE_ERROR`), and `validatePath` refuses every path
+  when `allowedRoot` or its options cannot be used ("Known limitations").
 
 See the [README](README.md) for the full parameter reference.
 
@@ -463,35 +509,84 @@ This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
   that receives the data before it is authenticated. A mount that shows the same
   fixed permissions for every file is an exception. New encrypted files follow the
   umask.
-- **A replaced file passes its permissions on**, if it is a regular file of the
-  same user. When decrypting, they are set only after the contents have been
+- **So is a file that is decrypted in place.** If the output is the encrypted input
+  itself, also through a hard link, it gets `0600` and not the permissions of the
+  encrypted file. 1.10.0 gave it those, and earlier versions followed the umask, so
+  check files that were decrypted that way.
+- **Any other replaced file passes its permissions on**, if it is a regular file of
+  the same user. When decrypting, they are set only after the contents have been
   authenticated. A decrypted file that an earlier version left at `0644` stays at
   `0644` until you change it. Owner, group and ACLs are not kept.
 - **The temp file is always a new one**, next to the output. If its name is taken,
   also by a symbolic link, the call fails. A symbolic link at `outputPath` is
   replaced, not followed (see Windows below).
+- **A named pipe, a socket or a device at `outputPath` is refused**
+  (`OUTPUT_FILE_NOT_REGULAR`) before a key is derived. This is a check for
+  mistakes, not a protection against someone who can write to the directory: what
+  appears there during the call is still replaced.
 - **The output gets its name only when it is complete.** The data is written, the
   tag is checked when decrypting, the temp file is flushed to the disk, and then
   it is renamed. The directory is not flushed, so after a power failure either the
   old or the new file can be there.
+- **A temp file that cannot be deleted is not passed over in silence.** It is
+  emptied if possible, and the error names it in `leftoverPath`. Before it is
+  emptied, it is opened again without following a symbolic link, and its device and
+  inode are compared with those of the file the call created, so that no other file
+  is emptied. Deleting goes by the name only, which is one more reason why the
+  directory has to be yours. Two kinds of error do not name the file: a v3 file that
+  fails to authenticate, because that would tell that the password was right, and
+  what the caller's own `progress` callback threw.
 - **Windows differs.** It has no such permission bits, so access depends on the
-  folder. If the rename fails there, the data is copied to `outputPath` instead. A
-  crash or a full disk during that copy can leave the output incomplete, and the
-  copy follows a symbolic link at `outputPath`.
+  folder. If the rename fails there, the data is copied to `outputPath` instead,
+  unless Node's permission model refused the rename. The
+  copy writes into what is already there: it follows a symbolic link at `outputPath`,
+  and if the file has other names (hard links), the new contents, decrypted data
+  included, appear under those names too. If the process is killed during the
+  copy, the output can be incomplete or missing, and the temp file is the only
+  complete version.
+  The copy is not flushed to the disk, so a power failure soon after it can damage
+  the output when the temp file is already gone. If the copy itself fails after it has
+  changed the output, or if that cannot be told, the temp file is the only complete
+  version of the data and is kept (`OUTPUT_COPY_INCOMPLETE`). When decrypting, it holds
+  authenticated plaintext. A copy that Node's permission model refused never started,
+  and the temp file is then deleted as usual.
+  If the copy is complete and the temp file cannot be deleted, the call fails with
+  `TEMP_FILE_NOT_REMOVED`.
 - **The directory has to be yours.** Someone else who can write to it can replace
-  files in it, also between two steps of a call.
+  files in it, also between two steps of a call. Nobody else may be able to rename a
+  directory above it either, because they could put another in its place.
+- **Node's permission model** (`--permission`) allows neither `fsync` nor a change of
+  permissions on an open file. The temp file is then written with `O_SYNC` (not on
+  Windows) and has its final permissions from the start: `0600` for every decrypted
+  file. On Windows nothing forces the data to the disk then, and on macOS the drive
+  may still hold it in its cache, so after a power failure the output can be
+  incomplete. Allow the methods to read and to write the directory.
+  If they may only write to it, a call fails, but only at the rename: until then the
+  decrypted data is in the temp file. If they may read the temp files only, a pipe is
+  not refused, and an encrypted file that replaces a `0600` one gets the usual
+  permissions.
 
 ## Known limitations
 
 These are known and documented. A report that only repeats one of them is not
 needed; a way to do more with it than is described here is welcome.
 
-- **A killed process can leave a temp file** (`<output>.<random>.tmp`) next to the
-  output. After a decrypt it holds plaintext that may not have been
-  authenticated. On POSIX systems it is `0600` until then; once authenticated, it
-  can already have the permissions of the file it was about to replace. Delete it,
-  and do not use it. Keeping unauthenticated data off the disk needs a format that
-  authenticates a file in parts, which this library does not have.
+- **A killed process can leave a temp file** (`<output>.<random>.tmp`, with a very
+  long output name shortened) next to the output. After a decrypt it holds plaintext
+  that may not have been authenticated. On POSIX systems it is `0600` until then;
+  once authenticated, it can already have the permissions of the file it was about to
+  replace. Delete it, and do not use it. The exception is Windows: if the process was
+  killed while it copied the temp file to the output, the output is incomplete or
+  missing and the temp file is the only complete version, so keep it until you have a
+  complete output. If the output was the input itself, or a link to it, look at the
+  output first. Only if it holds neither the old data nor the complete new data is
+  the temp file your data. Never move it over an output that is intact: if the
+  process was killed before the copy, the temp file is the incomplete one.
+  A call that fails deletes its temp file, except with `OUTPUT_COPY_INCOMPLETE` (see
+  above). If deleting is impossible, it empties the file, but not if the file has been
+  moved, may not be written to, or is on a file system without inode numbers. Keeping
+  unauthenticated data off the disk needs a format that authenticates a file in
+  parts, which this library does not have.
 - **Error messages are for logs.** `message` can contain input and output paths,
   the configured KDF budget, the text of system errors and, with
   `ARGON2_NOT_AVAILABLE`, what went wrong with each Argon2id provider. `cause` can
@@ -500,9 +595,19 @@ needed; a way to do more with it than is described here is welcome.
   `CONTAINER_METADATA_MALFORMED` and `CONTAINER_INTEGRITY_FAILED` occur only after
   the password has unlocked it. With one crafted container this answers for at
   most three candidate passwords (see "Containers and key commitment" above).
-- **`decryptContainer` has no size limit of its own.** A payload of 4 GiB or more
-  cannot open, because its length has to match a 32-bit field, but it is refused
-  only after it has been decrypted. Limit the size of what you accept.
+- **`decryptContainer` has no size limit of its own, and refuses late.** In Node a
+  payload of more than 2,147,483,646 bytes (just under 2 GiB) fails, but only after
+  the key has been derived. In a browser, one of 4 GiB or more cannot open either: its
+  length has to match a 32-bit field, and that is checked after decrypting. Limit the
+  size of what you accept.
+- **A container hides its metadata, not their length.** The exact size of the payload
+  and the length of file name and MIME type taken together are visible without the
+  password. So is the size of the data in every other format.
+- **An old or a different ciphertext is not recognised.** Someone without the password
+  can send a ciphertext again, or put one in the place of another that was sealed under
+  the same password and `aad`. A separate `aad` for each purpose and record prevents the
+  second; only a value inside the encrypted data that the application checks, such as a
+  version number, prevents the first (`README.md`, "Threat Model").
 - **`legacyMode: 'auto'` spends a key derivation on malformed input.** A blob of
   60 bytes or more without a readable header is tried as the legacy v0 format, at
   the manager's own Argon2id cost, or `legacyPbkdf2Iterations` in the synchronous
@@ -510,7 +615,24 @@ needed; a way to do more with it than is described here is welcome.
 - **`legacyHeaderAad: true` leaves the header of v1 ciphertexts unauthenticated.**
   The reserved header bytes are not checked to be zero, and in this mode nothing
   else covers them: the header can be changed, and sometimes removed, and the
-  ciphertext still opens. The option exists only for data written by v1.0.0.
+  ciphertext still opens. This includes the v1 ciphertexts that a manager with the
+  option writes, and a manager without it refuses those. The option exists only to
+  read data written by v1.0.0. Decrypt with it, and encrypt again with a second
+  manager that does not have it.
+- **Not every mistake in the configuration is noticed.** The constructor refuses an
+  option name that is nearly right (`requireKeycommitment`) and ignores any other
+  unknown name, among them one with two swapped letters or two typing errors, one
+  in other case or with `-` or `_` that has one more mistake (`strict_encodng`), or
+  `aad` with a wrong, missing or extra letter (the default context then stays in
+  force), and an argument that is not an object (`null` throws a plain `TypeError`).
+  `validatePath` refuses every path when `allowedRoot` is present and is not a
+  non-empty string, or when the options are an array, a function or not an object
+  (so `paths.map(validatePath)` refuses every path), or when `allowedRoot` is missing
+  and another name is nearly right (`allowdRoot`, `ALLOWED_ROOT`). It does not notice a
+  name further away than that, such as one with two swapped letters, or `undefined` in
+  place of the whole options object, and then checks no containment. Write the options
+  directly in the call: TypeScript then reports these mistakes, and the object cannot
+  be missing.
 - **Prototype pollution.** Options that exist only on `Object.prototype` are
   ignored, except in the `overrides` of `deriveKey` if you leave a field out. The
   `meta` object that `decryptContainer` returns is an ordinary object, so while
@@ -522,12 +644,32 @@ needed; a way to do more with it than is described here is welcome.
   UTF-16 units of the string as it was passed in, while the key is derived from its
   NFC form, which can be shorter. This does not weaken a key; it only means that the
   number is not a measure of entropy.
+- **The list of letters that count towards the limit of 128 in a password is that of
+  Unicode 17.** Combining marks are counted as the runtime knows them, but the letters
+  that join the one before them are a fixed list. If a later Unicode version adds such
+  a letter, a long run of it can take quadratic time on a runtime that knows it,
+  until a release of this package counts it too. A maximum length for passwords bounds
+  that as well.
 - **`validatePath` with `allowedRoot: '/'`** refuses every path except `/` itself
-  on POSIX systems. It fails closed.
+  on POSIX systems. On Windows it refuses a path that differs from `allowedRoot` in
+  the case of a letter other than A to Z, although Windows may treat both as the same
+  directory. Both fail closed.
 - **Some arguments have no upper limit**, because they are the caller's own:
-  the cost parameters of `deriveKey` and `deriveKeySync`, and the `width` of
-  `createProgressBar`, which throws a `RangeError` when the string would be too
-  long. Do not take them from untrusted input.
+  the cost parameters of `deriveKey` and `deriveKeySync`, the length of a password,
+  whose normalisation blocks the calling thread for a time in proportion to it, and
+  the `width` of `createProgressBar`, which throws a `RangeError` when the string
+  would be too long. Do not take them from untrusted input without a limit.
+- **A native `argon2` package that cannot load for longer than about an eighth of a
+  second leaves the next provider in place until the process restarts.** The library
+  tries the package again after 25 ms and after another 100 ms, and only after a few
+  known passing errors (`README.md`, "Which provider answered, and why it matters"); a
+  shortage while its `package.json` is read or its binary is opened is not recognised.
+  On Node 22 the next provider is `hash-wasm`, which blocks the calling thread. Check
+  `getArgon2Provider()` at start-up.
+- **The asynchronous methods leave a short password in the memory that small
+  Buffers share** in Node: see "Memory-retention caveats" below.
+- **Under Node's permission model on Windows nothing forces the data to the disk**:
+  see "Files written by the library" above.
 - **Two functions for tests are reachable** through the
   `@hiprax/crypto/crypto-manager` subpath: `__resetArgon2ModuleCacheForTesting` and
   `__peekArgon2ProviderForTesting`. They reveal no secret and change no key. They are
@@ -568,6 +710,14 @@ never runs beside the identity that can publish.
 - **Provenance is mandatory.** `npm publish` runs with `--provenance` and fails
   if the attestation cannot be produced. You can check the registry signatures
   and attestations of what you installed with `npm audit signatures`.
+- **The second build installs five packages and no other.** `rebuild-check`
+  takes only what compiling needs from `package-lock.json`: `typescript`,
+  `@types/node`, `undici-types`, `argon2` and `hash-wasm`, each with its version
+  and hash. It checks that `node_modules` holds nothing else and calls the
+  compiler by its path. Any other package in the lockfile can still alter the
+  first build, for example by claiming the command `tsc` or `node`, but not the
+  second one. If that changes the tarball, the comparison fails. This is new
+  in version 1.11.0.
 - **Every action in this workflow is pinned to a commit SHA**, and only first-party `actions/*`
   are used. The CI and CodeQL workflows are pinned in the same way. The one stored
   secret they use, the Codecov upload token, is held by a job that installs no
@@ -577,9 +727,12 @@ never runs beside the identity that can publish.
 
 **What this does not cover.** The Codecov action in CI downloads its
 command-line tool on every run and checks its signature; the pin does not cover
-that tool. The TypeScript compiler runs in both builds, so a
-compromised `typescript` would alter both in the same way and the comparison
-would not notice. GitHub's runners, GitHub's own actions and the npm registry
+that tool. The comparison of the two builds cannot notice what is the same in
+both: a compromise of one of the five packages named above, of npm or Node.js,
+of GitHub's runner image or of a pinned action, or a harmful change in the
+tagged source itself, its lockfile included. Nor does it show that the tests
+really passed, only that the tarball is what the source gives. GitHub's runners,
+GitHub's own actions and the npm registry
 are trusted. The browser tests in CI take Chromium from the GitHub Actions cache
 if it is there, and do not verify that copy again; that job can only read the
 repository, and no release job uses the cache. The steps below
@@ -644,7 +797,7 @@ not reveal that direct `npm publish` was left out in step 3.
 
 ## Memory-retention caveats
 
-`secureClear` zeroes Buffer-backed allocations holding key material and
+`secureClear` zeroes byte arrays (`Uint8Array`, `Buffer` included) holding key material and
 plaintext after use, on a best-effort basis. README "Memory Security" lists
 which buffers are cleared and which are left to the caller. These known
 retention paths are NOT closed by `secureClear` and are documented here so
@@ -658,9 +811,11 @@ callers can make informed decisions:
   documented in the README "Threat Model" under "String-copy memory
   leaks via V8".
 - **`defaultPassphrase` retention.** The `defaultPassphrase` constructor
-  option is stored on the `CryptoManager` instance as a regular V8
-  string field. This is a deliberate design trade-off (convenience over
-  scrubability) and the library cannot zero it. The passphrase remains
+  option is held by the `CryptoManager` instance as a regular V8
+  string. This is a deliberate design trade-off (convenience over
+  scrubability) and the library cannot zero it. By default, printing,
+  serialising or copying the manager does not show it; README "Password
+  Requirements" names the exceptions. The passphrase remains
   resident for the full lifetime of the manager instance, plus any
   unbounded GC tail for V8-internal copies. For sensitive workloads,
   prefer passing the password explicitly to each encrypt/decrypt call
@@ -678,6 +833,17 @@ callers can make informed decisions:
   Part of it is on the JavaScript heap: both packages copy the password into
   byte arrays that they do not clear, and `hash-wasm` leaves working data
   there from which the derived key can be computed.
+- **The password in the memory that small Buffers share (Node, asynchronous
+  methods).** The library hands the password to the Argon2id provider as a
+  string, and all three providers (the `argon2` package, Node's own
+  `crypto.argon2` and `hash-wasm`) encode it with Node's `Buffer`. The `argon2`
+  package would copy bytes in the same way. A short password then lies in a
+  block of memory that Node shares between small Buffers, until that whole block
+  is released. Code that holds any Buffer from the block can
+  read all of it through `.buffer`, and `postMessage` or `structuredClone` of
+  such a Buffer sends it along. The synchronous methods are not affected: they
+  hand PBKDF2 bytes that they clear. README "Memory Security" says how to pass a
+  small Buffer on.
 
 Reports about additional retention paths (e.g. compiler-emitted register
 spills, OS-level swap leaking sensitive pages to disk, debugger

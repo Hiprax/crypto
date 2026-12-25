@@ -209,9 +209,12 @@ just through the normal channel:
   and `npm audit`. If a transitive dep ends up shipped in `dist/`, it
   becomes in scope.
 - **Brute-force / password-guessing attacks against weak passwords.** The
-  library validates password strength on encryption (see README "Password
-  Requirements"), but if a caller bypasses that or chooses a weak password,
-  the resulting ciphertext is no stronger than the password. This is a
+  library checks a password against two simple rules on encryption (see README
+  "Password Requirements"). A common password such as `Password1!` can meet them,
+  and the library does not refuse it: comparing passwords with a list of known
+  ones is left to the application. If a
+  caller bypasses the rules or chooses a weak password that meets them, the
+  resulting ciphertext is no stronger than the password. This is a
   limitation of the underlying construction, not a bug. The exclusion covers
   guessing one password per attempt at the cost the configured KDF policy
   intends; a way to test several passwords with one attempt, such as the AEAD

@@ -34,6 +34,7 @@ import * as realFsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 import ts from 'typescript';
 import type { RetryConfig } from '../types';
 
@@ -421,6 +422,418 @@ describe('failures that are retried', () => {
       realFs.rmSync(at('out'));
     }
   );
+});
+
+// ---------------------------------------------------------------------------
+// Errors of another copy of the package
+// ---------------------------------------------------------------------------
+
+// Two versions in one dependency tree, or two bundles, have a class each, and
+// `instanceof` says no to the errors of the other one.
+describe('a CryptoError that is no instance of the class of this copy', () => {
+  /** What the class of another copy creates, `name` and `code` as given. */
+  const foreignError = (
+    properties: Record<string, unknown>,
+    options?: ErrorOptions
+  ): Error => Object.assign(new Error('failed', options), properties);
+
+  const throwing = (): never => {
+    throw new Error('this property cannot be read');
+  };
+  const unreadable = (error: Error, property: string): Error =>
+    Object.defineProperty(error, property, { get: throwing });
+
+  /** The calls of an error that comes every time, and of one that comes once. */
+  const callsOf = async (
+    error: Error
+  ): Promise<{ always: number; once: number }> => {
+    const always = await countCalls(() => Promise.reject(error));
+    // Whatever the policy makes of it, the caller gets the error itself.
+    expect(always.outcome).toBe(error);
+    const once = await countCalls(failingOnce(error));
+    expect(once.outcome).toBe(once.calls === 1 ? error : 'recovered');
+    return { always: always.calls, once: once.calls };
+  };
+  const NOT_REPEATED = { always: 1, once: 1 };
+  const REPEATED = { always: 4, once: 2 };
+
+  class NamedByItsClass extends Error {
+    public readonly code = 'DECRYPTION_FAILED';
+    public override get name(): string {
+      return 'CryptoError';
+    }
+  }
+
+  it.each<[string, () => Error]>([
+    [
+      'a wrong password',
+      (): Error =>
+        foreignError({ name: 'CryptoError', code: 'DECRYPTION_FAILED' }),
+    ],
+    [
+      'a cause that lasts',
+      (): Error =>
+        foreignError(
+          { name: 'CryptoError', code: 'FILE_ENCRYPTION_FAILED' },
+          { cause: systemError('ENOSPC') }
+        ),
+    ],
+    ['a name that comes from its class', (): Error => new NamedByItsClass()],
+    [
+      'a cause that cannot be read',
+      (): Error =>
+        unreadable(
+          foreignError({ name: 'CryptoError', code: 'SOME_FAILURE' }),
+          'cause'
+        ),
+    ],
+    [
+      'a cause whose code cannot be read',
+      (): Error =>
+        foreignError(
+          { name: 'CryptoError', code: 'SOME_FAILURE' },
+          { cause: unreadable(new Error('inner'), 'code') }
+        ),
+    ],
+  ])('is not repeated: %s', async (_name, create) => {
+    expect(await callsOf(create())).toEqual(NOT_REPEATED);
+  });
+
+  it.each(TRANSIENT_CODES)('is repeated if its cause is %s', async code => {
+    const error = foreignError(
+      { name: 'CryptoError', code: 'FILE_ENCRYPTION_FAILED' },
+      { cause: systemError(code) }
+    );
+    expect(await callsOf(error)).toEqual(REPEATED);
+  });
+
+  it('is repeated if it found no Argon2id provider', async () => {
+    const error = foreignError({
+      name: 'CryptoError',
+      code: 'ARGON2_NOT_AVAILABLE',
+    });
+    expect(await callsOf(error)).toEqual(REPEATED);
+  });
+
+  // Not recognised, so it is an error like any other, and those are repeated.
+  it.each<[string, () => Error]>([
+    [
+      'a code of this library but another name',
+      (): Error => foreignError({ code: 'DECRYPTION_FAILED' }),
+    ],
+    ['a system error', (): Error => systemError('ECONNRESET')],
+    [
+      'the name without a code',
+      (): Error => foreignError({ name: 'CryptoError' }),
+    ],
+    [
+      'the name with a numeric code',
+      (): Error => foreignError({ name: 'CryptoError', code: 7 }),
+    ],
+    [
+      'the name in another case',
+      (): Error => foreignError({ name: 'cryptoError', code: 'SOME_FAILURE' }),
+    ],
+    [
+      'a name that cannot be read',
+      (): Error => unreadable(foreignError({ code: 'SOME_FAILURE' }), 'name'),
+    ],
+    [
+      'a code that cannot be read',
+      (): Error => unreadable(foreignError({ name: 'CryptoError' }), 'code'),
+    ],
+  ])('an unrelated error is still repeated: %s', async (_name, create) => {
+    expect(await callsOf(create())).toEqual(REPEATED);
+  });
+
+  it('a code from a polluted Object.prototype makes no CryptoError', async () => {
+    const error = foreignError({ name: 'CryptoError' });
+    Object.defineProperty(Object.prototype, 'code', {
+      value: 'DECRYPTION_FAILED',
+      configurable: true,
+    });
+    try {
+      expect(await callsOf(error)).toEqual(REPEATED);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, 'code');
+    }
+  });
+
+  // JSON keeps `name`, `type` and `code` of a CryptoError, and nothing else. An
+  // error of another realm, such as a `vm` context, is an `Error` there only.
+  it.each<[string, Record<string, unknown>, number]>([
+    ['a wrong password', { name: 'CryptoError', code: 'DECRYPTION_FAILED' }, 1],
+    [
+      'a failure that can go away',
+      {
+        name: 'CryptoError',
+        code: 'FILE_ENCRYPTION_FAILED',
+        cause: { code: 'EBUSY' },
+      },
+      4,
+    ],
+    ['an output that may be damaged', { code: 'OUTPUT_COPY_INCOMPLETE' }, 1],
+    ['an output that is complete', { code: 'TEMP_FILE_NOT_REMOVED' }, 1],
+    ['a code without the name', { code: 'DECRYPTION_FAILED' }, 4],
+  ])(
+    'a value that is no Error in this realm is judged as it was thrown: %s',
+    async (_name, properties, times) => {
+      const thrown: Record<string, unknown> = {
+        'a plain object': { ...properties },
+        'an error of another realm': Object.assign(
+          vm.runInNewContext('new Error("failed")') as Error,
+          properties
+        ),
+      };
+      for (const [kind, value] of Object.entries(thrown)) {
+        expect([kind, value instanceof Error]).toEqual([kind, false]);
+        const { calls, outcome } = await countCalls(() => {
+          throw value;
+        });
+        expect({ kind, calls }).toEqual({ kind, calls: times });
+        // The caller gets an `Error` with it as the cause, as for any such value.
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).cause).toBe(value);
+      }
+    }
+  );
+
+  it('an error of a class derived from that of this copy needs no name', async () => {
+    class DerivedError extends CryptoError {
+      public override readonly name = 'DerivedError';
+    }
+    const error = new DerivedError(
+      'failed',
+      CryptoErrorType.DECRYPTION_FAILED,
+      'DECRYPTION_FAILED'
+    );
+    expect(await callsOf(error)).toEqual(NOT_REPEATED);
+  });
+
+  it.each(['cause', 'code'])(
+    'an error of this copy whose %s cannot be read arrives itself',
+    async property => {
+      const error = unreadable(
+        new CryptoError('failed', CryptoErrorType.FILE_ERROR, 'SOME_FAILURE'),
+        property
+      );
+      expect(await callsOf(error)).toEqual(NOT_REPEATED);
+    }
+  );
+});
+
+/**
+ * The rest runs in Node itself, on the built package: a copy of it in a folder
+ * of its own, installed as an application would have it. Nothing is mocked there.
+ */
+describe('across the borders of a copy and of a thread', () => {
+  const APP = at('app');
+  const COPY = path.join(APP, 'node_modules', '@hiprax', 'crypto');
+  const DERIVATIONS = path.join(APP, 'derivations');
+
+  /** Counts every PBKDF2 derivation of the process, in all of its threads. */
+  const COUNTER = `
+    import crypto from 'node:crypto';
+    import { appendFileSync } from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const real = crypto.pbkdf2Sync;
+    crypto.pbkdf2Sync = (...args) => {
+      appendFileSync(process.env.DERIVATIONS, 'x');
+      return real(...args);
+    };
+    syncBuiltinESMExports();`;
+
+  /** What both programs need; `counted` gives the derivations of one call. */
+  const COMMON = `
+    import { appendFileSync, statSync } from 'node:fs';
+    import { CryptoError, CryptoManager, retryWithBackoff } from ${JSON.stringify(
+      pathToFileURL(path.join(process.cwd(), 'dist', 'index.js')).href
+    )};
+    const derivations = () => {
+      appendFileSync(process.env.DERIVATIONS, '');
+      return statSync(process.env.DERIVATIONS).size;
+    };
+    const counted = async (retry, fn) => {
+      const before = derivations();
+      let calls = 0;
+      const outcome = await retry(async () => {
+        calls += 1;
+        return await fn();
+      }, { maxRetries: 3, baseDelay: 0 }).catch(error => error);
+      return { calls, derivations: derivations() - before, outcome };
+    };
+    const [RIGHT, WRONG] = ${JSON.stringify([PASSWORD, WRONG_PASSWORD])};`;
+
+  beforeAll(() => {
+    realFs.mkdirSync(COPY, { recursive: true });
+    realFs.cpSync(path.join(process.cwd(), 'dist'), path.join(COPY, 'dist'), {
+      recursive: true,
+    });
+    realFs.copyFileSync(
+      path.join(process.cwd(), 'package.json'),
+      path.join(COPY, 'package.json')
+    );
+    // A package of its own: in a checkout that contains the temp directory, Node
+    // would take `@hiprax/crypto` for the checkout itself.
+    realFs.writeFileSync(path.join(APP, 'package.json'), '{"private":true}');
+    realFs.writeFileSync(path.join(APP, 'counter.mjs'), COUNTER);
+  });
+
+  /** Run a program in {@link APP}; what it prints is JSON. */
+  function run(program: string): unknown {
+    const file = path.join(APP, 'main.mjs');
+    realFs.writeFileSync(file, program);
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      ['--import', pathToFileURL(path.join(APP, 'counter.mjs')).href, file],
+      {
+        // The programs write relative paths.
+        cwd: APP,
+        encoding: 'utf8',
+        env: { ...process.env, NODE_OPTIONS: '', DERIVATIONS },
+        // A guard against a hang, not a time limit: a busy host may be slow.
+        timeout: 240_000,
+      }
+    );
+    expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+    return JSON.parse(stdout);
+  }
+
+  it('an error of a second copy is treated like one of the first', () => {
+    const report = run(`${COMMON}
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import * as copy from '@hiprax/crypto';
+
+      const cm = new copy.CryptoManager({ pbkdf2Iterations: 1000 });
+      const sealed = cm.encryptTextSync('text', RIGHT);
+      const wrong = await counted(retryWithBackoff, () => cm.decryptTextSync(sealed, WRONG));
+
+      // The system says once that the input is in use.
+      fs.writeFileSync('plain', 'text');
+      const { openSync } = fs;
+      let refusals = 0;
+      fs.openSync = (...args) => {
+        if (args[0] === 'plain' && refusals === 0) {
+          refusals += 1;
+          throw Object.assign(new Error('EBUSY: injected'), { code: 'EBUSY' });
+        }
+        return openSync(...args);
+      };
+      syncBuiltinESMExports();
+      const busy = await counted(retryWithBackoff, () => cm.encryptFileSync('plain', 'sealed', RIGHT));
+
+      let failures = 0;
+      const unrelated = await counted(retryWithBackoff, () => {
+        failures += 1;
+        if (failures === 1) throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+        return 'recovered';
+      });
+
+      console.log(JSON.stringify({
+        anotherClass: copy.CryptoError !== CryptoError,
+        wrong: {
+          ...wrong,
+          outcome: [
+            wrong.outcome instanceof copy.CryptoError,
+            wrong.outcome instanceof CryptoError,
+            wrong.outcome.type,
+            wrong.outcome.code,
+          ],
+        },
+        busy: { ...busy, refusals, sealed: fs.existsSync('sealed') },
+        unrelated,
+      }));`);
+    expect(report).toEqual({
+      anotherClass: true,
+      wrong: {
+        calls: 1,
+        derivations: 1,
+        outcome: [true, false, 'DECRYPTION_FAILED', 'DECRYPTION_FAILED'],
+      },
+      busy: { calls: 2, derivations: 1, refusals: 1, sealed: true },
+      unrelated: { calls: 2, derivations: 0, outcome: 'recovered' },
+    });
+    expect(realFs.existsSync(path.join(APP, 'sealed'))).toBe(true);
+  }, 300_000);
+
+  /** The code blocks of the README section with this heading. */
+  function readmeExamples(heading: string): string[] {
+    const readme = realFs.readFileSync(
+      path.join(process.cwd(), 'README.md'),
+      'utf8'
+    );
+    const [, section] = readme.split(`\n${heading}\n`);
+    if (section === undefined) {
+      throw new Error(`README.md has no heading ${heading}`);
+    }
+    const [text] = section.split(/\n#{1,6} /) as [string];
+    return [...text.matchAll(/\n```typescript\n(.*?)\n```/gs)].map(
+      ([, code]) => code as string
+    );
+  }
+
+  it('the worker of the README hands over a CryptoError that is one', () => {
+    const [worker, caller, ...others] = readmeExamples(
+      '#### Decrypting PBKDF2-format ciphertext without blocking'
+    ) as [string, string];
+    expect(others).toEqual([]);
+    expect(worker).toMatch(/^\/\/ worker\.mjs\n/);
+    expect(caller).toMatch(/^\/\/ caller\n/);
+    // The worker is JavaScript and runs as it stands.
+    realFs.writeFileSync(path.join(APP, 'worker.mjs'), worker);
+    realFs.writeFileSync(
+      path.join(APP, 'caller.mjs'),
+      ts.transpileModule(`${caller}\nexport { decryptInWorker };`, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ESNext,
+        },
+      }).outputText
+    );
+
+    const report = run(`
+      import { CryptoError, CryptoManager, retryWithBackoff } from '@hiprax/crypto';
+      import { decryptInWorker } from './caller.mjs';
+      ${COMMON.replace(/import \{ CryptoError.*\n/, '')}
+      const cm = new CryptoManager({ pbkdf2Iterations: 1000 });
+      const sealed = cm.encryptTextSync('text', RIGHT);
+      const sealedNothing = cm.encryptTextSync('', RIGHT);
+      let direct;
+      try {
+        cm.decryptTextSync(sealed, WRONG);
+      } catch (error) {
+        direct = error;
+      }
+      const wrong = await counted(retryWithBackoff, () => decryptInWorker(sealed, WRONG));
+      console.log(JSON.stringify({
+        right: await counted(retryWithBackoff, () => decryptInWorker(sealed, RIGHT)),
+        empty: await counted(retryWithBackoff, () => decryptInWorker(sealedNothing, RIGHT)),
+        wrong: {
+          ...wrong,
+          outcome: {
+            isCryptoError: wrong.outcome instanceof CryptoError,
+            type: wrong.outcome.type,
+            code: wrong.outcome.code,
+            sameMessage: wrong.outcome.message === direct.message,
+          },
+        },
+      }));`);
+    expect(report).toEqual({
+      right: { calls: 1, derivations: 1, outcome: 'text' },
+      empty: { calls: 1, derivations: 1, outcome: '' },
+      wrong: {
+        calls: 1,
+        derivations: 1,
+        outcome: {
+          isCryptoError: true,
+          type: 'DECRYPTION_FAILED',
+          code: 'DECRYPTION_FAILED',
+          sameMessage: true,
+        },
+      },
+    });
+  }, 300_000);
 });
 
 // ---------------------------------------------------------------------------

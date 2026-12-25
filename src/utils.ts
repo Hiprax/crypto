@@ -938,61 +938,79 @@ const NEVER_RETRY_CODES: ReadonlySet<unknown> = new Set([
 ]);
 
 /**
- * Whether `error` carries one of the {@link NEVER_RETRY_CODES}. Such an error is
- * marked as well (see `progress-mark.ts`), but one from a second copy of this
- * package is unknown to the marks of this copy, and is no instance of its
- * `CryptoError` either. Any error can get here, also one that cannot be read.
+ * A property of something that was thrown, read like an option, so a polluted
+ * `Object.prototype` supplies nothing. `undefined` if there is none, or if it
+ * cannot be read: JavaScript throws any value, also `null`, or an object with a
+ * getter that throws. What goes wrong here must not replace the failure itself.
  */
-function hasNeverRetryCode(error: Error): boolean {
+function propertyOf(thrown: unknown, key: string): unknown {
   try {
-    return NEVER_RETRY_CODES.has(
-      readOption(error as Error & { code?: unknown }, 'code')
-    );
+    return readOption(thrown as Record<string, unknown>, key);
   } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Is this a `CryptoError`, of this copy of the package or of any other?
+ *
+ * Two versions in one dependency tree, or two bundles, have a class each, and an
+ * error that crossed a thread, a realm or JSON has none, so `instanceof` alone
+ * would take their errors for unrelated ones. The class of every copy sets the name
+ * `CryptoError` and a code that is a string; that is enough. An error posted from a
+ * worker loses both and cannot be recognised, see "Decrypting PBKDF2-format
+ * ciphertext without blocking" in README.
+ */
+function isCryptoError(thrown: unknown): boolean {
+  try {
+    if (thrown instanceof CryptoError) {
+      return true;
+    }
+  } catch {
+    // An object that cannot be inspected, such as a revoked `Proxy`.
     return false;
   }
+  return (
+    propertyOf(thrown, 'name') === 'CryptoError' &&
+    typeof propertyOf(thrown, 'code') === 'string'
+  );
 }
 
 /**
  * Default retry policy used by {@link retryWithBackoff} when the
  * caller does not supply an explicit `shouldRetry` predicate.
  *
- * A `CryptoError` is retried only on evidence that the same call can succeed
- * later: its `cause` is one of the {@link TRANSIENT_ERROR_CODES}, or no Argon2id
- * provider could be loaded (the loader tries again on the next call, which costs
- * little: at most about an eighth of a second of waiting). Every other
+ * A `CryptoError` ({@link isCryptoError}) is retried only on evidence that the same
+ * call can succeed later: its `cause` is one of the {@link TRANSIENT_ERROR_CODES},
+ * or no Argon2id provider could be loaded (the loader tries again on the next call,
+ * which costs little: at most about an eighth of a second of waiting). Every other
  * `CryptoError`, whatever its type, is taken to have a fixed reason. Repeating it
  * repeats the cost, and a wrong password costs a full key derivation each time,
  * which an attacker who controls the input could use.
  *
- * An error that is not a `CryptoError` says nothing about its reason, usually
- * comes from the caller's own code, and is retried. There are two exceptions: the
- * codes of {@link hasNeverRetryCode}, and what a progress callback threw. That is
- * decided in {@link retryWithBackoff}, because this function does not get to see
- * a thrown value that is not an `Error`.
+ * Anything else says nothing about its reason, usually comes from the caller's own
+ * code, and is retried. There are two exceptions. One is a value with one of the
+ * {@link NEVER_RETRY_CODES}: the errors of this copy with these codes are marked as
+ * well (see `progress-mark.ts`), but its marks do not know those of another copy.
+ * The other is what a progress callback threw, and {@link retryWithBackoff} decides
+ * that by the mark.
  *
- * Only the direct cause counts. `cause` and `code` are read like options, so a
- * polluted `Object.prototype` cannot make every failure look transient.
+ * Only the direct cause counts.
  *
- * @param error - The error captured from the most recent attempt
- * @returns `true` if the error should trigger another retry attempt,
+ * @param thrown - What the most recent attempt threw, as it was thrown
+ * @returns `true` if it should trigger another retry attempt,
  *          `false` if `retryWithBackoff` should give up immediately.
  */
-function defaultShouldRetry(error: Error): boolean {
-  if (hasNeverRetryCode(error)) {
+function defaultShouldRetry(thrown: unknown): boolean {
+  const code = propertyOf(thrown, 'code');
+  if (NEVER_RETRY_CODES.has(code)) {
     return false;
   }
-  if (!(error instanceof CryptoError)) {
+  if (!isCryptoError(thrown) || code === 'ARGON2_NOT_AVAILABLE') {
     return true;
   }
-  if (error.code === 'ARGON2_NOT_AVAILABLE') {
-    return true;
-  }
-  const cause = readOption(error, 'cause');
-  return (
-    typeof cause === 'object' &&
-    cause !== null &&
-    TRANSIENT_ERROR_CODES.has(readOption(cause as { code?: unknown }, 'code'))
+  return TRANSIENT_ERROR_CODES.has(
+    propertyOf(propertyOf(thrown, 'cause'), 'code')
   );
 }
 
@@ -1072,6 +1090,11 @@ function toError(thrown: unknown): Error {
  * `ARGON2_NOT_AVAILABLE`. Every other one, such as a wrong password, damaged
  * data, a refused setting or a full disk, is re-thrown at once.
  *
+ * A value counts as a `CryptoError` also if it only looks like one: its `name` is
+ * `CryptoError` and its `code` is a string. That covers the errors of another copy
+ * of this package. It does not cover an error that a worker thread sent with
+ * `postMessage`, which arrives without both: rebuild it as README shows.
+ *
  * Never repeated by default, whatever the `cause`: `OUTPUT_COPY_INCOMPLETE` and
  * `TEMP_FILE_NOT_REMOVED`, because the output may already have been written to.
  *
@@ -1079,9 +1102,11 @@ function toError(thrown: unknown): Error {
  * cancelled it, the loop ends, and what the file method failed with is re-thrown
  * as it is (see `ProgressCallback`), also if it is not an `Error`. Repeating the
  * call would override the cancel and, if that came after a file had been encrypted
- * in place, encrypt it once more. The value is recognised by identity. So the call
- * is repeated if `fn` puts it into an error of its own, or if `fn` itself waits
- * for the promise of an async callback and that rejects with a primitive.
+ * in place, encrypt it once more. The value is recognised by identity, and only by
+ * the copy of this package whose file method was cancelled. So the call is repeated
+ * if `fn` puts it into an error of its own, if it uses the file method of another
+ * copy, or if it waits itself for the promise of an async callback and that rejects
+ * with a primitive.
  *
  * To decide yourself, pass `config.shouldRetry`, which replaces all of this. It
  * may return a promise, and an error of its own ends the loop. `() => true`
@@ -1108,16 +1133,19 @@ export async function retryWithBackoff<T>(
     try {
       return await fn();
     } catch (thrown) {
-      // Asked about the value as it was thrown: `toError` may put it into a new
-      // error, which carries no mark.
-      if (
-        shouldRetry === defaultShouldRetry &&
-        (isProgressThrow(thrown) || isNeverRetry(thrown))
-      ) {
+      // The default policy judges the value as it was thrown: `toError` may put it
+      // into a new error, which has neither its mark nor its name and code.
+      const byDefault = shouldRetry === defaultShouldRetry;
+      if (byDefault && (isProgressThrow(thrown) || isNeverRetry(thrown))) {
         throw thrown;
       }
       const error = toError(thrown);
-      if (attempt === maxRetries || !(await shouldRetry(error, attempt))) {
+      if (
+        attempt === maxRetries ||
+        !(byDefault
+          ? defaultShouldRetry(thrown)
+          : await shouldRetry(error, attempt))
+      ) {
         throw error;
       }
       await sleep(Math.min(baseDelay * 2 ** attempt, MAX_TIMER_DELAY_MS));
@@ -1153,24 +1181,118 @@ export async function getFileInfo(filePath: string): Promise<FileInfo> {
 }
 
 /**
+ * The highest score of a password that {@link repeatedBlockLength} or
+ * {@link isCommonPassword} recognises.
+ */
+const MAX_WEAK_SCORE = 2;
+
+/** The longest block {@link repeatedBlockLength} looks for, in UTF-16 units. */
+const MAX_REPEATED_BLOCK = 10;
+
+/**
+ * Some of the first passwords anyone tries, in lower case and without what people
+ * put behind them. Each one ends in a letter; {@link isCommonPassword} needs that.
+ */
+const COMMON_PASSWORDS: readonly string[] = [
+  'password',
+  'passw0rd',
+  'qwerty',
+  'qwertyuiop',
+  'letmein',
+  'welcome',
+  'admin',
+  'administrator',
+  'iloveyou',
+  'monkey',
+  'dragon',
+  'sunshine',
+  'princess',
+  'football',
+  'baseball',
+  'master',
+  'shadow',
+  'superman',
+  'batman',
+  'trustno',
+  'login',
+  'secret',
+  'changeme',
+  'starwars',
+  'abc',
+];
+
+/**
+ * The length of the shortest block that gives the whole password when it is
+ * repeated: at least two complete copies, and possibly the start of one more. 0 if
+ * there is none of up to {@link MAX_REPEATED_BLOCK} units.
+ *
+ * A string repeats every `length` units if it starts with what is left of it after
+ * the first `length`. One comparison for each length, so the time grows in
+ * proportion to the password, which may come from a request.
+ */
+function repeatedBlockLength(password: string): number {
+  for (
+    let length = 1;
+    length <= MAX_REPEATED_BLOCK && 2 * length <= password.length;
+    length++
+  ) {
+    if (password.startsWith(password.slice(length))) {
+      return length;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Is this one of the {@link COMMON_PASSWORDS}, in any case and with any digits,
+ * signs and spaces behind its last letter?
+ *
+ * The rest is searched for a letter only behind a word that fits, which is at most
+ * twice (`qwerty` and `qwertyuiop`, for example), so the time grows in proportion
+ * to the password. An expression such as `/\P{L}+$/u` would start again at every
+ * character.
+ */
+function isCommonPassword(password: string): boolean {
+  return COMMON_PASSWORDS.some(
+    common =>
+      password.slice(0, common.length).toLowerCase() === common &&
+      !/\p{L}/u.test(password.slice(common.length))
+  );
+}
+
+/**
  * Validate password strength with detailed feedback.
  *
  * `isValid` is computed from the same two acceptance rules as
- * `isValidPassword` in `crypto-manager.ts` — a password is accepted if
- * EITHER:
+ * `isValidPassword` in `core.ts`: a password is accepted if EITHER:
  *
- *  1. **Passphrase rule (NIST SP 800-63B style):** length ≥ 20, regardless
- *     of character composition.
- *  2. **Composition rule:** length ≥ 8 AND contains at least one uppercase
+ *  1. **Passphrase rule:** length >= 20, regardless of character composition.
+ *  2. **Composition rule:** length >= 8 AND contains at least one uppercase
  *     letter, one lowercase letter, one digit, and one non-alphanumeric
  *     character (`[^A-Za-z0-9]`).
  *
- * `score` (0–5) and `feedback` are **advisory** — they surface stylistic
- * weaknesses such as repeated-character patterns that `isValid` intentionally
- * ignores. A password may have `isValid: true` while still carrying a
- * `feedback` entry (e.g. "Avoid repeated characters") or a score below 5.
- * UI code should gate on `isValid` and use `score` / `feedback` for
- * guidance only.
+ * **Neither rule says that a password is hard to guess.** Twenty times `a` and
+ * `Password1!` meet a rule each. NIST SP 800-63B, which asks for length instead of
+ * composition rules, also requires a comparison with a list of commonly used,
+ * expected and compromised passwords. This library does not do that for you: check
+ * a password that a person chose against such a list yourself.
+ *
+ * `score` (0-5) and `feedback` are **advisory**: they show weaknesses that
+ * `isValid` ignores on purpose, so a password can have `isValid: true` and still a
+ * `feedback` entry (e.g. "Avoid repeated characters") or a score below 5. Decide
+ * with `isValid`, and use `score` and `feedback` for guidance only.
+ *
+ * The score is at most 2, with an entry in `feedback`, for a password of any length
+ * that is
+ *
+ *  - one block of 1 to 10 UTF-16 units, repeated: at least two complete copies, and
+ *    possibly the start of one more (`abcabcabc`), or
+ *  - one of 25 very common passwords, in any case and with any digits, signs and
+ *    spaces behind its last letter (`Password2025!`).
+ *
+ * Nothing else caps the score: not a sequence such as `abcdefgh`, not a common
+ * password with something in front of it, and none beyond those 25. A score of 5
+ * therefore does not mean that the password is strong.
  *
  * The "special character" check accepts any character outside the
  * alphanumeric class (`[^A-Za-z0-9]`), broader than the previous narrow
@@ -1179,7 +1301,7 @@ export async function getFileInfo(filePath: string): Promise<FileInfo> {
  *
  * @param password - Password to validate
  * @returns Object with `isValid` (mirrors `isValidPassword` exactly),
- *          `score` (advisory, 0–5), and `feedback` (advisory strings)
+ *          `score` (advisory, 0-5), and `feedback` (advisory strings)
  */
 export function validatePasswordStrength(password: string): {
   isValid: boolean;
@@ -1197,14 +1319,25 @@ export function validatePasswordStrength(password: string): {
     };
   }
 
-  // NIST SP 800-63B style: a long passphrase is accepted on length alone.
-  // Score 5 (the cap) and emit no negative feedback so callers can
-  // confidently treat the result as valid.
+  const blockLength = repeatedBlockLength(password);
+  const patterns: string[] = [];
+  if (blockLength === 1) {
+    patterns.push('Avoid using the same character repeatedly');
+  } else if (blockLength > 1) {
+    patterns.push('Avoid repeating the same group of characters');
+  }
+  if (isCommonPassword(password)) {
+    patterns.push('Avoid common passwords');
+  }
+  const maxScore = patterns.length === 0 ? 5 : MAX_WEAK_SCORE;
+
+  // The passphrase rule of `isValidPassword`: accepted whatever it is made of, so
+  // there is no advice about character categories, only about the two patterns.
   if (password.length >= 20) {
     return {
       isValid: true,
-      score: 5,
-      feedback: [],
+      score: maxScore,
+      feedback: patterns,
     };
   }
 
@@ -1271,14 +1404,14 @@ export function validatePasswordStrength(password: string): {
     feedback.push('Avoid repeated characters');
   }
 
-  if (/^(.)\1+$/.test(password)) {
+  if (blockLength === 1) {
     score -= 2;
-    feedback.push('Avoid using the same character repeatedly');
   }
+  feedback.push(...patterns);
 
   return {
     isValid,
-    score: Math.max(0, Math.min(5, score)),
+    score: Math.max(0, Math.min(maxScore, score)),
     feedback,
   };
 }

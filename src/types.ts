@@ -416,7 +416,8 @@ export interface EncryptionParameters {
  * was thrown; a primitive, such as a string, arrives as the `cause` of an `Error`.
  * Nothing is written to the output path, with one exception: the last event comes
  * after the output is in place, so a throw there cannot undo it.
- * `retryWithBackoff` does not repeat a cancelled call by default.
+ * `retryWithBackoff` of the same copy of this package does not repeat a cancelled
+ * call by default.
  *
  * **An async function is accepted, but not waited for.** If it rejects,
  * `encryptFile` and `decryptFile` are cancelled as by a throw, provided they see
@@ -463,7 +464,9 @@ export interface RetryConfig {
    * the `code` `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or
    * `ETIMEDOUT`, or when its own `code` is `ARGON2_NOT_AVAILABLE`; every
    * error that is not a `CryptoError` is retried, except after a cancel by
-   * a progress callback. Never retried, whatever the `cause`, is an error with
+   * a progress callback. A value whose `name` is `CryptoError` and whose `code`
+   * is a string counts as a `CryptoError` too, for example one of another copy
+   * of this package. Never retried, whatever the `cause`, is an error with
    * the code `OUTPUT_COPY_INCOMPLETE` or `TEMP_FILE_NOT_REMOVED`, because the
    * output may already have been written to. A predicate replaces that policy
    * completely: `() => true` retries everything, a wrong password, a cancelled

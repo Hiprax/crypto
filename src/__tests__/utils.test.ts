@@ -33,9 +33,11 @@ import { CryptoError, CryptoErrorType } from '../types';
 import { CryptoManager, isValidPassword } from '../crypto-manager';
 import { writeFile, unlink } from 'node:fs/promises';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import nodeCrypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
+import { pathToFileURL } from 'node:url';
 import fc from 'fast-check';
 
 // Unique per-suite scratch directory. mkdtempSync creates the directory
@@ -1520,6 +1522,11 @@ describe('Utils', () => {
         'aaaaaaaaaaaaaaaaaaaa',
         // 8 chars, all 4 categories, no repeats
         'Ab1!dcef',
+        // The score is capped, the verdict is not
+        'Password1!',
+        'PASSWORD123!!',
+        'Qwerty12345!',
+        'abcabcabcabcabcabcabcabc',
       ];
       expect.assertions(battery.length + 1); // +1 for the null case below
       for (const pw of battery) {
@@ -1548,6 +1555,231 @@ describe('Utils', () => {
       expect(result.isValid).toBe(true);
       expect(result.feedback).toContain('Avoid repeated characters');
     });
+  });
+
+  // The score is shown to people, often as a coloured bar. Both acceptance rules
+  // let `Password1!` and twenty times `a` through, so the score has to tell what
+  // `isValid` does not.
+  describe('validatePasswordStrength: repeated and common passwords', () => {
+    const SAME_CHARACTER = 'Avoid using the same character repeatedly';
+    const SAME_GROUP = 'Avoid repeating the same group of characters';
+    const COMMON = 'Avoid common passwords';
+
+    /** The verdict of the score, beside that of the rule that decides. */
+    const judge = (
+      password: string
+    ): ReturnType<typeof validatePasswordStrength> & { accepted: boolean } => ({
+      ...validatePasswordStrength(password),
+      accepted: isValidPassword(password),
+    });
+
+    it.each<[string, string, boolean, string[]]>([
+      ['Password1!', 'Password1!', true, [COMMON]],
+      [
+        'PASSWORD123!!',
+        'PASSWORD123!!',
+        false,
+        ['Password must contain at least one lowercase letter', COMMON],
+      ],
+      ['Qwerty12345!', 'Qwerty12345!', true, [COMMON]],
+      [
+        'Passw0rd!!!',
+        'Passw0rd!!!',
+        true,
+        ['Avoid repeated characters', COMMON],
+      ],
+      ['Password and 12 digits', 'Password202420252026', true, [COMMON]],
+      [
+        'password and 10,000 digits',
+        `password${'7'.repeat(1e4)}`,
+        true,
+        [COMMON],
+      ],
+      [
+        'a common word and an emoji',
+        `Letmein1${'\u{1f600}'.repeat(2)}`,
+        true,
+        [COMMON],
+      ],
+      ['20 times a', 'a'.repeat(20), true, [SAME_CHARACTER]],
+      ['10,000 times a', 'a'.repeat(1e4), true, [SAME_CHARACTER]],
+      ['8 times abc', 'abc'.repeat(8), true, [SAME_GROUP]],
+      ['Ab1! twice', 'Ab1!Ab1!', true, [SAME_GROUP]],
+      ['10 times one emoji', '\u{1f600}'.repeat(10), true, [SAME_GROUP]],
+    ])(
+      '%s scores 2, says why, and is accepted or refused as before',
+      (_name, password, accepted, feedback) => {
+        expect(judge(password)).toEqual({
+          isValid: accepted,
+          accepted,
+          score: 2,
+          feedback,
+        });
+      }
+    );
+
+    it.each([
+      'password',
+      'passw0rd',
+      'qwerty',
+      'qwertyuiop',
+      'letmein',
+      'welcome',
+      'admin',
+      'administrator',
+      'iloveyou',
+      'monkey',
+      'dragon',
+      'sunshine',
+      'princess',
+      'football',
+      'baseball',
+      'master',
+      'shadow',
+      'superman',
+      'batman',
+      'trustno',
+      'login',
+      'secret',
+      'changeme',
+      'starwars',
+      'abc',
+    ])(
+      '%s is a common password in any case, with any digits and signs behind it',
+      word => {
+        const capital = `${word.slice(0, 1).toUpperCase()}${word.slice(1)}`;
+        for (const password of [
+          word,
+          word.toUpperCase(),
+          `${capital}1`,
+          `${capital}2025!?`,
+          `${capital} 1 2 3 4 5 6 7 8 9 0`,
+        ]) {
+          const { isValid, accepted, score, feedback } = judge(password);
+          expect({ password, capped: score <= 2, isValid }).toEqual({
+            password,
+            capped: true,
+            isValid: accepted,
+          });
+          expect(feedback.at(-1)).toBe(COMMON);
+        }
+      }
+    );
+
+    // A person who is told "too common" about a good password stops listening.
+    it.each([
+      ['a passphrase', 'correct horse battery staple longer'],
+      ['another passphrase', 'marble oyster lantern quilt'],
+      ['a common word in the middle', 'xPassword1!'],
+      ['a letter behind the common word', 'Passwords1!'],
+      ['a letter of another alphabet behind it', 'Password1!\u0416'],
+      ['the example of the README', 'MyPassword123!'],
+      ['a common word at the start of a passphrase', 'password lantern quilt'],
+      ['a common word twice, with two endings', 'Dragon1!Dragon2?'],
+      ['the alphabet', 'abcdefghijklmnopqrstuvwxyz'],
+      ['a sequence of letters and one of digits', 'Abcd1234!'],
+      ['a row of the keyboard and half of the next', 'qwertyuiopasdfghjkl;'],
+      ['the same character first and last', 'Ab1!xyzA'],
+      ['a repetition with one more character', `${'abc'.repeat(8)}!`],
+    ])('%s keeps 5 and gets no feedback', (_name, password) => {
+      expect(judge(password)).toEqual({
+        isValid: true,
+        accepted: true,
+        score: 5,
+        feedback: [],
+      });
+    });
+
+    it.each([
+      ['two copies of 9 characters', 'Ab1!efghi'.repeat(2), true],
+      ['two copies of 9 but for the last one', 'Ab1!efghiAb1!efgh', false],
+      ['two copies of 10 characters', 'Ab1!efghij'.repeat(2), true],
+      ['three copies, the last cut short', 'Ab1!efghijAb1!efghijAb1!', true],
+      ['two copies of 11 characters', 'Ab1!efghijk'.repeat(2), false],
+      ['two copies with one other character', 'Ab1!efghijAb1!efghiX', false],
+    ])('%s: a repetition or not', (_name, password, repeated) => {
+      expect(judge(password)).toEqual({
+        isValid: true,
+        accepted: true,
+        score: repeated ? 2 : 5,
+        feedback: repeated ? [SAME_GROUP] : [],
+      });
+    });
+
+    it('never raises a score that is lower for other reasons', () => {
+      expect(judge('secret').score).toBe(1);
+      expect(judge('aaaaaaaa').score).toBe(0);
+      expect(judge('ababab').score).toBe(1);
+    });
+
+    it('caps every repeated block and accepts it as isValidPassword does', () => {
+      fc.assert(
+        fc.property(
+          fc.string({ unit: 'binary', minLength: 1, maxLength: 5 }),
+          fc.integer({ min: 2, max: 30 }),
+          fc.nat(),
+          (block, copies, cut) => {
+            const { isValid, accepted, score, feedback } = judge(
+              block.repeat(copies) + block.slice(0, cut % block.length)
+            );
+            expect(isValid).toBe(accepted);
+            expect(score).toBeLessThanOrEqual(2);
+            expect(feedback).not.toEqual([]);
+          }
+        ),
+        { seed: 0x5f30, numRuns: 1000 }
+      );
+    });
+
+    // A password can come from a request, and its length may be unlimited. The
+    // inputs that do not match lead an expression that starts again at each
+    // character, or at each copy of a block, into time that grows with the square
+    // of the length.
+    it('takes no time worth mentioning for a password of a million characters', () => {
+      const { status, stdout, stderr } = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '--eval',
+          `const { validatePasswordStrength } = await import(process.argv[1]);
+           const n = 2 ** 20;
+           const inputs = {
+             'digits, then a letter': '1'.repeat(n) + 'a',
+             'digits and signs, then a letter': '1!'.repeat(n / 2) + 'a',
+             'common, digits, then a letter': 'password' + '1'.repeat(n) + 'a',
+             'common, then digits': 'password' + '1'.repeat(n),
+             'one character, then another': 'a'.repeat(n) + 'b',
+             'a block, then another character': 'abcdefghij'.repeat(n / 8) + 'X',
+             'a block': 'abcdefghij'.repeat(n / 8),
+           };
+           for (const [name, password] of Object.entries(inputs)) {
+             const { isValid, score } = validatePasswordStrength(password);
+             console.log(name + ': ' + isValid + ' ' + score);
+           }`,
+          pathToFileURL(path.join(process.cwd(), 'dist', 'utils.js')).href,
+        ],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, NODE_OPTIONS: '' },
+          // A guard against a hang, not a time limit: a busy host may be slow. An
+          // expression in quadratic time would need about half an hour.
+          timeout: 240_000,
+        }
+      );
+      expect({ status, stderr, lines: stdout.trim().split('\n') }).toEqual({
+        status: 0,
+        stderr: '',
+        lines: [
+          'digits, then a letter: true 5',
+          'digits and signs, then a letter: true 5',
+          'common, digits, then a letter: true 5',
+          'common, then digits: true 2',
+          'one character, then another: true 5',
+          'a block, then another character: true 5',
+          'a block: true 2',
+        ],
+      });
+    }, 300_000);
   });
 
   describe('sha256 - additional cases', () => {

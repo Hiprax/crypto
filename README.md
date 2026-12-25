@@ -38,7 +38,7 @@
 - 📁 **Streaming file encryption AND decryption** (bounded memory regardless of file size). The output is written to a temp file and renamed into place once it is complete; [Output files](#output-files) has the exact rules, what a crash can leave behind and how Windows differs
 - 📦 **Container mode** — an optional authenticated v2 envelope with confidential metadata (filename/mime) and an embedded, re-verified plaintext hash ([details](#-container-mode-v2-envelope))
 - 🛡️ **Memory-safe** operations with secure clearing
-- ✅ **Strong password** validation with detailed feedback
+- ✅ **Password** rules, and a score with detailed feedback
 - 🔄 **Cross-platform** compatibility
 - 📝 **Full TypeScript** support with strict typing
 - 🧪 **Comprehensive testing** — 2,889 tests: 2,838 in the Node suite (42 files, Jest) plus 51 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 93% branches / 98% functions / 98% lines)
@@ -654,7 +654,7 @@ console.log(new TextDecoder().decode(data)); // 'report contents'
 
 ##### `validatePassword(password: string): boolean`
 
-Validates password strength.
+Checks a password against the two [password requirements](#password-requirements). They do not tell whether it is easy to guess.
 
 ```typescript
 const isValid = crypto.validatePassword('MySecureP@ssw0rd123!');
@@ -929,8 +929,13 @@ const randomString = generateRandomString(32);
 
 // Validate password strength with detailed feedback
 const passwordCheck = validatePasswordStrength('MyPassword123!');
-console.log('Score:', passwordCheck.score); // 0-5
+console.log('Valid:', passwordCheck.isValid); // the same answer as isValidPassword
+console.log('Score:', passwordCheck.score); // 0-5, for guidance only
 console.log('Feedback:', passwordCheck.feedback); // Array of suggestions
+// The score is at most 2 for a repeated character or block, and for 25 very common
+// passwords with anything but letters behind them; "Password Requirements" says more.
+validatePasswordStrength('Password1!');
+// { isValid: true, score: 2, feedback: ['Avoid common passwords'] }
 
 // Generate UUID (v4 — 122 random bits; an identifier, NOT a bearer secret)
 const uuid = generateUUID();
@@ -1018,9 +1023,11 @@ console.log('Is Text:', fileInfo.isTextFile);
 
 > **What `retryWithBackoff` retries.** Every error that is not a `CryptoError` (with two exceptions, see below), and these `CryptoError`s: `ARGON2_NOT_AVAILABLE`, and any whose [`cause`](#the-original-error-cause) has the code `EAGAIN`, `EBUSY`, `EMFILE`, `ENFILE`, `EINTR` or `ETIMEDOUT` (a file in use, no free file descriptor, an interrupted call, a timeout). Every other `CryptoError` is re-thrown after the first call, whatever its type, for example after a wrong password (which costs a full key derivation each time), damaged data or a full disk. The system error code alone cannot show that a failure is permanent: an output path that is itself a [mount point](#output-files) also gives `EBUSY`, so that call is repeated until the retries are used up. A lock that Windows reports as `EPERM` is not retried. If your function throws something that is not an `Error`, that counts as an error too: it becomes the `cause` of a new `Error`.
 >
-> The first exception is an error with the code `OUTPUT_COPY_INCOMPLETE` or `TEMP_FILE_NOT_REMOVED`. It is not repeated, whatever its `cause`, also if it comes from a second copy of this package, because the [output](#output-files) may already have been written to. If every attempt fails, you get the error of the last one. A temp file that an earlier attempt could not delete is named only in the error of that attempt, so look at `leftoverPath` inside your function if you need to know.
+> A value also counts as a `CryptoError` if its `name` is `CryptoError` and its `code` is a string, although `instanceof` says no. So an error of a second copy of this package is treated like one of the first, and so is an error that was sent as JSON, which has no `cause`. An error that a worker thread sends with `postMessage` loses both: build a new one from its parts, as in [this example](#decrypting-pbkdf2-format-ciphertext-without-blocking).
 >
-> The second exception is a file method cancelled by its [progress callback](#throwing-inside-a-progress-callback-aborts-the-operation). It is not repeated, and what it failed with is re-thrown unchanged. That value is recognised by identity, so the call is repeated if your function puts it into an error of its own. It is also repeated if your function itself waits for the promise of an async callback and that rejects with a primitive, such as a string: reject with an `Error`.
+> The first exception is an error with the code `OUTPUT_COPY_INCOMPLETE` or `TEMP_FILE_NOT_REMOVED`. It is not repeated, whatever its `cause`, because the [output](#output-files) may already have been written to. If every attempt fails, you get the error of the last one. A temp file that an earlier attempt could not delete is named only in the error of that attempt, so look at `leftoverPath` inside your function if you need to know.
+>
+> The second exception is a file method cancelled by its [progress callback](#throwing-inside-a-progress-callback-aborts-the-operation). It is not repeated, and what it failed with is re-thrown unchanged. That value is recognised by identity, and only by the copy of this package whose file method was cancelled, so the call is repeated if your function puts it into an error of its own or uses the file method of another copy. It is also repeated if your function itself waits for the promise of an async callback and that rejects with a primitive, such as a string: reject with an `Error`.
 >
 > To decide yourself, pass `shouldRetry: (error, attempt) => boolean | Promise<boolean>`. It replaces this policy completely, so `() => true` also repeats a wrong password, a cancelled call and the two codes above. Return `false` for those two (and for your own cancel): if you work in place, a second call can encrypt the data twice or read a half-written file. A promise is waited for, and an error that `shouldRetry` itself throws or rejects with ends the retries.
 >
@@ -1390,7 +1397,7 @@ If the callback throws, the file method stops and fails with what you threw. The
 
 - **You get back the same value**, not a `CryptoError` around it, so `instanceof MyError` and `===` work. The library neither changes it nor looks into it: a frozen error, a function or an object of your own arrives as itself. Only a primitive, such as a string, arrives as the `cause` of a plain `Error`.
 - **An async callback may cancel too, but only in time.** TypeScript accepts an `async` function here. Nothing waits for it, but if it rejects, `encryptFile` and `decryptFile` are cancelled as by a throw, provided they see the rejection before the rename. A later rejection is ignored, and so is every rejection in `encryptFileSync` and `decryptFileSync`, which return before it can be seen. To cancel for certain, throw from a function that is not async.
-- **[`retryWithBackoff`](#utility-functions) does not repeat a cancelled call**, unless you pass a `shouldRetry` of your own that says so. Repeating it would override your cancel. If the cancel came in the last event of an encryption in place (`inputPath` equal to `outputPath`), it would also encrypt the file once more.
+- **[`retryWithBackoff`](#utility-functions) does not repeat a cancelled call**, unless you pass a `shouldRetry` of your own that says so, or the file method belongs to another copy of this package. Repeating it would override your cancel. If the cancel came in the last event of an encryption in place (`inputPath` equal to `outputPath`), it would also encrypt the file once more.
 - **A file error that comes after the cancel does not replace it.** You still get what you threw.
 
 If you want best-effort progress reporting that never aborts the underlying op, wrap your callback in a try/catch yourself:
@@ -1526,12 +1533,21 @@ v0 (legacy unversioned) ciphertexts are unaffected by either change — they alw
 
 A password is accepted if **either** of the following holds:
 
-1. **Passphrase rule (NIST SP 800-63B style)** — at least **20 characters**, regardless of character composition. This accepts XKCD-style multi-word passphrases like `correct horse battery staple longer` whose entropy comes from word choice rather than category mixing.
+1. **Passphrase rule** — at least **20 characters**, regardless of character composition. This accepts passphrases of several words like `correct horse battery staple longer`, which are strong if the words were chosen at random.
 2. **Composition rule** — at least **8 characters**, AND contains:
    - at least one uppercase letter (`[A-Z]`)
    - at least one lowercase letter (`[a-z]`)
    - at least one digit (`\d`)
    - at least one **non-alphanumeric** character (any character outside `[A-Za-z0-9]` — so `_`, `-`, `+`, `[`, `]`, non-ASCII punctuation, etc. all count as "special").
+
+**These rules do not tell whether a password is easy to guess.** `Password1!` meets the second one and twenty times `a` the first. NIST [SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver) asks for length instead of composition rules, but it also requires that a new password is compared with a list of commonly used, expected and compromised passwords. This library does not do that for you: if people choose the passwords, compare them with such a list before you use them here, or generate the password (see [`generateRandomString`](#utility-functions)).
+
+`validatePasswordStrength` can help a person choose. Its `isValid` is the answer of the two rules above, and its `score` (0 to 5) and `feedback` are advice. The score is at most 2, with an entry in `feedback`, if the whole password is
+
+- a block of 1 to 10 characters (UTF-16 units) that is repeated: at least two complete copies, and possibly the start of one more, or
+- one of 25 very common passwords such as `password`, `qwerty` or `letmein`, in any case and with any digits, signs and spaces behind its last letter.
+
+Nothing else caps the score, for example no sequence such as `abcdefgh`, so a score of 5 is not a proof of strength either.
 
 Validation runs in every method that encrypts with a password: `encryptText`, `encryptTextSync`, `encryptBytes`, `encryptContainer`, `encryptFile` and `encryptFileSync`. A password that meets neither rule is refused with `WEAK_PASSWORD` before anything is encrypted. These two rules do **not** apply to decryption, so that data stays readable if they ever become stricter, nor to the low-level `deriveKey` and `deriveKeySync`, which accept a password of any strength. All of these methods refuse the [passwords listed below](#passwords-that-are-refused).
 
@@ -1557,7 +1573,7 @@ Two kinds of password are refused before they are normalised and before a key is
 - **A lone surrogate** has no UTF-8 form. Every encoder writes U+FFFD (`\uFFFD`) for it, so passwords that differ only there would open the same data.
 - **Combining marks, and letters that join the one before them,** are sorted and composed when a password is normalised, on the calling thread and in time that can grow with the square of the run. A password of 100 KB could stop the process for seconds. The letters are the Hangul vowels U+1161 to U+1175, the Hangul final consonants U+11A8 to U+11C2, and the vowel signs U+16D67 and U+16D68 of Kirat Rai; marks and letters are counted together. No real password comes near the limit: Unicode calls 30 combining marks in a row "significantly beyond what is required for any linguistic or technical usage" ([UAX #15](https://www.unicode.org/reports/tr15/#Stream_Safe_Text_Format)), and a Korean syllable has at most two of these letters, behind a first consonant that ends the run. With the limit, the time grows in proportion to the length of the password, so still set a maximum length for one that comes from a request.
 
-`validatePassword` and `isValidPassword` judge the strength only and can return `true` for such a password. No option turns the refusal off.
+`validatePassword` and `isValidPassword` only check the two rules above and can return `true` for such a password. No option turns the refusal off.
 
 **Data sealed under such a password by version 1.10.0 or older can be recovered.**
 
@@ -2049,22 +2065,46 @@ synchronous call in a worker instead, which keeps the main loop free (measured:
 ```typescript
 // worker.mjs
 import { parentPort, workerData } from 'node:worker_threads';
-import { CryptoManager } from '@hiprax/crypto';
+import { CryptoError, CryptoManager } from '@hiprax/crypto';
+
 const cm = new CryptoManager();
-parentPort.postMessage(cm.decryptTextSync(workerData.blob, workerData.password));
+try {
+  const plaintext = cm.decryptTextSync(workerData.blob, workerData.password);
+  parentPort.postMessage({ plaintext });
+} catch (error) {
+  if (!(error instanceof CryptoError)) throw error;
+  const { message, type, code } = error;
+  parentPort.postMessage({ failure: { message, type, code } });
+}
 ```
 
 ```typescript
 // caller
 import { Worker } from 'node:worker_threads';
-const plaintext = await new Promise((resolve, reject) => {
-  const w = new Worker(new URL('./worker.mjs', import.meta.url), {
-    workerData: { blob, password },
+import { CryptoError } from '@hiprax/crypto';
+
+function decryptInWorker(blob: string, password: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(new URL('./worker.mjs', import.meta.url), {
+      workerData: { blob, password },
+    });
+    w.on('message', ({ plaintext, failure }) => {
+      if (failure) {
+        reject(new CryptoError(failure.message, failure.type, failure.code));
+      } else {
+        resolve(plaintext);
+      }
+    });
+    w.on('error', reject);
   });
-  w.on('message', resolve);
-  w.on('error', reject);
-});
+}
 ```
+
+The worker posts the parts of the error, and the caller builds a new `CryptoError`
+from them. An error that is posted as it is arrives as a plain `Error` without its
+`type` and `code`, and then
+[`retryWithBackoff`](#utility-functions) would repeat a wrong password, one key
+derivation each time. The new error has no [`cause`](#the-original-error-cause).
 
 The same pattern is the fallback for Argon2id when you cannot avoid the WASM
 provider.
@@ -2911,7 +2951,7 @@ A cryptography library is only as useful as its honesty about what it does and d
 ### What this library does NOT defend against (out of scope)
 
 - **Rubber-hose cryptanalysis.** If the password is coerced out of the user, the library cannot help. Strong-password validation does not survive an attacker who can compel the user to reveal it.
-- **Weak passwords.** Encryption is only as strong as the password. The library validates strength at encryption time (8-char composition rule OR ≥20-char passphrase rule — see [Password Requirements](#password-requirements)), but the caller is responsible for sourcing high-entropy inputs and protecting against credential reuse. A weak password makes Argon2id/PBKDF2 brute-force tractable regardless of the parameters.
+- **Weak passwords.** Encryption is only as strong as the password. The library checks two simple rules at encryption time, which a common password can meet (8-char composition rule OR ≥20-char passphrase rule — see [Password Requirements](#password-requirements)), but the caller is responsible for sourcing high-entropy inputs and protecting against credential reuse. A weak password makes Argon2id/PBKDF2 brute-force tractable regardless of the parameters.
 - **Side-channel attacks beyond constant-time comparison.** The library compares secret values in constant time ([Cryptographic Security](#cryptographic-security) lists them), and authentication tags are compared inside OpenSSL or Web Crypto, as part of the decryption. The library does NOT defend against cache-timing, power-analysis, electromagnetic-emanation, or microarchitectural side channels in the underlying AES-256-GCM, Argon2id, or PBKDF2 implementations (which run in OpenSSL via Node.js's `crypto` module and, for Argon2id, in whichever of the three providers resolves — the `argon2` native addon, Node's own `crypto.argon2`, or the `hash-wasm` WebAssembly build). Hardened deployments must rely on the host's mitigations (microcode, hypervisor isolation, etc.).
 - **Low password entropy against a future quantum adversary.** The primitives themselves are quantum-resistant — the library contains no public-key cryptography for Shor's algorithm to break, and AES-256, Argon2id, PBKDF2-HMAC-SHA256, and HMAC-SHA-256 retain ≥128-bit effective strength under Grover's algorithm per NIST, NSA CNSA 2.0, and BSI guidance (see [Post-Quantum Security](#-post-quantum-security) for the full posture and sources). What no cipher can fix is a weak password: Grover halves the effective entropy of the password search space, so a "harvest now, decrypt later" adversary with future quantum capability attacks the password, not AES-256. If that adversary is in your threat model, use the async (Argon2id) path with a high-entropy passphrase (e.g. 8-10 random diceware words, ≈103-129 bits). The deliberate absence of a Kyber/Dilithium hybrid mode is not a gap: those standards replace key exchange and signatures, and this library performs neither.
 - **OS CSPRNG compromise.** All randomness (salt, IV, container DEK, temp-file suffix) is sourced from `crypto.randomBytes`/`crypto.randomUUID` in Node and `crypto.getRandomValues` in the browser, all of which delegate to the host's CSPRNG (`getrandom(2)` on Linux, `BCryptGenRandom` on Windows, `SecRandomCopyBytes` on macOS). If the OS RNG is backdoored, virtualised onto a deterministic shim, or seeded with insufficient entropy at boot, the library inherits that compromise — IVs may collide, salts may be predictable, and the IND-CPA guarantee degrades. Detecting OS-level RNG compromise is outside the library's scope.

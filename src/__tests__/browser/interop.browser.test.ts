@@ -88,7 +88,7 @@ import nodeVectorsV3 from '../fixtures/node-vectors-v3.json';
 // derivations are fast. NEVER use in production.
 const LOW_COST = { memoryCost: 2 ** 14, timeCost: 1, parallelism: 1 } as const;
 
-// A 20+ character passphrase (NIST passphrase acceptance rule) plus a distinct
+// A 20+ character passphrase (passphrase acceptance rule) plus a distinct
 // one for the wrong-password negatives.
 const PASSWORD = 'correct horse battery staple';
 const WRONG_PASSWORD = 'incorrect zebra piano lantern';

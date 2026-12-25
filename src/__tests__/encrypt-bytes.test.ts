@@ -32,7 +32,7 @@ import { utf8Encode, bytesToBase64url, base64urlToBytes } from '../codec';
 // cheap while still exercising the real KDF path.
 const LOW_COST = { memoryCost: 2 ** 14, timeCost: 1, parallelism: 1 } as const;
 
-// A 20+ character passphrase (passes the NIST passphrase acceptance rule) plus
+// A 20+ character passphrase (passes the passphrase acceptance rule) plus
 // a distinct one for the wrong-password negatives.
 const PASSWORD = 'correct horse battery staple';
 const WRONG_PASSWORD = 'incorrect zebra piano lantern';

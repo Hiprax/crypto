@@ -45,7 +45,7 @@ import {
 // this far — the browser production default is 32 MiB (see the level tests).
 const LOW_COST = { memoryCost: 2 ** 14, timeCost: 1, parallelism: 1 } as const;
 
-// A 20+ character passphrase (passes the NIST passphrase acceptance rule) and a
+// A 20+ character passphrase (passes the passphrase acceptance rule) and a
 // distinct wrong one for the negative-path assertion.
 const PASSWORD = 'correct horse battery staple';
 const WRONG_PASSWORD = 'incorrect zebra piano lantern';

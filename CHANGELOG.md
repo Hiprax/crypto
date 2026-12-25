@@ -79,11 +79,32 @@
 - **`shouldRetry` may return a promise** (`src/utils.ts`, `src/types.ts`, `README.md`). `retryWithBackoff` now waits for it;
   before, any promise counted as `true`, also one that resolved to `false`. The declared type is
   `boolean | Promise<boolean>`, so code that calls the `shouldRetry` of a `RetryConfig` itself has to `await` it.
+- **`validatePasswordStrength` scores repeated and very common passwords at most 2** (`src/utils.ts`, `README.md`,
+  `src/__tests__/utils.test.ts`). `Password1!` and twenty times `a` had the best score, 5, and no feedback. The score is
+  now at most 2, with an entry in `feedback`, if the whole password is a block of 1 to 10 UTF-16 units repeated at least twice,
+  or one of 25 very common passwords with only digits, signs or spaces behind its last letter. This also applies to
+  passwords of 20 characters and more. `isValid`, `isValidPassword` and the passwords that the library accepts do not
+  change, so this matters only to an application that decides by `score` or `feedback`.
+- **The documentation no longer credits the password rules to NIST SP 800-63B** (`src/core.ts`, `src/utils.ts`, `README.md`,
+  `SECURITY.md`). It said that length alone provides sufficient entropy. The guideline also requires a comparison with a
+  list of common and compromised passwords, which this library does not do; README "Password Requirements" now says so.
 - **README "REMOTE TEST EXECUTION GUIDE" names `git` and `tar` as needed by `verify` and `test:coverage` too**
   (`README.md`). It named them for `check:security` only, but the tests that run the release scripts use both on Linux.
 
 ### Fixed
 
+- **`retryWithBackoff` no longer repeats a wrong password because the error comes from another copy of this package**
+  (`src/utils.ts`, `src/types.ts`, `README.md`, `src/__tests__/retry-policy.test.ts`). With two copies in one application the
+  error is no instance of the `CryptoError` of the other copy, so it counted as an unrelated one, and a wrong password cost
+  four key derivations. By default a value whose `name` is `CryptoError` and whose `code` is a string now counts as a
+  `CryptoError`, also if it comes from another realm or was sent as JSON. It is repeated only if its `cause` or code says that
+  the failure can go away; an error of a copy older than 1.10.0, or one sent as JSON, has no `cause`. In the same way
+  `OUTPUT_COPY_INCOMPLETE` and `TEMP_FILE_NOT_REMOVED` are not repeated either if the value is not an `Error`.
+- **`retryWithBackoff` fails with the original `CryptoError` if its `cause` or `code` cannot be read** (`src/utils.ts`), for
+  example because of a getter that throws. What the getter threw replaced it before.
+- **The README example that decrypts in a worker thread gives the caller a real `CryptoError`** (`README.md`,
+  `src/__tests__/retry-policy.test.ts`). The worker sends the message, the type and the code, and the caller builds the
+  error from them, so `instanceof CryptoError` works and `retryWithBackoff` does not repeat a wrong password.
 - **`createBackupPath` returns a file name of at most 255 bytes** (`src/utils.ts`, `README.md`,
   `src/__tests__/helper-inputs.test.ts`, `src/__tests__/utils.test.ts`). It counted UTF-16 units, but most file systems on
   Linux count bytes. For a name of 80 Chinese characters it returned 278 bytes, and writing the backup failed with

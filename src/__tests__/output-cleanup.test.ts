@@ -1451,7 +1451,7 @@ describe('on Windows, a temp file that cannot be deleted after a complete copy',
 
 // The errors above are also marked inside this copy of the library, which hides
 // whether the codes alone are enough. An error that has crossed a boundary, or was
-// made by another copy, has only its code.
+// made by another copy, has no mark here, only its code.
 describe('retryWithBackoff and the two codes', () => {
   const callsFor = async (create: () => Error): Promise<number> =>
     (await retried(retryWithBackoff, () => Promise.resolve(create()))).calls;

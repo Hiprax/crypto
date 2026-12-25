@@ -148,10 +148,8 @@ const PBKDF2_LEGACY_ITERATIONS = 100000;
 /**
  * Minimum length that allows a password to bypass character-category
  * requirements. Passwords meeting this length are accepted regardless of
- * character composition, which aligns with NIST SP 800-63B (which deprecates
- * composition rules in favour of length) and lets users rely on
- * XKCD-style passphrases (e.g. "correct horse battery staple longer") that
- * have very high entropy from word choice alone.
+ * character composition, so that users can rely on passphrases of several
+ * randomly chosen words. {@link isValidPassword} says what that leaves unchecked.
  */
 const PASSPHRASE_MIN_LENGTH = 20;
 
@@ -590,11 +588,9 @@ function takePlaintext(data: Uint8Array): Uint8Array {
  *
  * Acceptance rules (a password is valid if EITHER condition holds):
  *
- *  1. **Passphrase rule (NIST SP 800-63B style):** at least
- *     {@link PASSPHRASE_MIN_LENGTH} (20) characters, regardless of
- *     character composition. This accepts XKCD-style multi-word
- *     passphrases that are well-known to have high entropy from word
- *     choice alone but lack uppercase / digit / special-char categories.
+ *  1. **Passphrase rule:** at least {@link PASSPHRASE_MIN_LENGTH} (20)
+ *     characters, regardless of character composition. This accepts passphrases
+ *     of several words, which lack uppercase / digit / special-char categories.
  *
  *  2. **Composition rule (legacy):** at least
  *     {@link PASSWORD_MIN_LENGTH} (8) characters, AND contains at least one
@@ -605,7 +601,13 @@ function takePlaintext(data: Uint8Array): Uint8Array {
  *
  * Non-string input or `null`/`undefined` returns `false`.
  *
- * `true` is an answer about strength only. A password with a lone surrogate, or
+ * **`true` does not say that the password is hard to guess.** Twenty times `a` and
+ * `Password1!` meet a rule each. NIST SP 800-63B, which asks for length instead of
+ * composition rules, also requires a comparison with a list of commonly used,
+ * expected and compromised passwords. This library does not do that for you: check
+ * a password that a person chose against such a list before you use it here.
+ *
+ * It is not an answer about the form either. A password with a lone surrogate, or
  * with more than 128 combining marks or letters that join the one before them in a
  * row, is refused when a key is derived.
  *
@@ -617,7 +619,7 @@ export function isValidPassword(password: string): boolean {
     return false;
   }
 
-  // NIST passphrase style: long enough to skip character-category checks.
+  // Passphrase rule: long enough to skip character-category checks.
   if (password.length >= PASSPHRASE_MIN_LENGTH) {
     return true;
   }
@@ -2944,8 +2946,7 @@ export abstract class CryptoCore {
    *
    * A password is accepted if EITHER:
    *
-   *  - it is at least 20 characters long (NIST SP 800-63B passphrase
-   *    style — length alone provides sufficient entropy), OR
+   *  - it is at least 20 characters long, whatever it is made of, OR
    *  - it is at least 8 characters long AND contains at least one
    *    uppercase letter, one lowercase letter, one digit, and one
    *    non-alphanumeric character (any character outside `[A-Za-z0-9]`).
@@ -2954,9 +2955,12 @@ export abstract class CryptoCore {
    * helper so the constructor can validate `defaultPassphrase` before
    * `this` is fully initialised.
    *
-   * `true` is an answer about strength only. A password with a lone surrogate, or
-   * with more than 128 combining marks or letters that join the one before them in
-   * a row, is refused when a key is derived.
+   * `true` does not say that the password is hard to guess: `Password1!` meets the
+   * second rule. No method refuses a password because it is commonly used or
+   * compromised; NIST SP 800-63B requires a comparison with a list of such
+   * passwords. It is not an answer about the form either: a password with a lone
+   * surrogate, or with more than 128 combining marks or letters that join the one
+   * before them in a row, is refused when a key is derived.
    *
    * @param password - Password to validate
    * @returns True if password meets either acceptance rule

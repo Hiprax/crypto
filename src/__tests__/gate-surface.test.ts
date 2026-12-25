@@ -241,6 +241,14 @@ describe('gate surface: npm scripts', () => {
     }
   });
 
+  it('lets no lint warning pass', () => {
+    // ESLint exits 0 on warnings, however many there are. The whole command,
+    // because an ignore pattern or `--quiet` would weaken it as well.
+    expect(readPackageJson().scripts?.['lint']).toBe(
+      'eslint src --max-warnings 0'
+    );
+  });
+
   it('keeps the four static packaging gates in the chain', () => {
     // This is NOT redundant with the exact-chain assertion above, and it must
     // not be "simplified" away. That one compares against the VERIFY_GATES
@@ -313,7 +321,10 @@ describe('gate surface: the suites that run', () => {
     // The whole command, because there are more ways to leave a suite out than a
     // list of flags could name: a path, `--shard`, `--testPathIgnorePatterns`.
     const scripts = readPackageJson().scripts ?? {};
-    const command = 'cross-env NODE_OPTIONS=--experimental-vm-modules jest';
+    // `--all` wins over `onlyChanged` and its relatives in `jest.config.js`, with
+    // which Jest can run nothing, this suite included, and still exit 0.
+    const command =
+      'cross-env NODE_OPTIONS=--experimental-vm-modules jest --all';
     expect(scripts['test']).toBe(command);
     expect(scripts['test:coverage']).toBe(`${command} --coverage`);
   });

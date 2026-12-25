@@ -404,6 +404,20 @@ function isWithinOneEdit(a: string, b: string): boolean {
 }
 
 /**
+ * Is `key`, which is not `name`, that option name with a mistake in it? Either it
+ * is the same name in another spelling, or it is one character away from it.
+ *
+ * Exported for `validatePath` in `utils.ts`, not for users of the package: no
+ * entry point re-exports it.
+ */
+export function isNearlyOptionName(key: string, name: string): boolean {
+  return (
+    foldName(key) === foldName(name) ||
+    (name.length >= MIN_LENGTH_FOR_ONE_EDIT && isWithinOneEdit(key, name))
+  );
+}
+
+/**
  * Is `key` the field in which a class keeps the option `name`? That is the same
  * name with underscores before or after it, while the option itself comes from a
  * getter: `_memoryCost` behind `get memoryCost()`. The getter is looked up, not
@@ -444,11 +458,8 @@ function assertOptionNames(supplied: CryptoManagerOptions): void {
     if (Object.hasOwn(OPTION_NAMES, key)) {
       continue;
     }
-    const folded = foldName(key);
-    const meant = Object.keys(OPTION_NAMES).find(
-      name =>
-        folded === foldName(name) ||
-        (name.length >= MIN_LENGTH_FOR_ONE_EDIT && isWithinOneEdit(key, name))
+    const meant = Object.keys(OPTION_NAMES).find(name =>
+      isNearlyOptionName(key, name)
     );
     if (meant !== undefined && !isFieldBehindGetter(supplied, key, meant)) {
       throw new CryptoError(

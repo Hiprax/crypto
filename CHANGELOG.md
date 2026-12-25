@@ -168,8 +168,10 @@
     `TypeError` before.
   - `validatePath`: every path is invalid if `allowedRoot` is present, as an own property or from a class getter, and is
     not a non-empty string, `undefined` included, or if the options are an array, a function or not an object.
-    `paths.map(validatePath)` passes the index as options and is refused too: write `paths.map(p => validatePath(p))`. As
-    before, no containment is checked if `allowedRoot` is left out, or if the options are left out or `undefined`.
+    `paths.map(validatePath)` passes the index as options and is refused too: write `paths.map(p => validatePath(p))`.
+    Every path is invalid as well if there is no `allowedRoot` but an own key that is nearly that name, by the rule for the
+    constructor above, such as `allowdRoot` or `ALLOWED_ROOT`: until now no containment was checked. As before, none is
+    checked if `allowedRoot` is left out, or if the options are left out or `undefined`.
 - **On Windows, `validatePath` no longer takes a look-alike directory for `allowedRoot`** (`src/utils.ts`, `README.md`,
   `SECURITY.md`, `src/__tests__/helper-inputs.test.ts`). It compared both in lower case, and lower case maps some letters
   outside ASCII onto ASCII ones, so a directory with another name could count as inside the root. Only the letters A to Z

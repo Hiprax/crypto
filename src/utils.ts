@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { ValidationResult, FileInfo, RetryConfig } from './types.js';
 import { CryptoError, CryptoErrorType } from './types.js';
 import { isValidBase64url } from './codec.js';
+import { isNearlyOptionName } from './core.js';
 import { isNeverRetry, isProgressThrow } from './progress-mark.js';
 
 /**
@@ -191,6 +192,8 @@ export interface ValidatePathOptions {
    * To ask for no containment, leave the option out. If it is present and not a
    * non-empty string, every path is refused, `undefined` included: a root taken
    * from an environment variable that is not set must not switch the check off.
+   * Every path is refused as well if this option is missing and another one has
+   * nearly its name (`allowdRoot`, `ALLOWED_ROOT`).
    *
    * On Windows the letters `A` to `Z` match in either case. Any other letter must
    * have the same case in the path and in the root. Otherwise the path is
@@ -238,6 +241,10 @@ export interface ValidatePathOptions {
  *   present, because a caller who names a root wants the check.
  *   This also applies to `paths.map(validatePath)`, where `map` passes the index
  *   as `options`: write `paths.map(p => validatePath(p))`.
+ * - refuses every path as well if there is no `allowedRoot` but an own key that is
+ *   nearly that name: in other case, with `-` or `_`, or with one character inserted, removed
+ *   or replaced (`allowdRoot`). Any other unknown key is ignored, and so are two
+ *   mistakes in one name or two swapped letters: then no containment is checked.
  *
  * IMPORTANT: This function does NOT touch the filesystem. It cannot
  * detect or prevent traversal via filesystem **symlinks**. If the path can
@@ -447,6 +454,22 @@ export function validatePath(
         error: 'Path is outside the allowed root',
       };
     }
+    return { isValid: true };
+  }
+
+  // No root was named. A name that is nearly right means that the caller did ask
+  // for one, and nothing else would say that it is not checked. Any other name is
+  // ignored, as in the constructor, and beside a real root a mistake does no harm.
+  const misspelled = Object.keys(options).find(key =>
+    isNearlyOptionName(key, 'allowedRoot')
+  );
+  if (misspelled !== undefined) {
+    return {
+      isValid: false,
+      error:
+        `Unknown option ${JSON.stringify(misspelled)}. Did you mean ` +
+        '"allowedRoot"? Without it no containment would be checked.',
+    };
   }
 
   return { isValid: true };

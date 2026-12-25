@@ -41,7 +41,7 @@
 - ✅ **Password** rules, and a score with detailed feedback
 - 🔄 **Cross-platform** compatibility
 - 📝 **Full TypeScript** support with strict typing
-- 🧪 **Comprehensive testing** — 4,642 tests: 4,576 in the Node suite (53 files, Jest) plus 66 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 94% branches / 98% functions / 98% lines)
+- 🧪 **Comprehensive testing** — 4,652 tests: 4,586 in the Node suite (53 files, Jest) plus 66 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 94% branches / 98% functions / 98% lines)
 - 🚀 **Modern ES modules** with tree-shaking support
 - 🔒 **Security-focused** with constant-time comparisons
 - 🔑 **Default passphrase** support for simplified usage
@@ -926,6 +926,8 @@ const pathValidation = validatePath('path/to/output.txt');
 // switch the check off. The same goes for options that are an array or not an
 // object, `null` included. That covers `paths.map(validatePath)`, where `map`
 // passes the index as options: write `paths.map(p => validatePath(p))`.
+// If there is no `allowedRoot` but a name that is nearly right, such as
+// `allowdRoot` or `ALLOWED_ROOT`, every path is refused as well.
 // `undefined` in place of the options counts as no options, so no containment is
 // checked.
 const inProject = validatePath('/home/user/project/data/file.txt', {
@@ -2521,7 +2523,7 @@ async function decryptInside(
 - **Use a directory that no other user can write to** (mode `0700`), and decrypt into it. Someone else who can write there can put a link in place between the check and the call, and on Windows a link that is already at the target can be followed.
 - **The directory of the target must exist.** `realpath` fails if it does not, so the call never creates one in the wrong place.
 - **`validatePath` is strict about characters.** It refuses `<>:"|?*` on every platform, although POSIX allows them in a name. It accepts invisible and bidirectional characters, because they change only how a path looks, not where it leads.
-- **A root that cannot be used refuses every path.** That covers `undefined`, `null`, `''` and anything else that is not a non-empty string, as well as options that are an array, a function or not an object. Two easy mistakes are not noticed, and then no containment is checked at all: a misspelled name, as in `{ allowdRoot: root }`, and `undefined` in place of the whole object, such as a `config.pathOptions` that nobody set. So write the object in the call, `validatePath(path, { allowedRoot: root })`: TypeScript then reports a misspelled name, and the object is always there.
+- **A root that cannot be used refuses every path.** That covers `undefined`, `null`, `''` and anything else that is not a non-empty string, as well as options that are an array, a function or not an object. Options without an `allowedRoot` but with a name that is nearly right refuse every path too: in other case, with `-` or `_`, or with one character inserted, removed or replaced, as in `{ allowdRoot: root }`. Two mistakes are not noticed, and then no containment is checked at all: a name further away than that, such as `root` or one with two swapped letters, and `undefined` in place of the whole object, such as a `config.pathOptions` that nobody set. So write the object in the call, `validatePath(path, { allowedRoot: root })`: TypeScript then reports a misspelled name, and the object is always there.
 - **If you only need a file name**, not a path, pass it through `sanitizeFilename` and join it to your directory, as for [the file name in a container](#the-sender-chooses-the-file-name-and-the-mime-type).
 
 ## 🔮 Post-Quantum Security

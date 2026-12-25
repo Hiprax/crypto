@@ -269,6 +269,56 @@ describe('validatePath with a containment root it cannot use', () => {
     expect(check({ logger: 'console' })).toEqual({ isValid: true });
   });
 
+  it.each([
+    ['one letter missing', 'allowdRoot'],
+    ['one letter too many', 'allowedRoots'],
+    ['one wrong letter', 'allowedRoat'],
+    ['other case', 'allowedroot'],
+    ['the spelling of an environment variable', 'ALLOWED_ROOT'],
+    ['a hyphen', 'allowed-root'],
+  ])('refuses every path when allowedRoot is misspelled: %s', (_label, key) => {
+    const refused = {
+      isValid: false,
+      error:
+        `Unknown option "${key}". Did you mean "allowedRoot"? Without it no ` +
+        'containment would be checked.',
+    };
+    expect(check({ [key]: ROOT })).toEqual(refused);
+    expect(check({ [key]: ROOT }, INSIDE)).toEqual(refused);
+    expect(check({ logger: 'console', [key]: undefined })).toEqual(refused);
+  });
+
+  it('does not read the value under a misspelled allowedRoot', () => {
+    let reads = 0;
+    const options = {
+      get allowdRoot(): string {
+        reads++;
+        return ROOT;
+      },
+    };
+    expect(check(options)).toMatchObject({ isValid: false });
+    expect(reads).toBe(0);
+  });
+
+  it('lets a misspelled name pass beside a root that is in force', () => {
+    // `{ ...process.env, allowedRoot }` is the usual reason for one.
+    const options = { ALLOWED_ROOT: '/', allowdRoot: '/', allowedRoot: ROOT };
+    expect(check(options, INSIDE)).toEqual({ isValid: true });
+    expect(check(options)).toEqual({
+      isValid: false,
+      error: 'Path is outside the allowed root',
+    });
+  });
+
+  it('does not take a name that only Object.prototype carries for a mistake', () => {
+    expect(
+      whilePolluted({ allowdRoot: ROOT }, () => [
+        check({}),
+        check({ logger: 'console' }),
+      ])
+    ).toEqual([{ isValid: true }, { isValid: true }]);
+  });
+
   it('keeps a usable root working in both directions, wherever it is found', () => {
     class Config {
       get allowedRoot(): string {

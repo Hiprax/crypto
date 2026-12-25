@@ -627,10 +627,12 @@ needed; a way to do more with it than is described here is welcome.
   force), and an argument that is not an object (`null` throws a plain `TypeError`).
   `validatePath` refuses every path when `allowedRoot` is present and is not a
   non-empty string, or when the options are an array, a function or not an object
-  (so `paths.map(validatePath)` refuses every path). It does not notice a
-  misspelled `allowedRoot`, or `undefined` in place of the whole options object, and
-  then checks no containment. Write the options directly in the call: TypeScript then
-  reports these mistakes, and the object cannot be missing.
+  (so `paths.map(validatePath)` refuses every path), or when `allowedRoot` is missing
+  and another name is nearly right (`allowdRoot`, `ALLOWED_ROOT`). It does not notice a
+  name further away than that, such as one with two swapped letters, or `undefined` in
+  place of the whole options object, and then checks no containment. Write the options
+  directly in the call: TypeScript then reports these mistakes, and the object cannot
+  be missing.
 - **Prototype pollution.** Options that exist only on `Object.prototype` are
   ignored, except in the `overrides` of `deriveKey` if you leave a field out. The
   `meta` object that `decryptContainer` returns is an ordinary object, so while

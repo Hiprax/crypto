@@ -2,272 +2,190 @@
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-25
+
 ### Added
 
 - **`getCommitmentPolicy()` on both managers** (`src/core.ts`, `README.md`, `src/__tests__/fail-closed-config.test.ts`). It
   returns `{ keyCommitment, requireKeyCommitment }` as they are in force, so a start-up check can see whether a service
   refuses ciphertexts without a commitment.
-- **New error code `UNKNOWN_OPTION`** (`src/core.ts`), type `INVALID_INPUT`: a constructor option is misspelled, see below.
-- **New error code `INVALID_PROGRESS`** (`src/crypto-manager.ts`), type `INVALID_INPUT`: the `progress` argument of a file
-  method is not a function, see below.
-- **New error code `INVALID_BYTES`** (`src/codec.ts`), type `INVALID_INPUT`: a codec helper was given something that is not a
-  byte array, see "Security" below.
-- **New error code `OUTPUT_FILE_NOT_REGULAR`** (`src/crypto-manager.ts`), type `FILE_ERROR`: there is a named pipe, a socket
-  or a device at the output path of a file method, see below.
 - **`leftoverPath` on `CryptoError`** (`src/types.ts`, `src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
-  `src/__tests__/output-cleanup.test.ts`): the path of a temp file that is still there after a file method failed, because it
-  could not be deleted or, with `OUTPUT_COPY_INCOMPLETE`, was kept on purpose; see below. It is not enumerable, so
-  `JSON.stringify` leaves it out, and it is absent if nothing was left.
-- **New error codes `OUTPUT_COPY_INCOMPLETE` and `TEMP_FILE_NOT_REMOVED`** (`src/crypto-manager.ts`), type `FILE_ERROR`, only
-  on Windows: see below. By default `retryWithBackoff` repeats neither (`src/utils.ts`).
+  `src/__tests__/output-cleanup.test.ts`): the path of a temp file that is still there after a file method failed, because
+  it could not be deleted or, with `OUTPUT_COPY_INCOMPLETE`, was kept on purpose (see "Security"). It is absent if nothing
+  was left, and not enumerable, so `JSON.stringify` leaves it out.
+- **Eight error codes** (`src/core.ts`, `src/crypto-manager.ts`, `src/codec.ts`, `src/utils.ts`, `README.md`), each
+  described below: `PASSWORD_NOT_WELL_FORMED`, `PASSWORD_TOO_MANY_COMBINING_MARKS`, `UNKNOWN_OPTION`, `INVALID_PROGRESS` and
+  `INVALID_BYTES`, of type `INVALID_INPUT`; `OUTPUT_FILE_NOT_REGULAR`, and only on Windows `OUTPUT_COPY_INCOMPLETE` and
+  `TEMP_FILE_NOT_REMOVED`, of type `FILE_ERROR`. By default `retryWithBackoff` repeats none of the last two. The library
+  now raises 99 distinct codes; the `CryptoErrorType` enum does not change.
 
 ### Changed
 
-- **`encryptBytes` and `encryptContainer` refuse an array whose memory was transferred away** (`src/core.ts`, `README.md`,
-  `src/__tests__/buffer-ownership.test.ts`), for example with `postMessage`, or that no longer fits its resized buffer. Such
-  an array has the length 0, and both methods sealed it as an empty message and reported success. They now fail with
-  `INVALID_DATA` before any key derivation.
 - **A named pipe, a socket or a device at the output path is refused** (`src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
   `src/__tests__/output-target.test.ts`). If they could write to the folder, all four file methods replaced it by a regular
   file and reported success, and the program at the other end went on waiting. They now fail with `OUTPUT_FILE_NOT_REGULAR`
   before any key derivation and leave it alone.
-- **Configuration that 1.10.0 accepted without effect is refused** (`src/core.ts`, `src/format-core.ts`, `src/utils.ts`,
-  `README.md`). No option turns this off.
-  - `new CryptoManager(options)`: an own key that equals an option name except for upper and lower case, `-` and `_`, or
-    that differs from an option name of five letters or more by one inserted, removed or replaced character, is refused
-    with `UNKNOWN_OPTION`. This also applies when the right name is there as well, for example when `process.env` with a
-    `MEMORY_COST` is spread into the options. All other unknown names are still ignored. A class may keep an option in a
-    field such as `_memoryCost` behind `get memoryCost()`.
-  - `decryptKdfLimits` and `resolveDecryptKdfLimits`: every own key that is not the name of a limit is refused with
-    `INVALID_DECRYPT_KDF_LIMITS`. If a class supplies the limits, only a field such as `_maxWork` behind `get maxWork()` is
-    let through; make any other field private (`#ceiling`).
-  - `assertKdfWithinDecryptLimits`: a table without a number for each of the seven limits, or header parameters of an
-    unknown `kind`, without a number for each cost, or with costs whose product is `NaN` (`Infinity` times `0`), are
-    refused with `INVALID_DECRYPT_KDF_LIMITS`. `Infinity` is still accepted as a ceiling. A `null` or missing argument gave a
-    plain `TypeError` before.
-  - `validatePath`: every path is invalid if `allowedRoot` is present and is not a non-empty string, `undefined` included,
-    or if the options are an array, a function or not an object. `paths.map(validatePath)` passes the index as options and is
-    refused too: write `paths.map(p => validatePath(p))`. As before, no containment is checked if `allowedRoot` is left
-    out, or if the options are left out or `undefined`.
-- **Some passwords, and an `aad` with a lone surrogate, are refused; 1.10.0 accepted them** (`src/core.ts`,
-  `src/crypto-manager.ts`, `src/types.ts`, `README.md`). Every method that derives a key, `deriveKey` and `deriveKeySync`
-  included, refuses a password with a lone surrogate (half of a UTF-16 pair) with the new code
-  `PASSWORD_NOT_WELL_FORMED`, and one with more than 128 combining marks, or letters that join the one before them, in a
-  row with the new code `PASSWORD_TOO_MANY_COMBINING_MARKS`, both of type `INVALID_INPUT`, when it encrypts and when it
-  decrypts. The letters are the vowels and final consonants of decomposed Hangul, of which a Korean syllable has at most
-  two, and two vowel signs of Kirat Rai. The constructor refuses such a `defaultPassphrase` with the same codes, also with
-  `skipPasswordValidation: true`, and an `aad` with a lone surrogate with `INVALID_AAD`. No option turns this off. All
-  other passwords give the same keys as before. Data sealed under such a password by 1.10.0 or older can be recovered:
+- **Progress callbacks of the file methods** (`src/crypto-manager.ts`, `src/progress-mark.ts`, `src/types.ts`, `README.md`,
+  `src/__tests__/progress-abort.test.ts`, `src/__tests__/streaming-cleanup.test.ts`):
+  - A `progress` argument that is neither a function nor `undefined` is refused with `INVALID_PROGRESS` before a file is
+    opened. It failed before as well, `null` included, but later and with a plain `TypeError`.
+  - An async callback that rejects cancels `encryptFile` and `decryptFile` if they see the rejection before the rename; the
+    output is then not written. A later rejection, and every one in `encryptFileSync` and `decryptFileSync`, is ignored.
+    The callback is still not waited for, and a file error that comes after the cancel does not replace it. Before, the
+    rejection was not handled in any of the four methods, so by default Node ended the process, and `decryptFile` could
+    leave its temp file with unverified plaintext behind. If the callback returns another object with a `then` method,
+    such as a query that starts only when somebody waits for it, that method is now called.
+  - What a callback throws arrives unchanged. A frozen error or a function was the `cause` of a new `Error` before; now
+    only a primitive is. The library no longer adds a hidden property to the thrown value, so a throwing callback no
+    longer ends the process when `Object.prototype` has been polluted; the call fails with an error instead.
+- **`retryWithBackoff` decides differently** (`src/utils.ts`, `src/progress-mark.ts`, `src/types.ts`, `README.md`,
+  `src/__tests__/retry-policy.test.ts`). A `shouldRetry` of your own still decides alone.
+  - A file method that its progress callback cancelled is not repeated. The cancel was overridden and the call could
+    report success; if a file was encrypted in place and the cancel came in the last progress event, every repeat
+    encrypted it once more. Such a file is not lost: decrypt it as often as it was encrypted.
+  - A value whose `name` is `CryptoError` and whose `code` is a string counts as a `CryptoError`, also if it comes from
+    another copy of this package, another realm or JSON. With two copies in one application, a wrong password reported by
+    the other copy counted as an unrelated error and cost four key derivations. Such a value is repeated only if its `cause`
+    or code says that the failure can go away; an error of a copy older than 1.10.0, or one sent as JSON, has no `cause`.
+    `OUTPUT_COPY_INCOMPLETE` and `TEMP_FILE_NOT_REMOVED` are not repeated either when the value is not an `Error`.
+  - A `CryptoError` whose `cause` or `code` cannot be read, for example because of a getter that throws, is the error the
+    call fails with. What the getter threw replaced it before.
+  - `shouldRetry` may return a promise, and `retryWithBackoff` waits for it; before, any promise counted as `true`, also
+    one that resolved to `false`. The declared type is `boolean | Promise<boolean>`, so code that calls the `shouldRetry`
+    of a `RetryConfig` itself has to `await` it.
+  - The README example that decrypts in a worker thread gives the caller a real `CryptoError`: the worker sends the
+    message, the type and the code, and the caller builds the error from them, so `instanceof CryptoError` works and a
+    wrong password is not repeated.
+- **`validatePasswordStrength` scores repeated and very common passwords at most 2** (`src/utils.ts`, `README.md`,
+  `src/__tests__/utils.test.ts`). `Password1!` and twenty times `a` had the best score, 5, and no feedback. The score is
+  now at most 2, with an entry in `feedback`, if the whole password is a block of 1 to 10 UTF-16 units repeated at least
+  twice, or one of 25 very common passwords with only digits, signs or spaces behind its last letter, also for passwords
+  of 20 characters and more. `isValid`, `isValidPassword` and the passwords that the library accepts do not change, so
+  this matters only to an application that decides by `score` or `feedback`.
+- **`secureStringCompare` compares UTF-16 code units instead of UTF-8 bytes, and clears its copies** (`src/utils.ts`,
+  `README.md`, `src/__tests__/utils.test.ts`). Two strings that differ only in a lone surrogate were equal and are now
+  different; for well-formed strings the answers are the same. Short strings were copied into memory that Node shares
+  between small Buffers, and stayed there.
+- **`createBackupPath` and `formatFileSize` give other results for unusual input** (`src/utils.ts`, `README.md`,
+  `src/__tests__/helper-inputs.test.ts`, `src/__tests__/utils.test.ts`). `createBackupPath` returns a file name of at most
+  255 bytes. It counted UTF-16 units, but most file systems on Linux count bytes: for a name of 80 Chinese characters it
+  returned 278 bytes, and writing the backup failed with `ENAMETOOLONG`. Such a name is now shortened between two
+  characters; the timestamp and the random part stay, and names in ASCII give the same results as before.
+  `formatFileSize(0.5)` is `0.5 Bytes` and no longer `512 undefined`.
+- **The documentation no longer credits the password rules to NIST SP 800-63B** (`src/core.ts`, `src/utils.ts`, `README.md`,
+  `SECURITY.md`). It said that length alone provides sufficient entropy. The guideline also requires a comparison with a
+  list of common and compromised passwords, which this library does not do; README "Password Requirements" now says so.
+- **For contributors** (`jest.config.js`, `src/__tests__/gate-surface.test.ts`, `src/__tests__/workflow-hardening.test.ts`,
+  `codecov.yml`, `.github/workflows/ci.yml`, `README.md`). The coverage ratchet moved up on branches, from 93 to 94,
+  measured on Node 22 and Node 24 with the same result. `npm test` now also fails if a setting of Jest leaves one of the
+  test files out. README "REMOTE TEST EXECUTION GUIDE" names `git` and `tar` as needed by `verify` and `test:coverage` too,
+  because the tests that run the release scripts use both on Linux.
+
+### Fixed
+
+- **A native `argon2` package that fails to load for a moment no longer leaves the process on a slower provider**
+  (`src/engine.node.ts`, `README.md`, `src/__tests__/argon2-transient-load.test.ts`). The provider that loads first answers
+  until the process ends, so one missing file descriptor at the first derivation meant, on Node 22, `hash-wasm` until a
+  restart, and `hash-wasm` blocks the event loop. The package is now tried again after 25 ms and after another 100 ms, if
+  the first error is `EMFILE`, `ENFILE`, `EAGAIN`, `EBUSY`, `EINTR`, `ETIMEDOUT` or `No native build was found`. On a
+  platform without a binary this costs 125 ms once per process, or on every call if no other provider loads either. A
+  failure that lasts longer, or that Node reports with another error, still leads to the next provider: README "Which
+  provider answered, and why it matters" has the details, and corrects what it said about recovery.
+- **The file methods work again under Node's permission model** (`src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/output-target.test.ts`). In 1.10.0 all four failed with `ERR_ACCESS_DENIED` when Node was started with
+  `--permission`, whatever was granted, because Node refuses `fsync` and `fchmod` there. The temp file is now opened with
+  `O_SYNC` (not on Windows) and with its final permissions; for decrypted files see "Security". README "Node's permission
+  model" lists the grants the methods need. Without the flag nothing changes.
+- **An output name of 235 to 255 bytes works** (`src/crypto-manager.ts`, `README.md`,
+  `src/__tests__/output-cleanup.test.ts`). The name of the temp file was longer than most file systems allow, so all four
+  file methods failed, with `ENAMETOOLONG` as the cause. It now takes over only as much of the output name as fits.
+- **In the browser, `encryptBytes` and `encryptContainer` accept a view of a `SharedArrayBuffer` or of a resizable
+  `ArrayBuffer`** (`src/core.ts`, `README.md`, `src/__tests__/buffer-ownership.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). They failed with `ENCRYPTION_FAILED` and `CONTAINER_ENCRYPTION_FAILED`,
+  because Web Crypto refuses such memory; now it is given a copy. Decrypting such a view still fails.
+- **The documentation of four helpers says what they do with unusual input** (`src/utils.ts`, `README.md`). `sleep` does not
+  wait at all if the time is longer than `2 ** 31 - 1` ms. `validateFile` accepts a directory. `validatePath` accepts names
+  that start with `-` and, on Windows, network and device paths, unless `allowedRoot` rules them out. `createBackupPath`
+  normalises the directory as text and does not keep it verbatim. The behaviour does not change.
+- **The documentation agrees with the code in more places** (`README.md`, `SECURITY.md`, `src/crypto-manager.ts`,
+  `src/types.ts`). **A `legacyPbkdf2Iterations` above 2,000,000 also raises the ceiling `maxPbkdf2Iterations` of
+  `decryptKdfLimits` when that is left out**, so it applies to v1 and v3 headers as well; the README said that the option
+  has no effect on them. If you set it that high, set `maxPbkdf2Iterations` yourself. The examples that derive a key by
+  hand from a header now check its cost first and then derive with the function its `kind` names: on a PBKDF2 header the
+  old form did not compile, and in JavaScript it derived a key at the manager's own Argon2id cost. Also corrected: the
+  list of container error codes, the codes that `legacyMode: 'auto'` reports from the file methods, which Node versions
+  the development tools need and what an older one does, what `secureClear` clears and how a `defaultPassphrase` is
+  held, and the test counts and gate times. SECURITY.md now says that the file methods do refuse some outputs and
+  inputs, that the choice of Argon2id provider affects availability, and when the Windows copy keeps its temp file; its
+  "Known limitations" add a native `argon2` package that fails to load for longer than about an eighth of a second, the
+  short password the asynchronous methods leave in the memory that small Buffers share, and the missing forced write
+  under Node's permission model on Windows.
+- **The README examples that build a `Blob` compile in TypeScript** (`README.md`, `src/__tests__/readme-examples.test.ts`).
+  With the library definitions of TypeScript 6 the three `new Blob([...])` calls failed with TS2322. They now say
+  `as BlobPart`, which copies nothing. The library itself does not change.
+
+### Security
+
+- **One gate in front of every key derivation refuses passwords that are not well formed or that are slow to normalise**
+  (`src/core.ts`, `src/crypto-manager.ts`, `src/types.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/password-gate.test.ts`, `src/__tests__/browser/interop.browser.test.ts`). Unicode normalisation runs on
+  the calling thread before the key derivation and can take quadratic time on a long run of combining marks, so one long
+  password could block the event loop for seconds, on encryption and on decryption. And encoding turns every lone
+  surrogate (half of a UTF-16 pair) into U+FFFD, so passwords that differed only there gave the same key, also for a v3
+  ciphertext, which is meant to open under one password only. Every method that derives a key, `deriveKey` and
+  `deriveKeySync` included, now refuses before it normalises, when it encrypts and when it decrypts, a password with a
+  lone surrogate with `PASSWORD_NOT_WELL_FORMED`, and one with more than 128 combining marks, or letters that join the one
+  before them, in a row with `PASSWORD_TOO_MANY_COMBINING_MARKS`, both of type `INVALID_INPUT`. The letters are the vowels
+  and final consonants of decomposed Hangul, of which a Korean syllable has at most two, and two vowel signs of Kirat Rai.
+  The constructor refuses such a `defaultPassphrase` with the same codes, also with `skipPasswordValidation: true`, and an
+  `aad` with a lone surrogate with `INVALID_AAD`. No option turns this off. All other passwords give the same keys as
+  before. The time a password takes still grows in proportion to its length, so set a maximum length for passwords that
+  come from a request. Data sealed under such a password by 1.10.0 or older can be recovered:
   - Lone surrogate: `value.replace(/\p{Surrogate}/gu, '\uFFFD')` gives the same key, or the same `aad`, that 1.10.0 used.
     For a password, use it only to open old data, and seal that again under another one (README "Passwords that are
     refused").
   - Combining marks or such letters: open the data with 1.10.0, installed beside this version under another name
     (`npm install crypto-old@npm:@hiprax/crypto@1.10.0`), and seal it again under a password within the limit.
-- **`secureStringCompare` compares UTF-16 code units instead of UTF-8 bytes** (`src/utils.ts`, `README.md`). Two strings
-  that differ only in a lone surrogate were equal and are now different. For well-formed strings the answers are the same.
-- **An async progress callback that rejects cancels `encryptFile` and `decryptFile`** (`src/crypto-manager.ts`,
-  `src/types.ts`, `README.md`), if they see the rejection before the rename; the output is then not written. A later
-  rejection, and every one in `encryptFileSync` and `decryptFileSync`, is ignored. The callback is still not waited for. A
-  file error that comes after the cancel does not replace it. If the callback returns another object with a `then` method,
-  such as a query that starts only when somebody waits for it, that method is now called.
-- **What a progress callback throws arrives unchanged** (`src/crypto-manager.ts`, `src/progress-mark.ts`, `README.md`,
-  `src/__tests__/streaming-cleanup.test.ts`). A frozen error or a function was the `cause` of a new `Error` before; now
-  only a primitive is. The library no longer adds a hidden property to the thrown object.
-- **A `progress` argument that is neither a function nor `undefined` is refused with `INVALID_PROGRESS`** before a file is
-  opened (`src/crypto-manager.ts`, `README.md`). It failed before as well, `null` included, but later and with a plain
-  `TypeError`.
-- **`shouldRetry` may return a promise** (`src/utils.ts`, `src/types.ts`, `README.md`). `retryWithBackoff` now waits for it;
-  before, any promise counted as `true`, also one that resolved to `false`. The declared type is
-  `boolean | Promise<boolean>`, so code that calls the `shouldRetry` of a `RetryConfig` itself has to `await` it.
-- **`validatePasswordStrength` scores repeated and very common passwords at most 2** (`src/utils.ts`, `README.md`,
-  `src/__tests__/utils.test.ts`). `Password1!` and twenty times `a` had the best score, 5, and no feedback. The score is
-  now at most 2, with an entry in `feedback`, if the whole password is a block of 1 to 10 UTF-16 units repeated at least twice,
-  or one of 25 very common passwords with only digits, signs or spaces behind its last letter. This also applies to
-  passwords of 20 characters and more. `isValid`, `isValidPassword` and the passwords that the library accepts do not
-  change, so this matters only to an application that decides by `score` or `feedback`.
-- **The documentation no longer credits the password rules to NIST SP 800-63B** (`src/core.ts`, `src/utils.ts`, `README.md`,
-  `SECURITY.md`). It said that length alone provides sufficient entropy. The guideline also requires a comparison with a
-  list of common and compromised passwords, which this library does not do; README "Password Requirements" now says so.
-- **README "REMOTE TEST EXECUTION GUIDE" names `git` and `tar` as needed by `verify` and `test:coverage` too**
-  (`README.md`). It named them for `check:security` only, but the tests that run the release scripts use both on Linux.
-- **The deployment rule also bounds the cost from above, and sentences that promised more than the code does are corrected**
-  (`README.md`, `SECURITY.md`, `src/types.ts`, `src/core.ts`, `src/crypto-manager.ts`,
-  `src/__tests__/readme-examples.test.ts`). **If you followed README "Deployment rule: a held passphrase facing untrusted
-  input", add the ceilings:** it had floors only, so a message of 130 bytes could still ask for 512 MiB, eight passes and
-  16 threads. Rule and example now set all five ceilings to the manager's own cost as well. The manager then opens only
-  data sealed at exactly that memory and time cost, or that iteration count, so re-encrypt other data first. The
-  `boundedDecrypt` sketch could run more calls than its limit; it now hands its slot to the next caller, and refuses a call
-  when 100 are waiting. Also corrected: the encryption examples no longer contain passwords that could be copied; the size
-  of the data, and in a container the length of name and type taken together, are visible; one call in Node takes at most
-  2,147,483,646 bytes, except in the file methods; a ciphertext that is sent again or exchanged for another one is not
-  recognised, and `aad` prevents only the exchange; the copy on Windows also writes through hard links; NIST is quoted
-  exactly; Deno, Bun and edge platforms are not tested.
-- **The coverage ratchet moved up on branches, from 93 to 94** (`jest.config.js`, `src/__tests__/gate-surface.test.ts`,
-  `src/__tests__/workflow-hardening.test.ts`, `codecov.yml`, `.github/workflows/ci.yml`, `README.md`). Measured on Node 22
-  and Node 24 with the same result. `npm test` now also fails if a setting of Jest leaves one of the test files out.
-
-### Fixed
-
-- **`retryWithBackoff` no longer repeats a wrong password because the error comes from another copy of this package**
-  (`src/utils.ts`, `src/types.ts`, `README.md`, `src/__tests__/retry-policy.test.ts`). With two copies in one application the
-  error is no instance of the `CryptoError` of the other copy, so it counted as an unrelated one, and a wrong password cost
-  four key derivations. By default a value whose `name` is `CryptoError` and whose `code` is a string now counts as a
-  `CryptoError`, also if it comes from another realm or was sent as JSON. It is repeated only if its `cause` or code says that
-  the failure can go away; an error of a copy older than 1.10.0, or one sent as JSON, has no `cause`. In the same way
-  `OUTPUT_COPY_INCOMPLETE` and `TEMP_FILE_NOT_REMOVED` are not repeated either if the value is not an `Error`.
-- **`retryWithBackoff` fails with the original `CryptoError` if its `cause` or `code` cannot be read** (`src/utils.ts`), for
-  example because of a getter that throws. What the getter threw replaced it before.
-- **The README example that decrypts in a worker thread gives the caller a real `CryptoError`** (`README.md`,
-  `src/__tests__/retry-policy.test.ts`). The worker sends the message, the type and the code, and the caller builds the
-  error from them, so `instanceof CryptoError` works and `retryWithBackoff` does not repeat a wrong password.
-- **The README examples that build a `Blob` compile in TypeScript** (`README.md`, `src/__tests__/readme-examples.test.ts`).
-  With the library definitions of TypeScript 6 the three `new Blob([...])` calls failed with TS2322. They now say
-  `as BlobPart`, which copies nothing. The library itself does not change.
-- **`createBackupPath` returns a file name of at most 255 bytes** (`src/utils.ts`, `README.md`,
-  `src/__tests__/helper-inputs.test.ts`, `src/__tests__/utils.test.ts`). It counted UTF-16 units, but most file systems on
-  Linux count bytes. For a name of 80 Chinese characters it returned 278 bytes, and writing the backup failed with
-  `ENAMETOOLONG`. Such a name is now shortened between two characters; the timestamp and the random part stay. Names in
-  ASCII give the same results as before.
-- **`formatFileSize` has a unit for sizes below one byte** (`src/utils.ts`, `README.md`,
-  `src/__tests__/helper-inputs.test.ts`): `formatFileSize(0.5)` is `0.5 Bytes` and no longer `512 undefined`.
-- **The documentation of four helpers says what they do with unusual input** (`src/utils.ts`, `README.md`). `sleep` does not
-  wait at all if the time is longer than `2 ** 31 - 1` ms. `validateFile` accepts a directory. `validatePath` accepts names
-  that start with `-` and, on Windows, network and device paths, unless `allowedRoot` rules them out. `createBackupPath`
-  normalises the directory as text and does not keep it verbatim. The behaviour does not change.
-- **A native `argon2` package that fails to load for a moment no longer leaves the process on a slower provider**
-  (`src/engine.node.ts`, `README.md`, `src/__tests__/argon2-transient-load.test.ts`). The provider that loads first answers
-  until the process ends. So one missing file descriptor at the first derivation meant, on Node 22, `hash-wasm` until a
-  restart, and `hash-wasm` blocks the event loop. The package is now tried again after 25 ms and after another 100 ms, if
-  the first error is `EMFILE`, `ENFILE`, `EAGAIN`, `EBUSY`, `EINTR`, `ETIMEDOUT` or `No native build was found`. On a platform
-  without a binary this costs 125 ms once per process, or on every call if no other provider loads either. A failure that
-  lasts longer, or that Node reports with another error, still leads to the next provider: README "Which provider answered,
-  and why it matters" has the details, and corrects what it said about recovery.
-- **In the browser, `encryptBytes` and `encryptContainer` accept a view of a `SharedArrayBuffer` or of a resizable
-  `ArrayBuffer`** (`src/core.ts`, `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/browser/interop.browser.test.ts`).
-  They failed with `ENCRYPTION_FAILED` and `CONTAINER_ENCRYPTION_FAILED`, because Web Crypto refuses such memory; now it is
-  given a copy. Decrypting such a view still fails (`README.md`).
-- **On Windows, a copy that fails halfway no longer costs the only complete version of the data** (`src/crypto-manager.ts`,
-  `README.md`, `SECURITY.md`, `src/__tests__/output-cleanup.test.ts`). If the output cannot be replaced by a rename, the file
-  methods copy the data. When that copy failed after it had changed the output, for example on a full disk, the temp file
-  was deleted all the same, and for a file encrypted or decrypted in place nothing complete was left. The temp file is now
-  kept, and the call fails with `OUTPUT_COPY_INCOMPLETE`, which names it. If the output is seen to be
-  unchanged, everything is as before.
-- **On Windows, a file method no longer reports success while its temp file is still there** (`src/crypto-manager.ts`,
-  `README.md`, `SECURITY.md`, `src/__tests__/output-cleanup.test.ts`). If the temp file could not be deleted after a complete
-  copy, nothing was said, and after decrypting it held the plaintext. The methods now try twice and empty the file if
-  possible. If it is still there, they fail with `TEMP_FILE_NOT_REMOVED`, whose message says that the output is complete.
-- **An output name of 235 to 255 bytes works** (`src/crypto-manager.ts`, `README.md`,
-  `src/__tests__/output-cleanup.test.ts`). The name of the temp file was longer than most file systems allow, so all four
-  file methods failed, with `ENAMETOOLONG` as the cause. It now takes over only as much of the output name as fits.
-- **The file methods work again under Node's permission model** (`src/crypto-manager.ts`, `README.md`, `SECURITY.md`,
-  `src/__tests__/output-target.test.ts`). In 1.10.0 all four failed with `ERR_ACCESS_DENIED` when Node was started with
-  `--permission`, whatever was granted, because Node refuses `fsync` and `fchmod` there. The temp file is now opened with
-  `O_SYNC` (not on Windows) and with its final permissions: a decrypted file is always `0600`, also if it replaces a file
-  with wider ones. `README.md` "Node's permission model" lists the grants the methods need. Without the flag nothing changes.
-- **`retryWithBackoff` no longer repeats a file method that its progress callback cancelled** (`src/utils.ts`,
-  `src/progress-mark.ts`, `README.md`, `src/__tests__/retry-policy.test.ts`). The cancel was overridden, and the call could
-  report success. If a file was encrypted in place and the cancel came in the last progress event, every repeat encrypted
-  the file once more. Such a file is not lost: decrypt it as often as it was encrypted. A `shouldRetry` of your own still
-  decides alone.
-- **An async progress callback that rejects no longer ends the process** (`src/crypto-manager.ts`,
-  `src/__tests__/progress-abort.test.ts`). The rejection was not handled in any of the four file methods, so by default Node
-  stopped, and `decryptFile` could leave its temp file with unverified plaintext behind.
-- **A throwing progress callback no longer ends the process when `Object.prototype` has been polluted** with `get`, `set`,
-  `signal` or `finish` (`src/crypto-manager.ts`, `src/progress-mark.ts`, `src/__tests__/progress-abort.test.ts`). The call
-  fails with an error instead.
-
-### Security
-
-- **`bytesToHex`, `bytesToBase64url` and `concatBytes` refuse a value that is not a byte array** (`src/codec.ts`, `README.md`,
-  `src/__tests__/helper-inputs.test.ts`, `src/__tests__/browser/interop.browser.test.ts`), in Node and in the browser. For an
-  `ArrayBuffer` they returned the same result whatever was in it. So `bytesToHex(await crypto.subtle.digest(..))` was `''`
-  for every digest, and any two digests looked equal. A string, and anything without a whole, non-negative `length`, now
-  fails with `INVALID_BYTES`; `null` and `undefined` gave a plain `TypeError` before. TypeScript already refused such calls.
-  Wrap an `ArrayBuffer`: `bytesToHex(new Uint8Array(digest))`. If you stored or compared such results, compute them again.
-  `Uint8Array`, `Buffer` and plain arrays of bytes work as before.
+- **Configuration mistakes that switched a protection off unnoticed are refused** (`src/core.ts`, `src/format-core.ts`,
+  `src/utils.ts`, `README.md`, `SECURITY.md`, `src/__tests__/fail-closed-config.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). `validatePath` with a root from an environment variable that is not set
+  checked no containment; a misspelled option was ignored, so a manager with `requireKeycommitment: true` still opened v1
+  ciphertexts; `assertKdfWithinDecryptLimits` let every header pass a limit that was missing or `NaN`. No option turns the
+  new checks off, and `README.md` and `SECURITY.md` name the mistakes that are still not noticed, for example two swapped
+  letters. Refused now:
+  - `new CryptoManager(options)`: an own key that equals an option name except for upper and lower case, `-` and `_`, or
+    that differs from an option name of five letters or more by one inserted, removed or replaced character, with
+    `UNKNOWN_OPTION`. This also applies when the right name is there as well, for example when `process.env` with a
+    `MEMORY_COST` is spread into the options. All other unknown names are still ignored. A class may keep an option in a
+    field such as `_memoryCost` or `memoryCost_` behind `get memoryCost()`.
+  - `decryptKdfLimits` and `resolveDecryptKdfLimits`: every own key that is not the name of a limit, with
+    `INVALID_DECRYPT_KDF_LIMITS`. If a class supplies the limits, only a field such as `_maxWork` or `maxWork_` behind
+    `get maxWork()` is let through; make any other field private (`#ceiling`).
+  - `assertKdfWithinDecryptLimits`: a table without a number for each of the seven limits, or header parameters of an
+    unknown `kind`, without a number for each cost, or with costs whose product is `NaN` (`Infinity` times `0`), with
+    `INVALID_DECRYPT_KDF_LIMITS`. `Infinity` is still accepted as a ceiling. A `null` or missing argument gave a plain
+    `TypeError` before.
+  - `validatePath`: every path is invalid if `allowedRoot` is present, as an own property or from a class getter, and is
+    not a non-empty string, `undefined` included, or if the options are an array, a function or not an object.
+    `paths.map(validatePath)` passes the index as options and is refused too: write `paths.map(p => validatePath(p))`. As
+    before, no containment is checked if `allowedRoot` is left out, or if the options are left out or `undefined`.
 - **On Windows, `validatePath` no longer takes a look-alike directory for `allowedRoot`** (`src/utils.ts`, `README.md`,
-  `SECURITY.md`, `src/__tests__/helper-inputs.test.ts`). It compared both in lower case, and that turns the Kelvin sign
-  U+212A into `k`, for example, so `C:\bac\u212Aup` counted as inside `C:\backup`. Only the letters A to Z are now compared
-  without their case. A path that differs from the root in the case of another letter (`ärger` and `Ärger`) is refused,
-  even if Windows opens the same directory: spell both the same way.
+  `SECURITY.md`, `src/__tests__/helper-inputs.test.ts`). It compared both in lower case, and lower case maps some letters
+  outside ASCII onto ASCII ones, so a directory with another name could count as inside the root. Only the letters A to Z
+  are now compared without their case. A path that differs from the root in the case of another letter (`ärger` and
+  `Ärger`) is refused, even if Windows opens the same directory: spell both the same way.
 - **The advice on symbolic links was incomplete** (`src/utils.ts`, `src/types.ts`, `README.md`, `SECURITY.md`). The
   documentation of `validatePath` said to check the result of `fs.realpath`, but not to open that result. On Linux and
   macOS a path with `link/..` in it can pass `validatePath` and `fs.realpathSync` and still open a file outside the root. If
   you check paths in this way, open the resolved path and not the original one. The example in README "Input Validation"
   already did. `validateFile` also suggested `fs.lstat`, which misses a link in one of the directories of the path.
-- **`hash-wasm` derives one key at a time** (`src/engine.node.ts`, `src/engine.web.ts`, `src/format-core.ts`, `README.md`,
-  `SECURITY.md`, `src/__tests__/argon2-queue.test.ts`), in Node and in the browser. Derivations that were started together
-  each held their full memory: twelve small ciphertexts at the highest memory cost that the default limits accept (512 MiB)
-  took 6.1 GiB, and now take 0.6 GiB on Node 22 and 24. On Node 26 the peak is as high as before, because the memory of a finished derivation
-  stays there until a garbage collection. A failed derivation does not hold up the ones behind it. The queue does not limit
-  how many calls wait: README "What this does not buy you". The native `argon2` package and Node's built-in are not affected.
-- **`deriveKey` uses the salt and the cost it was called with** (`src/crypto-manager.ts`, `README.md`,
-  `src/__tests__/argon2-queue.test.ts`). It read both only after it had waited for the Argon2id provider. A caller that
-  reused the salt buffer or the `overrides` object right after the call got another key, without an error. For the same
-  reason `decryptBytes` and `decryptContainer` now fail if the caller writes a whole other ciphertext over the given one
-  while they work; they could return the content of the other one (`src/engine.node.ts`, `src/engine.web.ts`).
-- **`encryptBytes` and `encryptContainer` seal the data as it was at the call** (`src/core.ts`, `README.md`,
-  `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/secret-hygiene.test.ts`,
-  `src/__tests__/browser/interop.browser.test.ts`). They read the array again after the key derivation. An application that
-  reused or transferred its buffer before the promise had settled got a ciphertext of other data, without an error. Both now
-  copy the data before they return the promise and clear the copy at the end, so a call needs that much more memory.
-- **`encryptContainer` clears the encoded file name and MIME type also when it refuses one of them, and checks the size of the
-  data after it has read the metadata** (`src/core.ts`, `src/__tests__/buffer-ownership.test.ts`). A getter in the metadata object could
-  make the data larger than the limit after the check.
-- **Keys and other Buffers that the library returns in Node no longer share memory with anything** (`src/engine.node.ts`,
-  `src/crypto-manager.ts`, `src/format.ts`, `README.md`, `src/__tests__/buffer-ownership.test.ts`). The key from `deriveKey`,
-  a short ciphertext from `encryptData`, the result of `packHeader` and `MAGIC_BYTES` lay in the block of memory that Node
-  shares between small Buffers. Passing one to a worker sent the whole block along, with whatever keys and passwords were in it.
-- **The synchronous methods no longer leave the password in that block** (`src/engine.node.ts`, `src/crypto-manager.ts`,
-  `README.md`, `SECURITY.md`, `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/password-resolution.test.ts`,
-  `src/__tests__/password-gate.test.ts`). They now hand PBKDF2 bytes that they clear afterwards; the keys are the same. The
-  asynchronous methods still leave it there: they hand it to the Argon2id provider as a string, and each of the three
-  providers encodes it in that block. README "Memory Security" says how to pass a small Buffer on safely.
-- **`isValidBase64` clears the bytes it decodes** (`src/utils.ts`, `README.md`, `src/__tests__/buffer-ownership.test.ts`).
-  They were left in that block too, for example when an encoded key was checked.
-- **`secureClear` clears a `Uint8Array` from another realm**, such as an iframe or a `vm` context (`src/core.ts`,
-  `README.md`, `src/__tests__/buffer-ownership.test.ts`). It ignored such an array without saying so. An array that cannot
-  reach its data any more (transferred, or outside its resized buffer) and a `Proxy` of an array are now ignored. The first
-  gave a `TypeError` before, and so did most uses of the second.
-- **README and SECURITY.md no longer advise to delete every temp file that a killed process left** (`README.md`,
-  `SECURITY.md`). On Windows it can be the only complete version of the data, if the process was killed while the temp file
-  was being copied to the output.
-- **A temp file that cannot be deleted no longer stays behind in silence with decrypted data in it**
-  (`src/crypto-manager.ts`, `src/types.ts`, `README.md`, `SECURITY.md`, `src/__tests__/output-cleanup.test.ts`). If a file
-  method failed and the folder had lost its write permission meanwhile, the temp file stayed as it was, unverified
-  plaintext included, and nothing said so. It is now emptied if possible, and the error names it in `leftoverPath`; code and
-  message do not change. A v3 file that fails to authenticate and what a progress callback threw are left without the
-  path. The file is emptied only if device and inode are those of the file that the call created.
-- **A file that is decrypted in place no longer gets the permissions of the encrypted file** (`src/crypto-manager.ts`,
-  `README.md`, `SECURITY.md`, `src/__tests__/output-target.test.ts`). If the output path was the input itself, also through a
-  hard link, the decrypted file took over the permissions of the ciphertext, often `0644`, so other users of the machine
-  could read it. It is now `0600`. Check files that an earlier version decrypted in place, and run `chmod 600` on them.
-- **Several mistakes in the configuration that switched a protection off unnoticed are refused** (`src/core.ts`,
-  `src/format-core.ts`, `src/utils.ts`, `README.md`, `SECURITY.md`, `src/__tests__/fail-closed-config.test.ts`,
-  `src/__tests__/browser/interop.browser.test.ts`). `validatePath` with a root from an environment variable that is not set
-  checked no containment. A misspelled option was ignored, so a manager with `requireKeycommitment: true` still opened v1
-  ciphertexts. `assertKdfWithinDecryptLimits` let every header pass a limit that was missing or `NaN`. "Changed" lists what
-  is refused now. `README.md` and `SECURITY.md` name the mistakes that are still not noticed, for example two swapped
-  letters.
-- **The documentation of `legacyHeaderAad` now says that the option also applies when a manager encrypts** (`src/types.ts`,
-  `README.md`, `SECURITY.md`). What such a manager writes as v1 has an unauthenticated header, and a manager without the
-  option refuses it. The old text advised to encrypt the data again and then turn the option off; with one manager, the new
-  data stopped opening. Use two managers, as README "Migration: v1.0.0 → v1.1.0" shows. If you followed the old text,
-  open that data with a manager that has the option, and encrypt it again with another one that does not. The behaviour does
-  not change.
-- **A long run of combining marks, or of letters that join the one before them, in a password can no longer stop the
-  process for seconds** (`src/core.ts`, `src/crypto-manager.ts`, `src/types.ts`, `README.md`, `SECURITY.md`,
-  `src/__tests__/password-gate.test.ts`, `src/__tests__/browser/interop.browser.test.ts`). Unicode normalisation can take
-  quadratic time on such a run and works on the calling thread, before the key derivation. 100 KB of marks could block the
-  event loop for seconds, on encryption and on decryption. A password with such a run is now refused before it is
-  normalised. The time a password takes still grows in proportion to its length, so set a maximum length for passwords that
-  come from a request.
-- **Different passwords no longer open the same data because of ill-formed Unicode** (`src/core.ts`,
-  `src/crypto-manager.ts`, `README.md`, `SECURITY.md`, `src/__tests__/password-gate.test.ts`). Encoding turns every lone
-  surrogate into U+FFFD, so passwords that differed only there gave the same key, also for a v3 ciphertext, which is
-  meant to open under one password only.
-- **`secureStringCompare` clears its copies of both strings** (`src/utils.ts`, `README.md`, `src/__tests__/utils.test.ts`).
-  Short strings were copied into memory that Node shares between small buffers, and stayed there.
+- **`bytesToHex`, `bytesToBase64url` and `concatBytes` refuse a value that is not a byte array** (`src/codec.ts`, `README.md`,
+  `src/__tests__/helper-inputs.test.ts`, `src/__tests__/browser/interop.browser.test.ts`), in Node and in the browser. For an
+  `ArrayBuffer` they returned the same result whatever was in it, so `bytesToHex(await crypto.subtle.digest(..))` was `''`
+  for every digest, and any two digests looked equal. A string, and anything without a whole, non-negative `length`, now
+  fails with `INVALID_BYTES`; `null` and `undefined` gave a plain `TypeError` before. TypeScript already refused such calls.
+  Wrap an `ArrayBuffer`: `bytesToHex(new Uint8Array(digest))`. If you stored or compared such results, compute them again.
+  `Uint8Array`, `Buffer` and plain arrays of bytes work as before.
 - **A manager no longer shows its `defaultPassphrase` when it is printed, serialised or copied** (`src/core.ts`,
   `src/types.ts`, `README.md`, `SECURITY.md`, `src/__tests__/held-passphrase.test.ts`). The passphrase was an ordinary
   property, so `console.log(manager)`, `JSON.stringify(manager)`, an error report or a spread copy contained it in clear
@@ -276,13 +194,89 @@
   declarations are the same. Code that reads the property on purpose still gets it: `README.md` names the exceptions. A
   copy made with a spread or `Object.assign` no longer carries the passphrase, and assigning another one to a sealed or
   frozen manager now always throws a `TypeError`.
+- **`encryptBytes`, `encryptContainer` and `deriveKey` work on their input as it was at the call** (`src/core.ts`,
+  `src/crypto-manager.ts`, `src/engine.node.ts`, `src/engine.web.ts`, `README.md`, `src/__tests__/buffer-ownership.test.ts`,
+  `src/__tests__/secret-hygiene.test.ts`, `src/__tests__/argon2-queue.test.ts`,
+  `src/__tests__/browser/interop.browser.test.ts`). They read the caller's array, or the salt and the `overrides` of
+  `deriveKey`, again after they had waited for the key derivation or the Argon2id provider. An application that reused or
+  transferred a buffer before the promise had settled got a ciphertext of other data, or another key, without an error;
+  if yours may have done so, decrypt what it sealed then and check it. `encryptBytes` and `encryptContainer` now copy the
+  data before they return the promise and clear the copy at the end, so a call needs that much more memory. An array whose
+  memory was transferred away, for example with `postMessage`, or that no longer fits its resized buffer, has the length
+  0: both methods sealed it as an empty message and reported success, and now fail with `INVALID_DATA` before any key
+  derivation. `decryptBytes` and `decryptContainer` fail if the caller writes a whole other ciphertext over the given one
+  while they work; they could return the content of the other one. `encryptContainer` clears the encoded file name and
+  MIME type also when it refuses one of them, and checks the size of the data after it has read the metadata, which a
+  getter could change.
+- **Keys and passwords no longer stay in the memory that Node shares between small Buffers** (`src/engine.node.ts`,
+  `src/crypto-manager.ts`, `src/format.ts`, `src/utils.ts`, `README.md`, `SECURITY.md`,
+  `src/__tests__/buffer-ownership.test.ts`, `src/__tests__/password-resolution.test.ts`,
+  `src/__tests__/password-gate.test.ts`). The key from `deriveKey`, a short ciphertext from `encryptData`, the result of
+  `packHeader` and `MAGIC_BYTES` lay in that block, so passing one to a worker sent the whole block along, with whatever
+  keys and passwords were in it; they now own their memory. The synchronous methods hand PBKDF2 bytes that they clear
+  afterwards; the keys are the same. `isValidBase64` clears the bytes it decodes. The asynchronous methods still leave the
+  password there: they hand it to the Argon2id provider as a string, and each of the three providers encodes it in that
+  block. README "Memory Security" says how to pass a small Buffer on safely.
+- **`secureClear` clears a `Uint8Array` from another realm**, such as an iframe or a `vm` context (`src/core.ts`,
+  `README.md`, `src/__tests__/buffer-ownership.test.ts`). It ignored such an array without saying so. An array that cannot
+  reach its data any more (transferred, or outside its resized buffer) and a `Proxy` of an array are now ignored. The first
+  gave a `TypeError` before, and so did most uses of the second.
+- **`hash-wasm` derives one key at a time** (`src/engine.node.ts`, `src/engine.web.ts`, `src/format-core.ts`, `README.md`,
+  `SECURITY.md`, `src/__tests__/argon2-queue.test.ts`), in Node and in the browser. Derivations that were started together
+  each held their full memory: twelve at the highest memory cost that the default limits accept (512 MiB) took 6.1 GiB, and
+  now take 0.6 GiB on Node 22 and 24. On Node 26 the peak is as high as before, because the memory of a finished
+  derivation stays there until a garbage collection. A failed derivation does not hold up the ones behind it. The queue
+  does not limit how many calls wait: README "What this does not buy you". The native `argon2` package and Node's
+  built-in are not affected.
+- **A temp file is no longer left behind in silence, and on Windows the only complete copy is kept** (`src/crypto-manager.ts`,
+  `src/types.ts`, `src/utils.ts`, `README.md`, `SECURITY.md`, `src/__tests__/output-cleanup.test.ts`):
+  - If a file method failed and its temp file could not be deleted, for example because the folder had lost its write
+    permission meanwhile, the temp file stayed as it was, unverified plaintext included, and nothing said so. It is now
+    emptied if possible, and the error names it in `leftoverPath`; code and message do not change. It is emptied only if
+    device and inode are those of the file that the call created. A v3 file that fails to authenticate and what a
+    progress callback threw are left without the path.
+  - On Windows, where the output cannot always be replaced by a rename, the file methods copy the data. If the temp file
+    could not be deleted after a complete copy, the call reported success, and after decrypting the temp file held the
+    plaintext. The methods now try twice and empty it if possible; if it is still there, they fail with
+    `TEMP_FILE_NOT_REMOVED`, whose message says that the output is complete.
+  - On Windows, when that copy failed after it had changed the output, for example on a full disk, the temp file was
+    deleted all the same, and for a file encrypted or decrypted in place nothing complete was left. The temp file is now
+    kept, and the call fails with `OUTPUT_COPY_INCOMPLETE` instead of a `FILE_*_FAILED` code and names it. If the output is
+    seen to be unchanged, everything is as before.
+  - README and SECURITY.md no longer advise to delete every temp file that a killed process left. On Windows it can be the
+    only complete version of the data, if the process was killed while the temp file was being copied to the output.
+  - Temp files that 1.10.0 left beside an output (`<output>.<16 hex digits>.tmp`), after a failure or, on Windows, after a
+    call it reported as successful, may hold plaintext: once the output is complete, delete them.
+- **A file decrypted in place, or under Node's permission model, is `0600`** (`src/crypto-manager.ts`,
+  `README.md`, `SECURITY.md`, `src/__tests__/output-target.test.ts`). If the output path was the input itself, also through
+  a hard link, the decrypted file took over the permissions of the ciphertext, often `0644`, so other users of the machine
+  could read it. It is now `0600`. Under Node's permission model a decrypted file is always `0600`, also if it replaces a
+  file with wider ones. Check files that an earlier version decrypted in place, and run `chmod 600` on them.
 - **The rebuild that every release is compared with no longer installs the whole development toolchain**
   (`.github/workflows/release.yml`, `package.json`, `package-lock.json`, `SECURITY.md`, `README.md`,
-  `src/__tests__/workflow-hardening.test.ts`). A development package that claimed the command `tsc` or `node` could have
-  altered both builds in the same way, and the comparison would still have passed. The rebuild now installs only the
-  five packages that compiling needs, checks that nothing else is there and calls the compiler by its path. Version
-  1.10.0 rebuilt in this way is identical to the published package. `npm run clean` no longer needs `rimraf`, which is removed from the
-  development dependencies. `SECURITY.md` "Release integrity" lists what the comparison still cannot notice.
+  `src/__tests__/workflow-hardening.test.ts`). A compromised development package could have altered both builds in the
+  same way, and the comparison would still have passed. The rebuild now installs only the five packages that compiling
+  needs, checks that nothing else is there and calls the compiler by its path. Version 1.10.0 rebuilt in this way is
+  identical to the published package. `npm run clean` no longer needs `rimraf`, which is removed from the development
+  dependencies. `SECURITY.md` "Release integrity" lists what the comparison still cannot notice.
+- **The deployment rule also bounds the cost from above, and sentences that promised more than the code does are corrected**
+  (`README.md`, `SECURITY.md`, `src/types.ts`, `src/core.ts`, `src/crypto-manager.ts`,
+  `src/__tests__/readme-examples.test.ts`). **If you followed README "Deployment rule: a held passphrase facing untrusted
+  input", add the ceilings:** it had floors only, so a short message could still ask for the highest cost that the default
+  limits allow. Rule and example now set all five ceilings to the manager's own cost as well. The manager then opens only
+  data sealed at exactly that memory and time cost, or that iteration count, so re-encrypt other data first. The
+  `boundedDecrypt` sketch could run more calls than its limit; it now hands its slot to the next caller, and refuses a call
+  when 100 are waiting. Also corrected: the encryption examples no longer contain passwords that could be copied; the size
+  of the data, and in a container the length of name and type taken together, are visible; one call in Node takes at most
+  2,147,483,646 bytes, except in the file methods; a ciphertext that is sent again or exchanged for another one is not
+  recognised, and `aad` prevents only the exchange; the copy on Windows also writes through hard links; NIST is quoted
+  exactly; Deno, Bun and edge platforms are not tested.
+- **The documentation of `legacyHeaderAad` now says that the option also applies when a manager encrypts** (`src/types.ts`,
+  `README.md`, `SECURITY.md`). What such a manager writes as v1 has an unauthenticated header, and a manager without the
+  option refuses it. The old text advised to encrypt the data again and then turn the option off; with one manager, the new
+  data stopped opening. Use two managers, as README "Migration: v1.0.0 → v1.1.0" shows. If you followed the old text,
+  open that data with a manager that has the option, and encrypt it again with another one that does not. The behaviour does
+  not change.
 
 ## [1.10.0] - 2026-12-22
 

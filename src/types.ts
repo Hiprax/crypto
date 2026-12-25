@@ -213,10 +213,10 @@ export interface CryptoManagerOptions {
    * told apart from an omitted argument and selects the default. Use a second
    * manager without a `defaultPassphrase` for those calls.
    *
-   * **Memory-retention caveat (defence-in-depth gap).** The library stores
-   * this value on the instance as `this.defaultPassphrase: string`. V8
-   * strings are immutable and GC-managed; the library cannot scrub them
-   * with `secureClear` (which only zero-fills `Buffer`-backed allocations).
+   * **Memory-retention caveat (defence-in-depth gap).** The library holds
+   * this value for the instance, behind the accessor `defaultPassphrase`, as
+   * a string. V8 strings are immutable and GC-managed; the library cannot
+   * scrub them with `secureClear` (which only zero-fills byte arrays).
    * As a consequence, a `CryptoManager` instance constructed with a
    * `defaultPassphrase` keeps a copy of that passphrase resident in process
    * memory for the entire lifetime of the instance — and V8 may have

@@ -154,8 +154,9 @@ treated as security incidents:
   other than the paths it was given, its temp file and the directories it has to
   create. Documented behaviour, and not a vulnerability: `encryptFile`,
   `decryptFile` and their synchronous forms use both paths exactly as they are
-  given. They do not check them, they follow symbolic links on the way, and they
-  create missing output directories. `validatePath` looks only at the text of a
+  given. Apart from refusing an input that is not a regular file and an output
+  that is a pipe, a socket or a device, they do not check them, they follow
+  symbolic links on the way, and they create missing output directories. `validatePath` looks only at the text of a
   path and does not see symbolic links. An application that takes a path from
   someone else has to check it first, and then open the path it has checked and not
   the original one; `README.md` "Input Validation" shows how.
@@ -412,7 +413,9 @@ please call that out explicitly in the report.
 - **Default passphrase**: none. If you configure a `defaultPassphrase`, every
   method that encrypts or decrypts with a password uses it when the password is
   omitted or `undefined`. An empty string, `null` or any other unusable value is refused
-  with `INVALID_PASSWORD`. A missing JSON property arrives as `undefined`, so a
+  with `INVALID_PASSWORD`. A password or `defaultPassphrase` with a lone surrogate, or
+  with more than 128 combining marks or joining letters in a row, is refused with
+  `PASSWORD_NOT_WELL_FORMED` or `PASSWORD_TOO_MANY_COMBINING_MARKS`. A missing JSON property arrives as `undefined`, so a
   manager that holds a default passphrase must not be given passwords that come
   from callers: a request without one would be answered with yours. Use a second
   manager without a default for those (`README.md`, "Using Default Passphrase").
@@ -435,8 +438,9 @@ please call that out explicitly in the report.
   three here, and never fewer than two); two of the six are literally among the
   nine and the rest are neighbours chosen to reach the same corners, including
   the `timeCost` and `parallelism` values `@types/node` documents as out of
-  range while this library permits them. Either way, which one answers is a performance and
-  packaging question and has **no effect on the strength or the portability
+  range while this library permits them. Either way, which one answers is a question
+  of speed, availability and packaging (`hash-wasm` blocks the calling thread, see
+  "Out of Scope") and has **no effect on the strength or the portability
   of a ciphertext**. There is deliberately no way to select one:
   interchangeable providers make a switch a way to choose a slower one and
   nothing else. Two consequences are worth stating for a threat model.
@@ -476,6 +480,19 @@ please call that out explicitly in the report.
   from others with a passphrase it holds should set all five ceilings and both floors to
   the manager's own cost (`README.md`, "Deployment rule: a held passphrase facing
   untrusted input").
+- **Refused at the call or at construction, with no option to turn it off** (new in
+  1.11.0, all of type `INVALID_INPUT`): a password, `defaultPassphrase` or `aad` with
+  a lone surrogate (`PASSWORD_NOT_WELL_FORMED`, for `aad` `INVALID_AAD`); a password
+  or `defaultPassphrase` with more than 128 combining marks or joining letters in a
+  row (`PASSWORD_TOO_MANY_COMBINING_MARKS`); an option name that is nearly right
+  (`UNKNOWN_OPTION`); a field of `decryptKdfLimits` that is not the name of a limit,
+  and an incomplete table or header parameters for `assertKdfWithinDecryptLimits`
+  (`INVALID_DECRYPT_KDF_LIMITS`); a `progress` argument that is not a function
+  (`INVALID_PROGRESS`); a codec helper given something that is not a byte array
+  (`INVALID_BYTES`); data whose memory was transferred away (`INVALID_DATA`). A pipe,
+  a socket or a device at the output path of a file method is refused with
+  `OUTPUT_FILE_NOT_REGULAR` (type `FILE_ERROR`), and `validatePath` refuses every path
+  when `allowedRoot` or its options cannot be used ("Known limitations").
 
 See the [README](README.md) for the full parameter reference.
 
@@ -517,7 +534,8 @@ This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
   fails to authenticate, because that would tell that the password was right, and
   what the caller's own `progress` callback threw.
 - **Windows differs.** It has no such permission bits, so access depends on the
-  folder. If the rename fails there, the data is copied to `outputPath` instead. The
+  folder. If the rename fails there, the data is copied to `outputPath` instead,
+  unless Node's permission model refused the rename. The
   copy writes into what is already there: it follows a symbolic link at `outputPath`,
   and if the file has other names (hard links), the new contents, decrypted data
   included, appear under those names too. If the process is killed during the
@@ -525,8 +543,10 @@ This is the model for `encryptFile`, `decryptFile`, `encryptFileSync` and
   complete version.
   The copy is not flushed to the disk, so a power failure soon after it can damage
   the output when the temp file is already gone. If the copy itself fails after it has
-  changed the output, the temp file is the only complete version of the data and is
-  kept (`OUTPUT_COPY_INCOMPLETE`). When decrypting, it holds authenticated plaintext.
+  changed the output, or if that cannot be told, the temp file is the only complete
+  version of the data and is kept (`OUTPUT_COPY_INCOMPLETE`). When decrypting, it holds
+  authenticated plaintext. A copy that Node's permission model refused never started,
+  and the temp file is then deleted as usual.
   If the copy is complete and the temp file cannot be deleted, the call fails with
   `TEMP_FILE_NOT_REMOVED`.
 - **The directory has to be yours.** Someone else who can write to it can replace
@@ -598,11 +618,13 @@ needed; a way to do more with it than is described here is welcome.
   manager that does not have it.
 - **Not every mistake in the configuration is noticed.** The constructor refuses an
   option name that is nearly right (`requireKeycommitment`) and ignores any other
-  unknown name, among them one with two swapped letters or two typing errors, or
+  unknown name, among them one with two swapped letters or two typing errors, one
+  in other case or with `-` or `_` that has one more mistake (`strict_encodng`), or
   `aad` with a wrong, missing or extra letter (the default context then stays in
   force), and an argument that is not an object (`null` throws a plain `TypeError`).
-  `validatePath` refuses every path when
-  `allowedRoot` is present and is not a non-empty string. It does not notice a
+  `validatePath` refuses every path when `allowedRoot` is present and is not a
+  non-empty string, or when the options are an array, a function or not an object
+  (so `paths.map(validatePath)` refuses every path). It does not notice a
   misspelled `allowedRoot`, or `undefined` in place of the whole options object, and
   then checks no containment. Write the options directly in the call: TypeScript then
   reports these mistakes, and the object cannot be missing.
@@ -632,6 +654,17 @@ needed; a way to do more with it than is described here is welcome.
   whose normalisation blocks the calling thread for a time in proportion to it, and
   the `width` of `createProgressBar`, which throws a `RangeError` when the string
   would be too long. Do not take them from untrusted input without a limit.
+- **A native `argon2` package that cannot load for longer than about an eighth of a
+  second leaves the next provider in place until the process restarts.** The library
+  tries the package again after 25 ms and after another 100 ms, and only after a few
+  known passing errors (`README.md`, "Which provider answered, and why it matters"); a
+  shortage while its `package.json` is read or its binary is opened is not recognised.
+  On Node 22 the next provider is `hash-wasm`, which blocks the calling thread. Check
+  `getArgon2Provider()` at start-up.
+- **The asynchronous methods leave a short password in the memory that small
+  Buffers share** in Node: see "Memory-retention caveats" below.
+- **Under Node's permission model on Windows nothing forces the data to the disk**:
+  see "Files written by the library" above.
 - **Two functions for tests are reachable** through the
   `@hiprax/crypto/crypto-manager` subpath: `__resetArgon2ModuleCacheForTesting` and
   `__peekArgon2ProviderForTesting`. They reveal no secret and change no key. They are
@@ -679,7 +712,7 @@ never runs beside the identity that can publish.
   compiler by its path. Any other package in the lockfile can still alter the
   first build, for example by claiming the command `tsc` or `node`, but not the
   second one. If that changes the tarball, the comparison fails. This is new
-  after version 1.10.0.
+  in version 1.11.0.
 - **Every action in this workflow is pinned to a commit SHA**, and only first-party `actions/*`
   are used. The CI and CodeQL workflows are pinned in the same way. The one stored
   secret they use, the Codecov upload token, is held by a job that installs no
@@ -759,7 +792,7 @@ not reveal that direct `npm publish` was left out in step 3.
 
 ## Memory-retention caveats
 
-`secureClear` zeroes Buffer-backed allocations holding key material and
+`secureClear` zeroes byte arrays (`Uint8Array`, `Buffer` included) holding key material and
 plaintext after use, on a best-effort basis. README "Memory Security" lists
 which buffers are cleared and which are left to the caller. These known
 retention paths are NOT closed by `secureClear` and are documented here so

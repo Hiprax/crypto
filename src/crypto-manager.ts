@@ -1160,9 +1160,9 @@ export class CryptoManager extends CryptoCore {
    * import { assertKdfWithinDecryptLimits } from '@hiprax/crypto';
    *
    * const h = cm.inspectHeader(blob);
-   * if (h) {
+   * if (h !== null) {
    *   assertKdfWithinDecryptLimits(h.params, cm.getDecryptKdfLimits());
-   *   await cm.deriveKey(password, salt, h.params);
+   *   if (h.params.kind === 'argon2id') await cm.deriveKey(password, salt, h.params);
    * }
    * ```
    *

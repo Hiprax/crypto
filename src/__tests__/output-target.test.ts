@@ -724,14 +724,16 @@ describe('a file that is replaced by its own contents', () => {
         const output = kind === 'the symbolic link itself' ? other : file;
         await new CryptoManager(CHEAP)[method](other, output, PASSWORD);
 
+        const untouched = output === file ? other : file;
+        const written = realFs.readFileSync(output);
+        const kept = realFs.readFileSync(untouched);
+        expect(written.equals(plain)).toBe(true);
         expect(realFs.lstatSync(output).isFile()).toBe(true);
-        expect(realFs.readFileSync(output).equals(plain)).toBe(true);
         expect(modeOf(output)).toBe(0o600);
         expect(realFs.readdirSync(dir).sort()).toEqual(['file', 'other']);
         if (kind !== 'the target of a symbolic link') {
           // The other name still leads to the ciphertext, as it was.
-          const untouched = output === file ? other : file;
-          expect(realFs.readFileSync(untouched).equals(sealed)).toBe(true);
+          expect(kept.equals(sealed)).toBe(true);
           expect(modeOf(untouched)).toBe(0o644);
         }
       }

@@ -53,18 +53,18 @@ afterAll(() => {
 
 /** What the stand-in derives: another key for any other input. */
 const keyFor = (password: string, salt: Uint8Array, cost: Cost): Buffer =>
-  nodeCrypto
-    .createHash('sha256')
-    .update(
-      JSON.stringify([
-        password,
-        Buffer.from(salt).toString('hex'),
-        cost.memoryCost,
-        cost.timeCost,
-        cost.parallelism,
-      ])
-    )
-    .digest();
+  nodeCrypto.pbkdf2Sync(
+    password,
+    JSON.stringify([
+      Buffer.from(salt).toString('hex'),
+      cost.memoryCost,
+      cost.timeCost,
+      cost.parallelism,
+    ]),
+    1,
+    32,
+    'sha256'
+  );
 
 interface OpenCall {
   readonly finish: () => void;

@@ -890,11 +890,13 @@ describe('a password in front of a key derivation', () => {
 
 describe('a v3 ciphertext sealed under a password that contains U+FFFD', () => {
   const COMMITTING = { keyCommitment: true, requireKeyCommitment: true };
-  const sealing = `strong passphrase \uFFFD with a replacement character`;
+  const passwordWith = (character: string): string =>
+    `strong passphrase ${character} with a replacement character`;
+  const sealing = passwordWith('\uFFFD');
 
   it.each([
-    ['a lone high surrogate', sealing.replace('\uFFFD', '\ud800')],
-    ['a lone low surrogate', sealing.replace('\uFFFD', '\udfff')],
+    ['a lone high surrogate', passwordWith('\ud800')],
+    ['a lone low surrogate', passwordWith('\udfff')],
   ])('does not open with %s in its place', async (_what, other) => {
     const ws = await newWorkspace(nodeManager(COMMITTING), sealing);
     const attempts: Array<[string, Observation, Observation]> = [];

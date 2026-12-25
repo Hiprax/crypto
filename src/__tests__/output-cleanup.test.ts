@@ -174,6 +174,8 @@ interface Fakes {
 interface Library {
   /** Every temp file that was created, in order. */
   temps: string[];
+  /** Every temp file that a rename has moved away, in order. */
+  renamed: string[];
   /** Every attempt to delete one. */
   unlinks: string[];
   /** The options of every `stat` of the output and every `fstat` of a temp file. */
@@ -212,6 +214,7 @@ const realFsync = nodeFs.fsync;
 
 async function libraryWith(output: string, fakes: Fakes): Promise<Library> {
   const temps: string[] = [];
+  const renamed: string[] = [];
   const unlinks: string[] = [];
   const statOptions: unknown[] = [];
   const openFds = new Set<number>();
@@ -299,6 +302,7 @@ async function libraryWith(output: string, fakes: Fakes): Promise<Library> {
     renameSync: (from: string, to: string): void => {
       fakes.rename?.();
       realFs.renameSync(from, to);
+      renamed.push(from);
     },
     copyFileSync: fakes.copy ?? realFs.copyFileSync,
     unlinkSync: (file: string): void => {
@@ -311,6 +315,7 @@ async function libraryWith(output: string, fakes: Fakes): Promise<Library> {
     rename: async (from: string, to: string): Promise<void> => {
       fakes.rename?.();
       await realFsPromises.rename(from, to);
+      renamed.push(from);
     },
     copyFile: async (from: string, to: string): Promise<void> => {
       if (fakes.copy === undefined) {
@@ -331,6 +336,7 @@ async function libraryWith(output: string, fakes: Fakes): Promise<Library> {
   const manager = new fresh.CryptoManager(fakes.options ?? CHEAP);
   return {
     temps,
+    renamed,
     unlinks,
     statOptions,
     openFds,
@@ -705,11 +711,14 @@ describe('a file at the temp name that may not be the one that was created', () 
       const plain = pattern(10);
       const input = await inputFor(method, plain);
       const output = path.join(newDir(), 'output');
-      const { failureOf, temps, unlinks } = await libraryWith(output, {});
+      const library = await libraryWith(output, {});
+      const { failureOf, temps, renamed, unlinks } = library;
       const stop = new Error('stopped by the caller');
       const error = await failureOf(method, input, output, () => {
-        const [temp] = temps;
-        if (temp !== undefined && !realFs.existsSync(temp)) {
+        // Not "the temp file is not there": `decryptFile` can report a chunk while
+        // the file is still being created, which takes a moment on Windows.
+        const [temp] = renamed;
+        if (temp !== undefined) {
           realFs.writeFileSync(temp, 'not of this call');
           throw stop;
         }
@@ -717,6 +726,7 @@ describe('a file at the temp name that may not be the one that was created', () 
 
       expect(error).toBe(stop);
       expect(temps).toHaveLength(1);
+      expect(renamed).toEqual(temps);
       expect(unlinks).toEqual([]);
       expect(realFs.readFileSync(temps[0] as string, 'utf8')).toBe(
         'not of this call'

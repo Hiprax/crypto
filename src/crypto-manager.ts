@@ -1759,7 +1759,10 @@ export class CryptoManager extends CryptoCore {
         throw failedCopy(temp, outputPath, before, error, copyError);
       }
       // Twice, because a virus scanner may have the new file open for a moment.
-      const leftover = (await removeTemp(temp)) && (await removeTemp(temp));
+      let leftover = await removeTemp(temp);
+      if (leftover) {
+        leftover = await removeTemp(temp);
+      }
       if (leftover) {
         throw notRemoved(temp, outputPath, leftover);
       }
@@ -1782,7 +1785,10 @@ export class CryptoManager extends CryptoCore {
       } catch (copyError) {
         throw failedCopy(temp, outputPath, before, error, copyError);
       }
-      const leftover = removeTempSync(temp) && removeTempSync(temp);
+      let leftover = removeTempSync(temp);
+      if (leftover) {
+        leftover = removeTempSync(temp);
+      }
       if (leftover) {
         throw notRemoved(temp, outputPath, leftover);
       }

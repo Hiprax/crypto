@@ -27,6 +27,15 @@ export default {
   },
   testEnvironment: 'node',
   testMatch: ['**/__tests__/**/*.ts', '**/?(*.)+(spec|test).ts'],
+  // A hang guard, not a statement about speed: it only ends a test that would
+  // never end. Jest's own 5 s is too short for that here. Many tests derive real
+  // 128 MiB Argon2id keys, about 0.5 s of CPU each, and on a machine with more
+  // to do than it has CPUs the same work takes many times as long. Correct code
+  // must never reach this limit, so do not lower it, and do not give a test a
+  // shorter one to check that something is fast: assert what happened instead.
+  // `gate-surface.test.ts` holds the value. (Jest cannot interrupt synchronous
+  // code, so a synchronous test needs a limit on whatever it starts.)
+  testTimeout: 120_000,
   collectCoverageFrom: [
     'src/**/*.ts',
     '!src/**/*.d.ts',

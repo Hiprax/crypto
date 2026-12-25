@@ -799,7 +799,7 @@ describe('retry settings', () => {
   );
 
   /** Every retry runs at once; the delay it asked for is recorded. */
-  async function delaysOf(config: RetryConfig): Promise<{
+  async function delaysOf(config?: RetryConfig): Promise<{
     calls: number;
     delays: unknown[];
   }> {
@@ -824,6 +824,13 @@ describe('retry settings', () => {
     ).toBe(error);
     return { calls, delays };
   }
+
+  it('retries three times by default, after 1, 2 and 4 seconds', async () => {
+    expect(await delaysOf()).toEqual({
+      calls: 4,
+      delays: [1000, 2000, 4000],
+    });
+  });
 
   it('accepts the smallest settings: one call and no timer', async () => {
     expect(await delaysOf({ maxRetries: 0, baseDelay: 0 })).toEqual({

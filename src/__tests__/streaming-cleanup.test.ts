@@ -209,7 +209,7 @@ describe('atomicRename copy-fallback (Task 18)', () => {
       expect(existsSync(outputPath)).toBe(true);
       expect(renameCalls).toBeGreaterThan(0);
       expect(copyFileCalls).toBeGreaterThan(0);
-      // The fallback's safeUnlink call removes the temp file.
+      // The fallback's `removeTemp` call removes the temp file.
       expect(unlinkCalls).toBeGreaterThan(0);
 
       // The temp file is gone after the fallback ran.
@@ -281,9 +281,9 @@ describe('atomicRename copy-fallback (Task 18)', () => {
   });
 
   it('async, Windows: surfaces ORIGINAL rename error when copyFile ALSO fails', async () => {
-    // The fallback is best-effort: if BOTH rename AND copyFile fail, the
-    // catch block re-throws the original rename error. We exercise that
-    // path so the line `throw error;` inside the inner catch is covered.
+    // The fallback is best-effort: if BOTH rename AND copyFile fail, and the
+    // copy has not changed the output, `failedCopy` hands back the original
+    // rename error. Here there is no output, neither before nor after the copy.
     const realFsPromises =
       jest.requireActual<typeof import('node:fs/promises')>('node:fs/promises');
 
@@ -625,8 +625,8 @@ describe('decryptFile zero-body path (Task 18)', () => {
 
   beforeEach(() => {
     jest.resetModules();
-    // Identity passthroughs for fs modules — see notes in the
-    // progressError tagging suite for the rationale.
+    // Identity passthroughs for fs modules — see the notes in the suite
+    // 'the identity of what a callback throws' for the rationale.
     const realFs = jest.requireActual<typeof import('node:fs')>('node:fs');
     const realFsPromises =
       jest.requireActual<typeof import('node:fs/promises')>('node:fs/promises');
@@ -2115,7 +2115,7 @@ describe('Phase 5 (v1.6.0) — file-open-once handle discipline', () => {
   // A close failure on the READ-ONLY input handle is benign: every byte has
   // already been read, encrypted/authenticated, and written. Letting it
   // propagate out of the `finally` would (a) skip `atomicRename` and send the
-  // outer catch to `safeUnlink(tempPath)`, destroying a complete and valid
+  // outer catch to `removeTemp(temp)`, destroying a complete and valid
   // output, and (b) on a failure path, replace the in-flight exception. The
   // sync twins already encode this rule — `encryptFileSync` / `decryptFileSync`
   // wrap `closeSync(inputFd)` best-effort with exactly that rationale — so the

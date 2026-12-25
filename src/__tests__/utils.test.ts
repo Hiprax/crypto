@@ -837,7 +837,7 @@ describe('Utils', () => {
 
       await expect(retryWithBackoff(fn)).rejects.toThrow('Persistent failure');
       expect(fn).toHaveBeenCalledTimes(4); // 1 initial + 3 retries
-    }, 10000);
+    });
 
     it('should use custom retry config', async () => {
       const fn = jest.fn().mockRejectedValue(new Error('Failure'));
@@ -852,7 +852,7 @@ describe('Utils', () => {
       const fn = jest.fn().mockRejectedValue('String error');
 
       await expect(retryWithBackoff(fn)).rejects.toThrow('String error');
-    }, 10000);
+    });
 
     it('should turn a rejection with undefined into an Error', async () => {
       const fn = jest.fn().mockRejectedValue(undefined);
@@ -860,7 +860,7 @@ describe('Utils', () => {
       await expect(
         retryWithBackoff(fn, { maxRetries: 0, baseDelay: 1 })
       ).rejects.toThrow('undefined');
-    }, 10000);
+    });
 
     // -----------------------------------------------------------------
     // Task 25: shouldRetry predicate

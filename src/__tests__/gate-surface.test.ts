@@ -18,6 +18,10 @@
  *      cheapest possible way to turn a red run green while making the suite
  *      weaker. Both moves fail here.
  *
+ *      The time limit of a test stands beside them. It is there to end a hang.
+ *      Set close to the usual duration, it turns red whenever the machine is
+ *      busy, and a gate that is red for no reason is a gate people stop reading.
+ *
  *   3. The dependency `overrides`. A floor written as `>=x`, or placed on a
  *      package its parents need at another major, silently installs a release
  *      those parents were never built for.
@@ -303,6 +307,18 @@ describe('gate surface: coverage ratchet', () => {
     expect(patterns.filter(p => p.startsWith('!'))).toEqual(
       ALLOWED_COVERAGE_EXCLUSIONS
     );
+  });
+
+  it('ends a hanging test only after a time no busy machine needs', async () => {
+    const configUrl = pathToFileURL(
+      path.join(REPO_ROOT, 'jest.config.js')
+    ).href;
+    const mod = (await import(configUrl)) as {
+      default: { testTimeout?: number };
+    };
+    // Two key derivations take about 1 s, and 18 s were measured for them on
+    // one CPU shared with 15 other processes (2026-12-25).
+    expect(mod.default.testTimeout).toBeGreaterThanOrEqual(120_000);
   });
 
   it('README states the enforced thresholds, and no others, wherever it names them', async () => {

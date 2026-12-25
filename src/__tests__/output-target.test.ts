@@ -1075,6 +1075,36 @@ describe('under the permission model of Node', () => {
     90_000
   );
 
+  // Creating it again would do nothing without the permission model. With it, that
+  // takes a permission for the folder itself, which nobody has given here.
+  it('a folder that can be seen is not created again', async () => {
+    const dir = newDir();
+    const plain = pattern(10);
+    const calls: Call[] = [];
+    for (const method of METHODS) {
+      const input = path.join(dir, `${method}-input`);
+      realFs.writeFileSync(input, await inputBytes(method, plain));
+      const folder = path.join(dir, method);
+      realFs.mkdirSync(folder);
+      calls.push([method, input, path.join(folder, 'output')]);
+    }
+
+    expect(
+      callRestricted(calls, {
+        read: forms(dir),
+        write: calls.flatMap(([, , output]) =>
+          forms(path.dirname(output)).map(folder =>
+            path.join(folder, 'output*')
+          )
+        ),
+      })
+    ).toEqual(METHODS.map(() => 'returned'));
+    for (const [method, , output] of calls) {
+      expect((await plaintextOf(method, output)).equals(plain)).toBe(true);
+      expect(realFs.readdirSync(path.dirname(output))).toEqual(['output']);
+    }
+  }, 90_000);
+
   it('a missing folder that may be written but not read is created', async () => {
     const dir = newDir();
     const plain = pattern(10);
@@ -1204,6 +1234,100 @@ describe('without the permission model', () => {
 });
 
 // ---------------------------------------------------------------------------
+// What the library keeps about a temp file, while Object.prototype is polluted
+// ---------------------------------------------------------------------------
+
+/**
+ * Names the library gives to properties of its own. Inherited, `restricted` would
+ * switch `fsync` and the old permissions off, and `removable` would let the
+ * clean-up delete a file of somebody else. They are read-only here, so that an
+ * assignment to an object that has no such property of its own throws.
+ */
+const INHERITED = {
+  restricted: true,
+  removable: true,
+  identity: { dev: 0n, ino: 0n },
+};
+
+async function whileInherited<T>(
+  name: string,
+  value: unknown,
+  call: () => Promise<T>
+): Promise<T> {
+  Object.defineProperty(Object.prototype, name, { configurable: true, value });
+  try {
+    return await call();
+  } finally {
+    Reflect.deleteProperty(Object.prototype, name);
+  }
+}
+
+describe('a temp file while Object.prototype carries the names of its state', () => {
+  it.each(METHODS)(
+    '%s completes and replaces the output as ever',
+    async method => {
+      const plain = pattern(10);
+      const input = await inputFor(method, plain);
+      for (const [name, value] of Object.entries(INHERITED)) {
+        const dir = newDir();
+        const output = path.join(dir, 'output');
+        writeWithMode(output, 'written earlier', 0o640);
+        const { manager, calls } = await recorded(input, output);
+        const observed = await whileInherited(name, value, () =>
+          observe(manager, method, input, output)
+        );
+
+        expect({ name, ...observed }).toMatchObject({
+          name,
+          outcome: 'returned',
+        });
+        expect({ name, steps: calls.steps }).toEqual({
+          name,
+          steps: ON_POSIX ? ['fchmod', 'fsync'] : ['fsync'],
+        });
+        expect(realFs.readdirSync(dir)).toEqual(['output']);
+        expect((await plaintextOf(method, output)).equals(plain)).toBe(true);
+        if (ON_POSIX) {
+          expect({ name, mode: modeOf(output) }).toEqual({ name, mode: 0o640 });
+        }
+      }
+    }
+  );
+
+  it.each(METHODS)(
+    '%s does not delete a file that has the name already',
+    async method => {
+      const SUFFIX = Buffer.from('0123456789abcdef', 'hex');
+      const input = await inputFor(method, pattern(10));
+      const real = nodeCrypto.randomBytes as (size: number) => Buffer;
+      jest
+        .spyOn(nodeCrypto, 'randomBytes')
+        .mockImplementation(((size: number): Buffer =>
+          size === SUFFIX.length
+            ? Buffer.from(SUFFIX)
+            : real(size)) as unknown as typeof nodeCrypto.randomBytes);
+      for (const [name, value] of Object.entries(INHERITED)) {
+        const dir = newDir();
+        const output = path.join(dir, 'output');
+        const taken = `${output}.${SUFFIX.toString('hex')}.tmp`;
+        realFs.writeFileSync(taken, 'not ours');
+
+        const observed = await whileInherited(name, value, () =>
+          observe(new CryptoManager(CHEAP), method, input, output)
+        );
+        expect({ name, ...observed }).toMatchObject({
+          name,
+          outcome: FAILURE_CODE[method],
+          causeCode: 'EEXIST',
+        });
+        expect(realFs.readdirSync(dir)).toEqual([path.basename(taken)]);
+        expect(realFs.readFileSync(taken, 'utf8')).toBe('not ours');
+      }
+    }
+  );
+});
+
+// ---------------------------------------------------------------------------
 // How the temp file is opened under the permission model
 // ---------------------------------------------------------------------------
 
@@ -1295,6 +1419,33 @@ describe('the temp file under the permission model', () => {
     }
   );
 
+  it.each(ENCRYPT_METHODS)(
+    '%s gives it the usual permissions on a system without user IDs, such as Windows',
+    async method => {
+      const plain = pattern(10);
+      const input = await inputFor(method, plain);
+      const output = path.join(newDir(), 'output');
+      writeWithMode(output, 'written earlier', 0o640);
+      const { manager, calls } = await recorded(input, output);
+      const geteuid = Object.getOwnPropertyDescriptor(process, 'geteuid');
+      Reflect.deleteProperty(process, 'geteuid');
+      restrict();
+      try {
+        expect(process.geteuid).toBeUndefined();
+        expect(await observe(manager, method, input, output)).toMatchObject({
+          outcome: 'returned',
+        });
+      } finally {
+        if (geteuid !== undefined) {
+          Object.defineProperty(process, 'geteuid', geteuid);
+        }
+      }
+
+      expect(calls.temp.map(({ mode }) => mode)).toEqual([undefined]);
+      expect((await plaintextOf(method, output)).equals(plain)).toBe(true);
+    }
+  );
+
   if (ON_POSIX) {
     it.each(ENCRYPT_METHODS)(
       '%s gives it the permissions its own file has at that moment',
@@ -1345,6 +1496,25 @@ describe('the temp file under the permission model', () => {
             mode,
           });
         }
+      }
+    );
+
+    // What the library asks for counts here: Linux itself takes the bit off a file
+    // that is written to, but not when a privileged user does it.
+    it.each(ENCRYPT_METHODS)(
+      '%s asks for no set-user-ID bit, which only ever belonged to the old file',
+      async method => {
+        const input = await inputFor(method, pattern(10));
+        const output = path.join(newDir(), 'output');
+        writeWithMode(output, 'written earlier', 0o4755);
+        expect(modeOf(output)).toBe(0o4755);
+        const { manager, calls } = await recorded(input, output);
+        restrict();
+        const { outcome } = await observe(manager, method, input, output);
+
+        expect(outcome).toBe('returned');
+        expect(calls.temp.map(({ mode }) => mode)).toEqual([0o755]);
+        expect(modeOf(output) & 0o7000).toBe(0);
       }
     );
   }

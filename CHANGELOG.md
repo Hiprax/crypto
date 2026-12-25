@@ -102,6 +102,9 @@
   2,147,483,646 bytes, except in the file methods; a ciphertext that is sent again or exchanged for another one is not
   recognised, and `aad` prevents only the exchange; the copy on Windows also writes through hard links; NIST is quoted
   exactly; Deno, Bun and edge platforms are not tested.
+- **The coverage ratchet moved up on branches, from 93 to 94** (`jest.config.js`, `src/__tests__/gate-surface.test.ts`,
+  `src/__tests__/workflow-hardening.test.ts`, `codecov.yml`, `.github/workflows/ci.yml`, `README.md`). Measured on Node 22
+  and Node 24 with the same result. `npm test` now also fails if a setting of Jest leaves one of the test files out.
 
 ### Fixed
 

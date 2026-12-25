@@ -356,14 +356,27 @@ describe('failures that are retried', () => {
       (): unknown => revoked.proxy,
       UNREADABLE,
     ],
+    [
+      'an object that has the name and a code of a CryptoError but whose class cannot be asked',
+      (): unknown =>
+        new Proxy(
+          { name: 'CryptoError', code: 'DECRYPTION_FAILED' },
+          {
+            getPrototypeOf: (): never => {
+              throw new Error('no class for this');
+            },
+          }
+        ),
+      UNREADABLE,
+    ],
   ])(
     '%s, which is not an Error: retried, then the cause of the final one',
     async (_name, thrown, message) => {
       const value = thrown();
-      expect(await countCalls(failingOnce(value))).toEqual({
-        calls: 2,
-        outcome: 'recovered',
-      });
+      // One by one, because a failure message must not read a hostile value.
+      const once = await countCalls(failingOnce(value));
+      expect(once.calls).toBe(2);
+      expect(once.outcome).toBe('recovered');
 
       const { calls, outcome } = await countCalls(() => {
         throw value;
@@ -1596,6 +1609,24 @@ describe('a CryptoError made from another error keeps that error as its cause', 
       const error = await failureOf(() => run(MISSING, at('no')));
       expect(error.code).toBe('INPUT_FILE_NOT_FOUND');
       expect(error.cause).toMatchObject({ code: 'ENOENT', path: MISSING });
+      expect(realFs.existsSync(at('no'))).toBe(false);
+    }
+  );
+
+  it.each(Object.entries(FILE_METHODS))(
+    '%s: a failure that is not an Error is called unknown, and is the cause',
+    async (name, run) => {
+      const throwText = (): never => {
+        throw 'only a text';
+      };
+      jest.spyOn(nodeCrypto, 'createCipheriv').mockImplementation(throwText);
+      jest.spyOn(nodeCrypto, 'createDecipheriv').mockImplementation(throwText);
+      const error = await failureOf(() => run(inputOf(name), at('no')));
+      expect(error).toBeInstanceOf(CryptoError);
+      expect(error.message).toMatch(
+        /ile (en|de)cryption failed: Unknown error$/
+      );
+      expect(error.cause).toBe('only a text');
       expect(realFs.existsSync(at('no'))).toBe(false);
     }
   );

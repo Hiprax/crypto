@@ -956,6 +956,30 @@ describe('decrypt-side KDF cost policy (pure layer)', () => {
         DEFAULT_DECRYPT_KDF_LIMITS.node
       )
     ).not.toThrow();
+    // Not even for a cost below zero. No header can hold one, and that a cost is
+    // positive is checked by the parsers, not here: 0 means "no floor".
+    const { node } = DEFAULT_DECRYPT_KDF_LIMITS;
+    const argon2id = { kind: 'argon2id', timeCost: 1, parallelism: 1 } as const;
+    const pbkdf2 = { kind: 'pbkdf2-sha256' } as const;
+    for (const cost of [-1, 0]) {
+      const params = [
+        { ...argon2id, memoryCost: cost },
+        { ...pbkdf2, iterations: cost },
+      ];
+      for (const one of params) {
+        expect(() => assertKdfWithinDecryptLimits(one, node)).not.toThrow();
+      }
+    }
+    // A floor of 1 does fire for the same costs.
+    const floors = { ...node, minWork: 1, minPbkdf2Iterations: 1 };
+    for (const one of [
+      { ...argon2id, memoryCost: 0 },
+      { ...pbkdf2, iterations: 0 },
+    ]) {
+      expect(() => assertKdfWithinDecryptLimits(one, floors)).toThrow(
+        expect.objectContaining({ code: 'KDF_COST_BELOW_DECRYPT_MINIMUM' })
+      );
+    }
   });
 
   it('uses the caller-supplied codes instead of the defaults when given them', () => {

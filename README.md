@@ -41,7 +41,7 @@
 - ✅ **Password** rules, and a score with detailed feedback
 - 🔄 **Cross-platform** compatibility
 - 📝 **Full TypeScript** support with strict typing
-- 🧪 **Comprehensive testing** — 2,889 tests: 2,838 in the Node suite (42 files, Jest) plus 51 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 93% branches / 98% functions / 98% lines)
+- 🧪 **Comprehensive testing** — 2,889 tests: 2,838 in the Node suite (42 files, Jest) plus 51 in a real headless Chromium (Vitest Browser Mode), behind a one-way coverage ratchet (98% statements / 94% branches / 98% functions / 98% lines)
 - 🚀 **Modern ES modules** with tree-shaking support
 - 🔒 **Security-focused** with constant-time comparisons
 - 🔑 **Default passphrase** support for simplified usage
@@ -2608,7 +2608,7 @@ Everything above is chained into a single command, which stops at the first fail
 npm run verify
 ```
 
-It runs `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball`, and takes one to two minutes. `prepublishOnly` is defined as exactly `npm run verify`, and the release workflow runs the same command before it packs, so the gate that guards a release and the gate a contributor runs cannot drift apart. `npm run test:coverage` enforces the coverage floor separately (a one-way ratchet: currently 98% statements, 93% branches, 98% functions, 98% lines), and `npm run test:browser` covers the real-Chromium tier.
+It runs `lint` → `type-check` → `build` → `test` → `check:browser` → `check:types:browser` → `check:exports` → `check:tarball`, and takes one to two minutes. `prepublishOnly` is defined as exactly `npm run verify`, and the release workflow runs the same command before it packs, so the gate that guards a release and the gate a contributor runs cannot drift apart. `npm run test:coverage` enforces the coverage floor separately (a one-way ratchet: currently 98% statements, 94% branches, 98% functions, 98% lines), and `npm run test:browser` covers the real-Chromium tier.
 
 Those commands form the first three of four tiers. The times were measured on **2026-12-22** with Node v24.22.3, on a quiet machine with 48 threads; FAST and FULL come from one run, with 42 suites and 2,835 tests. The Jest step takes most of the time. The same `npm run verify` took up to 1 m 55 s that day while other work was using the machine, so treat the figures as an order of magnitude, and measure again when the contents of a tier change:
 

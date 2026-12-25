@@ -697,6 +697,34 @@ describe('after a call that fails', () => {
 // ---------------------------------------------------------------------------
 
 describe('a file at the temp name that may not be the one that was created', () => {
+  // The temp file has become the output by then, so its old name is free again. A
+  // clean-up that still went for that name would delete the file of someone else.
+  it.each(METHODS)(
+    '%s does not delete a file that takes the name after the rename, when the last progress event throws',
+    async method => {
+      const plain = pattern(10);
+      const input = await inputFor(method, plain);
+      const output = path.join(newDir(), 'output');
+      const { failureOf, temps, unlinks } = await libraryWith(output, {});
+      const stop = new Error('stopped by the caller');
+      const error = await failureOf(method, input, output, () => {
+        const [temp] = temps;
+        if (temp !== undefined && !realFs.existsSync(temp)) {
+          realFs.writeFileSync(temp, 'not of this call');
+          throw stop;
+        }
+      });
+
+      expect(error).toBe(stop);
+      expect(temps).toHaveLength(1);
+      expect(unlinks).toEqual([]);
+      expect(realFs.readFileSync(temps[0] as string, 'utf8')).toBe(
+        'not of this call'
+      );
+      expect((await plaintextOf(method, output)).equals(plain)).toBe(true);
+    }
+  );
+
   it.each(METHODS)('%s does not empty another file', async method => {
     const input = await inputFor(method, pattern(10));
     const dir = newDir();
@@ -775,7 +803,7 @@ describe('a file at the temp name that may not be the one that was created', () 
       const plain = pattern(10);
       const input = await inputFor(method, plain);
       const output = path.join(newDir(), 'output');
-      const { failureOf, temps } = await libraryWith(output, {
+      const { failureOf, temps, statOptions } = await libraryWith(output, {
         flush: failWith('EIO'),
         unlink: failWith('EACCES'),
         tempStat,
@@ -787,9 +815,39 @@ describe('a file at the temp name that may not be the one that was created', () 
         message: expect.stringContaining('EIO: injected'),
       });
       expectNamed(error, temps[0]);
+      // Asked once, when it was created. What has the name now may be somebody
+      // else's, so it is not even opened to look.
+      expect(statOptions).toHaveLength(1);
       expect(
         (await plaintextOf(method, temps[0] as string)).equals(plain)
       ).toBe(true);
+    }
+  );
+
+  // An application can throw a `CryptoError` of its own out of a method it has
+  // overridden, `secureClear` for example, and that one may have the name already.
+  it.each(METHODS)(
+    '%s hides and freezes the path also on an error that carries a `leftoverPath`',
+    async method => {
+      const input = await inputFor(method, pattern(10));
+      const output = path.join(newDir(), 'output');
+      let own: Error | undefined;
+      const library = await libraryWith(output, {
+        unlink: failWith('EACCES'),
+        flush: () => {
+          const { CryptoError, CryptoErrorType } = library.types;
+          own = Object.assign(
+            new CryptoError('stop', CryptoErrorType.FILE_ERROR, 'CUSTOM'),
+            { leftoverPath: 'something of theirs' }
+          );
+          throw own;
+        },
+      });
+      const error = await library.failureOf(method, input, output);
+
+      expect(error).toBe(own);
+      expectNamed(error, library.temps[0]);
+      expect(JSON.stringify(error)).not.toContain('leftoverPath');
     }
   );
 

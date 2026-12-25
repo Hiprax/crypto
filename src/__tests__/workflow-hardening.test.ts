@@ -371,6 +371,15 @@ describe('ci.yml', () => {
     );
   });
 
+  it('runs the whole test suite on every leg, not a selection', () => {
+    // Whole commands: a path, `--shard` or a name pattern behind them would
+    // leave tests out, and the leg would still be green.
+    const commands = jobNamed('test')
+      .steps.map(step => step.run.trim())
+      .filter(run => /\bnpm (run )?test\b|\bjest\b/.test(run));
+    expect(commands).toEqual(['npm test -- --coverage', 'npm test']);
+  });
+
   it('hands the report of the one leg that measures coverage to the upload job', () => {
     const test = jobNamed('test');
     const measuredAt = test.steps.findIndex(step =>
@@ -1791,5 +1800,26 @@ esac
         );
       }
     });
+  });
+});
+
+describe('the suite that looks after the configuration of Jest', () => {
+  it('is itself one of the files that Jest runs', () => {
+    // `gate-surface.test.ts` fails if a setting leaves a test file out. It cannot
+    // say so if the same setting leaves out that suite too.
+    const { status, stdout } = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'node_modules', 'jest', 'bin', 'jest.js'),
+        '--listTests',
+        '--json',
+        `--cacheDirectory=${path.join(TEST_DIR, 'jest-cache')}`,
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: 120_000 }
+    );
+    expect(status).toBe(0);
+    expect(
+      (JSON.parse(stdout) as string[]).map(file => path.basename(file))
+    ).toContain('gate-surface.test.ts');
   });
 });

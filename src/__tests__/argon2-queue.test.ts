@@ -18,8 +18,17 @@
  * it reads the salt as late as possible, as `hash-wasm` does.
  */
 import { afterAll, afterEach, describe, expect, it, jest } from '@jest/globals';
+import { spawnSync } from 'node:child_process';
 import nodeCrypto from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -476,6 +485,79 @@ const PROVIDERS = ['native', 'node', 'wasm'] as const;
 const cases = PROVIDERS.flatMap(name =>
   CHANGES.flatMap(change => WHEN.map(when => ({ name, ...change, ...when })))
 );
+
+/**
+ * Derives a key with each engine and prints whether the garbage collector could
+ * have it. The key that the script holds itself is the control: if that one were
+ * gone too, the answer about the others would mean nothing.
+ */
+const KEY_WATCHER = `
+  import nodeCrypto from 'node:crypto';
+  import { setImmediate as turn } from 'node:timers/promises';
+
+  delete nodeCrypto.argon2;
+  const { getArgon2Provider } = await import('./dist/crypto-manager.js');
+  const { nodeEngine } = await import('./dist/engine.node.js');
+  const { webEngine } = await import('./dist/engine.web.js');
+  const derive = engine =>
+    engine.deriveArgon2id('a passphrase of more than twenty characters', new Uint8Array(32), {
+      memoryCost: 64, timeCost: 1, parallelism: 1, hashLength: 32,
+    });
+  const watch = async engine => new WeakRef(await derive(engine));
+
+  const held = await derive(nodeEngine);
+  const control = new WeakRef(held);
+  const node = await watch(nodeEngine);
+  const web = await watch(webEngine);
+  const isGone = key => key.deref() === undefined;
+  for (let round = 0; round < 100 && !(isGone(node) && isGone(web)); round += 1) {
+    await turn();
+    globalThis.gc();
+  }
+  console.log(JSON.stringify({
+    provider: await getArgon2Provider(),
+    node: isGone(node),
+    web: isGone(web),
+    control: isGone(control),
+    held: held.length,
+  }));
+`;
+
+describe('a derivation that has ended', () => {
+  // In a Node process of its own on a copy of `dist/` (build first), in a folder
+  // where only `hash-wasm` is installed.
+  it('leaves no key behind in the queue of either engine', () => {
+    const app = path.join(TEST_DIR, 'app');
+    const modules = path.join(app, 'node_modules');
+    mkdirSync(modules, { recursive: true });
+    cpSync(path.join(process.cwd(), 'dist'), path.join(app, 'dist'), {
+      recursive: true,
+    });
+    writeFileSync(path.join(app, 'package.json'), '{ "type": "module" }');
+    writeFileSync(path.join(app, 'child.js'), KEY_WATCHER);
+    // A junction needs no privilege on Windows. Elsewhere it is a plain link.
+    symlinkSync(
+      path.join(process.cwd(), 'node_modules', 'hash-wasm'),
+      path.join(modules, 'hash-wasm'),
+      'junction'
+    );
+
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      ['--expose-gc', path.join(app, 'child.js')],
+      { encoding: 'utf8', timeout: HANG_GUARD_MS }
+    );
+
+    expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+    expect(JSON.parse(stdout)).toEqual({
+      provider: 'wasm',
+      node: true,
+      web: true,
+      control: false,
+      held: 32,
+    });
+  });
+});
 
 describe('the inputs of a derivation are those of the call', () => {
   it.each(cases)(

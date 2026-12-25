@@ -30,14 +30,25 @@
  *      the CI legs and the release job do not have, so it stays outside
  *      `verify`; and the two secret-scanner exceptions must not become three.
  *
- *   5. The links inside `README.md`. No other gate reads them, and one that
+ *   5. Which test files `npm test` runs. One ignore pattern in `jest.config.js`
+ *      takes a suite out of every gate, and the run is still green, only shorter.
+ *
+ *   6. The links inside `README.md`. No other gate reads them, and one that
  *      leads nowhere looks the same as one that works until somebody clicks it.
  *
  * All read the real repo-root files (not a fixture), because the shipped
  * configuration is the thing under test.
  */
 import { describe, it, expect } from '@jest/globals';
-import { readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -68,8 +79,8 @@ const VERIFY_GATES = [
 
 /**
  * The ratchet floor. These are the measured `All files` coverage values floored
- * to integers (2026-12-22: statements 98.57, branches 93.20, functions 98.62,
- * lines 98.60 over 41 suites / 2685 tests). The configured thresholds may be
+ * to integers (2026-12-25: statements 98.93, branches 94.77, functions 98.97,
+ * lines 98.95 over 53 suites / 4574 tests). The configured thresholds may be
  * RAISED above these when a run measures higher; they may never fall below them.
  *
  * The same measurement on Node v22.23.2 returned byte-identical figures, which
@@ -81,7 +92,7 @@ const VERIFY_GATES = [
  */
 const COVERAGE_FLOOR = {
   statements: 98,
-  branches: 93,
+  branches: 94,
   functions: 98,
   lines: 98,
 } as const;
@@ -97,6 +108,27 @@ const ALLOWED_COVERAGE_EXCLUSIONS = [
   '!src/**/*.spec.ts',
   '!src/__tests__/**',
 ];
+
+/**
+ * The suites that hold the regression tests of the security fixes made after
+ * v1.10.0. The names are literals, so deleting or renaming one fails here as well.
+ */
+const REGRESSION_SUITES = [
+  'argon2-queue',
+  'argon2-transient-load',
+  'buffer-ownership',
+  'fail-closed-config',
+  'held-passphrase',
+  'helper-inputs',
+  'output-cleanup',
+  'output-target',
+  'password-gate',
+  'progress-abort',
+  'readme-examples',
+  'retry-policy',
+  'utils',
+  'workflow-hardening',
+] as const;
 
 type PackageJson = {
   scripts?: Record<string, string>;
@@ -181,7 +213,7 @@ describe('gate surface: npm scripts', () => {
   it('keeps every gate script able to fail: no swallowed failure, no committed test filter', () => {
     const scripts = readPackageJson().scripts ?? {};
 
-    // Pinning the CHAIN is only half the job. `verify` can name all seven
+    // Pinning the CHAIN is only half the job. `verify` can name all eight
     // gates and still gate nothing if one of the gates itself is hollowed out
     // — `"lint": "eslint src || true"` leaves every assertion above green
     // while removing lint from the gauntlet entirely. So each gate's own
@@ -224,6 +256,85 @@ describe('gate surface: npm scripts', () => {
     expect(chain).toContain('check:types:browser');
     expect(chain).toContain('check:exports');
     expect(chain).toContain('check:tarball');
+  });
+});
+
+describe('gate surface: the suites that run', () => {
+  /**
+   * What Jest itself says it would run, as paths from the root of the project.
+   * Asked and not worked out from `jest.config.js`, because `testMatch`,
+   * `testPathIgnorePatterns`, `roots` and several more settings decide together.
+   */
+  const collectedByJest = (): string[] => {
+    const cache = mkdtempSync(path.join(tmpdir(), 'gate-surface-'));
+    try {
+      const { status, stdout, stderr } = spawnSync(
+        process.execPath,
+        [
+          path.join(REPO_ROOT, 'node_modules', 'jest', 'bin', 'jest.js'),
+          '--listTests',
+          '--json',
+          `--cacheDirectory=${cache}`,
+        ],
+        { cwd: REPO_ROOT, encoding: 'utf8', timeout: 120_000 }
+      );
+      if (status !== 0) {
+        throw new Error(`jest --listTests ended with ${status}: ${stderr}`);
+      }
+      const root = realpathSync.native(REPO_ROOT);
+      return (JSON.parse(stdout) as string[])
+        .map(file => path.relative(root, file).split(path.sep).join('/'))
+        .sort();
+    } finally {
+      rmSync(cache, { recursive: true, force: true });
+    }
+  };
+
+  it('are all test files there are, except those for the browser, and every regression suite is one of them', () => {
+    const collected = collectedByJest();
+
+    // An ignore pattern or a narrower `testMatch` in `jest.config.js` makes this
+    // list shorter than the folder.
+    const there = readdirSync(path.join(REPO_ROOT, 'src'), { recursive: true })
+      .map(file => `src/${String(file).split(path.sep).join('/')}`)
+      .filter(file => /\.(test|spec)\.ts$/.test(file))
+      .filter(file => !file.startsWith('src/__tests__/browser/'))
+      .sort();
+    expect(collected).toEqual(there);
+
+    expect(
+      REGRESSION_SUITES.filter(
+        name => !collected.includes(`src/__tests__/${name}.test.ts`)
+      )
+    ).toEqual([]);
+  });
+
+  it('are not selected on the command line either', () => {
+    // The whole command, because there are more ways to leave a suite out than a
+    // list of flags could name: a path, `--shard`, `--testPathIgnorePatterns`.
+    const scripts = readPackageJson().scripts ?? {};
+    const command = 'cross-env NODE_OPTIONS=--experimental-vm-modules jest';
+    expect(scripts['test']).toBe(command);
+    expect(scripts['test:coverage']).toBe(`${command} --coverage`);
+  });
+
+  it('are not cut down inside the files by the configuration', async () => {
+    // Jest takes these from `jest.config.js` too. A name pattern leaves out tests
+    // and not files, so the list that Jest prints does not show it. The others
+    // choose by what failed or changed last, so the list differs from day to day.
+    const configUrl = pathToFileURL(
+      path.join(REPO_ROOT, 'jest.config.js')
+    ).href;
+    const { default: config } = (await import(configUrl)) as {
+      default: Record<string, unknown>;
+    };
+    expect(Object.keys(config)).toContain('testMatch');
+    for (const setting of [
+      ...['testNamePattern', 'onlyFailures', 'onlyChanged'],
+      ...['lastCommit', 'changedSince', 'changedFilesWithAncestor'],
+    ]) {
+      expect(Object.keys(config)).not.toContain(setting);
+    }
   });
 });
 

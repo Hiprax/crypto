@@ -185,6 +185,33 @@ describe.each(RUNTIMES)(
       }
     );
 
+    it('hides it again when one is assigned after the property was made visible', async () => {
+      const manager = new Manager({ ...CHEAP, defaultPassphrase: HELD });
+      Object.defineProperty(manager, 'defaultPassphrase', { enumerable: true });
+      // The control: now it is shown, because the caller asked for that.
+      expect(JSON.stringify(manager)).toContain(HELD);
+
+      assignPassphrase(manager, OTHER);
+
+      const shown = JSON.stringify(manager);
+      expect(shown).toMatch(WHOLE_MANAGER);
+      expect(shown).not.toContain(OTHER);
+      expect(shown).not.toContain(HELD);
+      expect(await openedBy(manager)).toEqual([OTHER]);
+    });
+
+    it('does not show one that is written through the manager to an object with a visible property of that name', async () => {
+      const manager = new Manager({ ...CHEAP, defaultPassphrase: HELD });
+      const copy: { defaultPassphrase?: string } = {};
+      copy.defaultPassphrase = 'visible before';
+
+      expect(Reflect.set(manager, 'defaultPassphrase', OTHER, copy)).toBe(true);
+
+      expect(copy.defaultPassphrase).toBe(OTHER);
+      expect(JSON.stringify(copy)).toBe('{}');
+      expect(await openedBy(manager)).toEqual([HELD]);
+    });
+
     it('does not show one that was assigned to an object inheriting from the manager', () => {
       const heir = Object.create(holding()) as SharedManager;
       assignPassphrase(heir, OTHER);

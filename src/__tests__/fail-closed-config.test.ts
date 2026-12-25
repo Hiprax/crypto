@@ -450,6 +450,8 @@ describe.each(BUILDS)('The option names of the $build manager', ({ make }) => {
       ...['constructor', 'toString', 'hasOwnProperty', '__proto__'],
       // Neither rule alone matches: other letter case and a missing letter.
       ...['strict_encodng', 'KEYCOMMITMENTS'],
+      // Two characters more, and they repeat the end of the name.
+      ...['timeCostst', 'defaultPassphrasese'],
       ...OPTION_NAMES.filter(name => name.length >= 5).flatMap(twoEdits),
     ];
     const plain = describeManager(make());
@@ -542,10 +544,19 @@ describe.each(BUILDS)('The option names of the $build manager', ({ make }) => {
         return 128;
       }
     }
+    // Reading the option gives `undefined`, so the default would be used.
+    class WriteOnly {
+      _memoryCost = 128;
+      set memoryCost(value: number) {
+        this._memoryCost = value;
+      }
+    }
     const defaults = { strictEncoding: false, memoryCost: 64 };
     const cases = [
-      // Nothing but the field.
+      // Nothing but the field, also without a prototype to search.
       { _memoryCost: 128 },
+      Object.assign(Object.create(null) as object, { _memoryCost: 128 }),
+      new WriteOnly(),
       // The option itself is there as well, so the field is not behind it.
       Object.assign(Object.create(defaults) as object, { _memoryCost: 128 }),
       { memoryCost: 64, _memoryCost: 128 },
@@ -656,13 +667,23 @@ describe('The names in decryptKdfLimits', () => {
         return this._maxWork;
       }
     }
+    // Reading the limit gives `undefined`, so the default would be used.
+    class WriteOnly {
+      _maxWork = 2 ** 18;
+      set maxWork(value: number) {
+        this._maxWork = value;
+      }
+    }
     expect(resolve(new Budget())).toMatchObject({ maxWork: 2 ** 18 });
     for (const limits of [
       { _maxWork: 2 ** 18 },
+      Object.assign(Object.create(null) as object, { _maxWork: 2 ** 18 }),
+      new WriteOnly(),
       { maxWork: 2 ** 18, _maxWork: 2 ** 18 },
       Object.assign(new Budget(), { _minWork: 1 }),
       Object.assign(new Budget(), { maxwork: 1 }),
       Object.assign(new Budget(), { max_Work: 1 }),
+      Object.assign(new Budget(), { maxWorkers: 1 }),
       Object.assign(Object.create({ maxWork: 2 ** 18 }) as object, {
         _maxWork: 1,
       }),

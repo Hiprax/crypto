@@ -51,8 +51,8 @@ export default {
   coverageDirectory: 'coverage',
   coverageReporters: ['text', 'lcov', 'html'],
   // One-way ratchet. These are the measured `All files` values floored to
-  // integers (2026-12-22: statements 98.57, branches 93.20, functions 98.62,
-  // lines 98.60 over 41 suites / 2685 tests).
+  // integers (2026-12-25: statements 98.93, branches 94.77, functions 98.97,
+  // lines 98.95 over 53 suites / 4574 tests, on Node v24.24.0).
   // The same run on Node v22.23.2
   // produced byte-identical numbers, which matters because CI measures
   // coverage on its ubuntu / Node 22 leg: the Argon2id provider that only
@@ -65,7 +65,7 @@ export default {
   // exclusion to make a number look better.
   coverageThreshold: {
     global: {
-      branches: 93,
+      branches: 94,
       functions: 98,
       lines: 98,
       statements: 98,

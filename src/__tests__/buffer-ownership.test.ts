@@ -543,15 +543,19 @@ describe('the copy of the plaintext', () => {
     }
   );
 
-  it.each(RUNTIMES)(
-    '$runtime manager, encryptContainer checks the size after the metadata, which can run code of the caller, was read',
-    async ({ make, engine }) => {
+  it.each(
+    RUNTIMES.flatMap(runtime =>
+      (['filename', 'mime'] as const).map(field => ({ ...runtime, field }))
+    )
+  )(
+    '$runtime manager, encryptContainer checks the size after the $field, which can run code of the caller, was read',
+    async ({ make, engine, field }) => {
       const data = pattern(LENGTH);
       const derive = jest.spyOn(engine, 'deriveArgon2id');
 
       const error = await rejectionOf(
         make().encryptContainer(data, PASSWORD, {
-          get mime(): string {
+          get [field](): string {
             // Stands for a buffer that is made larger than 4 GiB here.
             Object.defineProperty(data, 'length', { value: 2 ** 32 });
             return MIME;
@@ -1084,6 +1088,29 @@ describe.each(RUNTIMES)('secureClear of the $runtime manager', ({ make }) => {
     make().secureClear(part);
 
     expect([...whole]).toEqual([1, 0, 0, 4]);
+  });
+
+  // It is public, so an application may have replaced it, by one that logs what it
+  // clears for example. An error in there would hide why the password was refused.
+  it('is handed nothing but byte arrays, also when there is no copy to clear', async () => {
+    const cm = make();
+    const handed = jest.spyOn(cm, 'secureClear');
+    const password = 'correct horse battery staple';
+    const calls = [
+      (pw: string): Promise<Uint8Array> => cm.encryptBytes(ORIGINAL, pw),
+      (pw: string): Promise<Uint8Array> => cm.encryptContainer(ORIGINAL, pw),
+    ];
+    for (const call of calls) {
+      handed.mockClear();
+      await expect(call(`${password}\ud800`)).rejects.toMatchObject({
+        code: 'PASSWORD_NOT_WELL_FORMED',
+      });
+      await call(password);
+      expect(handed.mock.calls.length).toBeGreaterThan(0);
+      expect(
+        handed.mock.calls.filter(([value]) => !(value instanceof Uint8Array))
+      ).toEqual([]);
+    }
   });
 
   it('still clears a Buffer, and a subclass that calls itself something else', () => {

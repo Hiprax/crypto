@@ -57,8 +57,14 @@ const FAKE_ARGON2 = `
   fs.appendFileSync(process.env.RUNS_FILE, 'x');
   const run = fs.readFileSync(process.env.RUNS_FILE, 'utf8').length;
   const failure = JSON.parse(process.env.FAILURES)[run - 1];
-  if (failure?.throwsNull) throw null;
-  if (failure !== undefined && !failure.hasNoHash) {
+  if (failure?.passesByItself && globalThis.shortage !== false) {
+    if (run === 1) require('node:timers').setTimeout(() => { globalThis.shortage = false; }, 1);
+    throw Object.assign(new Error(failure.message), { code: failure.code });
+  }
+  if (failure?.throws === 'null') throw null;
+  if (failure?.throws === 'undefined') throw undefined;
+  if (failure?.throws === 'an error without a message') throw new Error();
+  if (failure !== undefined && !failure.hasNoHash && !failure.passesByItself) {
     const error = new Error(failure.message);
     if (failure.code !== undefined) error.code = failure.code;
     if (failure.inheritedCode !== undefined) {
@@ -159,8 +165,10 @@ interface Failure {
   code?: string;
   /** Not on the error itself but on its prototype. */
   inheritedCode?: string;
-  /** `null` is thrown instead of an error. */
-  throwsNull?: true;
+  /** What is thrown instead of an error with a message. */
+  throws?: 'an error without a message' | 'null' | 'undefined';
+  /** It lasts until a timer of 1 ms, set at the first run, has fired. */
+  passesByItself?: true;
   /** Nothing is thrown, but the package has no `hash`. */
   hasNoHash?: true;
 }
@@ -297,6 +305,18 @@ describe('a native package that fails for a moment', () => {
     });
   });
 
+  // Timers fire in the order of their time, so the one of 1 ms is always first.
+  // Without the wait, the next tries would run before any timer can fire.
+  it('is not tried again before the wait is over', () => {
+    const failure: Failure = { ...EMFILE, passesByItself: true };
+    expect(load(times(FOREVER, failure))).toEqual({
+      answers: ['native'],
+      delays: [25],
+      requires: 1,
+      runs: 2,
+    });
+  });
+
   it('is loaded once for all calls that arrive meanwhile, and none of them fails', () => {
     expect(load(times(2, EMFILE), ['burst', 'ask'])).toEqual({
       answers: [Array(8).fill('fulfilled').join(), 'native'],
@@ -410,15 +430,22 @@ describe('a failure that does not pass', () => {
     });
   });
 
-  it('is not waited for, and is reported as it is: `null` instead of an error', () => {
-    const failure: Failure = { message: '', throwsNull: true };
-    expect(load([failure], ['ask'], 'withoutHashWasm')).toEqual({
-      answers: [notAvailable('null')],
-      delays: [],
-      requires: 0,
-      runs: 1,
-    });
-  });
+  it.each([
+    ['null', 'null'],
+    ['undefined', 'undefined'],
+    ['an error without a message', ''],
+  ] as const)(
+    'is not waited for, and is reported as it is: %s',
+    (throws, reported) => {
+      const failure: Failure = { message: '', throws };
+      expect(load([failure], ['ask'], 'withoutHashWasm')).toEqual({
+        answers: [notAvailable(reported)],
+        delays: [],
+        requires: 0,
+        runs: 1,
+      });
+    }
+  );
 });
 
 /**
